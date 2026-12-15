@@ -117,7 +117,7 @@ impl CuPlugin for BrowserPlugin {
             },
             PluginCapabilitySpec {
                 name: "browser_navigate".into(),
-                description: "Navigate a browser tab to an HTTP or HTTPS URL via Chrome DevTools Protocol.".into(),
+                description: "Navigate a browser tab to an HTTP/HTTPS, chrome://settings, or about:blank URL via Chrome DevTools Protocol.".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["url"],
@@ -818,19 +818,20 @@ fn remaining_or_timeout(deadline: Instant, timeout: Duration, action: &str) -> C
 }
 
 fn optional_target_id(params: &Value) -> CuResult<Option<&str>> {
-    let Some(val) = params.get("target_id") else {
-        return Ok(None);
+    let (field, val) = match params.get("target_id") {
+        Some(v) if !v.is_null() => ("target_id", v),
+        _ => match params.get("tab_id") {
+            Some(v) if !v.is_null() => ("tab_id", v),
+            _ => return Ok(None),
+        },
     };
-    if val.is_null() {
-        return Ok(None);
-    }
     let s = val
         .as_str()
-        .ok_or_else(|| CuError::InvalidInput("'target_id' must be a string".into()))?;
+        .ok_or_else(|| CuError::InvalidInput(format!("'{field}' must be a string")))?;
     if s.trim().is_empty() {
-        return Err(CuError::InvalidInput(
-            "'target_id' must not be empty".into(),
-        ));
+        return Err(CuError::InvalidInput(format!(
+            "'{field}' must not be empty"
+        )));
     }
     Ok(Some(s))
 }
@@ -1303,5 +1304,27 @@ mod tests {
 
         http_task.abort();
         ws_task.abort();
+    }
+
+    #[test]
+    fn optional_target_id_falls_back_to_tab_id() {
+        assert_eq!(optional_target_id(&json!({})).unwrap(), None);
+        assert_eq!(
+            optional_target_id(&json!({ "target_id": "t1" })).unwrap(),
+            Some("t1")
+        );
+        assert_eq!(
+            optional_target_id(&json!({ "tab_id": "t2" })).unwrap(),
+            Some("t2")
+        );
+        assert_eq!(
+            optional_target_id(&json!({ "target_id": null, "tab_id": "t2" })).unwrap(),
+            Some("t2")
+        );
+        assert_eq!(
+            optional_target_id(&json!({ "target_id": "t1", "tab_id": "t2" })).unwrap(),
+            Some("t1")
+        );
+        assert!(optional_target_id(&json!({ "tab_id": "  " })).is_err());
     }
 }

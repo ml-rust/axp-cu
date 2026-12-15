@@ -90,7 +90,8 @@ pub fn cdp_http_base(url: &Url) -> CuResult<Url> {
     Ok(base)
 }
 
-/// Validates a browser navigation URL, allowing only `http` and `https` schemes.
+/// Validates a browser navigation URL, allowing `http`, `https`, `chrome://settings`,
+/// and `about:blank`.
 pub fn validate_navigation_url(raw: &str) -> CuResult<Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -109,18 +110,42 @@ pub fn validate_navigation_url(raw: &str) -> CuResult<Url> {
     })?;
 
     match url.scheme() {
-        "http" | "https" => {}
+        "http" | "https" => {
+            if url.host().is_none() {
+                return Err(CuError::InvalidInput(
+                    "navigation url must include a host".into(),
+                ));
+            }
+        }
+        "about" => {
+            if !(url.host().is_none()
+                && url.path() == "blank"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none())
+            {
+                return Err(CuError::InvalidInput(
+                    "unsupported about navigation url; only about:blank is allowed".into(),
+                ));
+            }
+        }
+        "chrome" => {
+            if !(url.host_str() == Some("settings")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port().is_none())
+            {
+                return Err(CuError::InvalidInput(
+                    "unsupported chrome navigation url; only chrome://settings is allowed".into(),
+                ));
+            }
+        }
         other => {
             return Err(CuError::InvalidInput(format!(
-                "unsupported navigation url scheme '{other}'; only http and https are allowed"
+                "unsupported navigation url scheme '{other}'; only http, https, chrome://settings, and about:blank are allowed"
             )));
         }
-    }
-
-    if url.host().is_none() {
-        return Err(CuError::InvalidInput(
-            "navigation url must include a host".into(),
-        ));
     }
 
     Ok(url)
@@ -207,5 +232,39 @@ mod tests {
         assert!(validate_navigation_url("javascript:alert(1)").is_err());
         assert!(validate_navigation_url("data:text/html,<h1>hi</h1>").is_err());
         assert!(validate_navigation_url("https://example.com/\r\npath").is_err());
+    }
+
+    #[test]
+    fn navigation_url_allows_chrome_settings_and_about_blank() {
+        for raw in [
+            "chrome://settings",
+            "chrome://settings/cookies",
+            "chrome://settings/privacy",
+            "about:blank",
+        ] {
+            assert!(
+                validate_navigation_url(raw).is_ok(),
+                "expected URL to be allowed: {raw}"
+            );
+        }
+
+        for raw in [
+            "chrome://extensions",
+            "chrome://flags",
+            "chrome://settings-frame",
+            "chrome://settings:8080",
+            "chrome://user@settings",
+            "chrome-extension://abc",
+            "about:srcdoc",
+            "about:blank?x=1",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,x",
+        ] {
+            assert!(
+                validate_navigation_url(raw).is_err(),
+                "expected URL to be rejected: {raw}"
+            );
+        }
     }
 }
