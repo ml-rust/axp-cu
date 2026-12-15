@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use axp_cu_core::{CuError, CuResult, Screenshot};
+use axp_cu_core::{CuError, CuResult, RawFrame, Screenshot, convert_to_rgb8};
+use image::codecs::png::PngEncoder;
+use image::{ExtendedColorType, ImageEncoder};
 use tokio::process::Command;
 
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -158,6 +160,21 @@ pub async fn capture_screen(session: DisplayServer) -> CuResult<Screenshot> {
         "all screenshot capture commands failed for {session:?}: {}",
         errors.join("; ")
     )))
+}
+
+/// Encodes a [`RawFrame`] into an opaque RGB8 PNG [`Screenshot`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn encode_raw_frame_png(frame: &RawFrame) -> CuResult<Screenshot> {
+    let rgb = convert_to_rgb8(&frame.bytes, frame.width, frame.height, frame.format)?;
+    let mut png_bytes = Vec::new();
+    let encoder = PngEncoder::new(&mut png_bytes);
+    encoder
+        .write_image(&rgb, frame.width, frame.height, ExtendedColorType::Rgb8)
+        .map_err(|err| CuError::Backend(format!("PNG encoding failed: {err}")))?;
+    Ok(Screenshot {
+        mime_type: "image/png".to_string(),
+        bytes: png_bytes,
+    })
 }
 
 #[cfg(test)]
