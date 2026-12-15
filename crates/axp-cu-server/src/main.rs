@@ -56,7 +56,7 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:7878")]
     listen: SocketAddr,
 
-    /// Layer-3 plugins to enable (repeatable; supported: office)
+    /// Layer-3 plugins to enable (repeatable; supported: office, browser)
     #[arg(long = "plugin", value_name = "NAME")]
     plugins: Vec<String>,
 

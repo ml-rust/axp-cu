@@ -131,14 +131,19 @@ fn require_keys(args: &Value) -> Result<Vec<String>, AxpError> {
 /// Builds a [`PluginRegistry`] from CLI plugin names, normalizing case and
 /// whitespace and deduplicating repeated entries.
 pub fn build_plugin_registry(names: &[String]) -> Result<PluginRegistry, String> {
-    #[cfg_attr(not(feature = "plugin-office"), allow(unused_mut))]
+    #[cfg_attr(
+        not(any(feature = "plugin-office", feature = "plugin-browser")),
+        allow(unused_mut)
+    )]
     let mut registry = PluginRegistry::new();
     let mut seen = HashSet::new();
 
     for raw_name in names {
         let name = raw_name.trim().to_ascii_lowercase();
         if name.is_empty() {
-            return Err("plugin name must not be empty; supported plugins: office".to_string());
+            return Err(
+                "plugin name must not be empty; supported plugins: office, browser".to_string(),
+            );
         }
         if !seen.insert(name.clone()) {
             continue;
@@ -159,9 +164,24 @@ pub fn build_plugin_registry(names: &[String]) -> Result<PluginRegistry, String>
                     );
                 }
             }
+            "browser" => {
+                #[cfg(feature = "plugin-browser")]
+                {
+                    registry
+                        .register(Arc::new(axp_cu_plugin_browser::BrowserPlugin::new()))
+                        .map_err(|e| format!("failed to register plugin 'browser': {e}"))?;
+                }
+                #[cfg(not(feature = "plugin-browser"))]
+                {
+                    return Err(
+                        "plugin 'browser' requested but axp-cu-server was built without feature 'plugin-browser'"
+                            .to_string(),
+                    );
+                }
+            }
             other => {
                 return Err(format!(
-                    "unknown plugin '{other}'; supported plugins: office"
+                    "unknown plugin '{other}'; supported plugins: office, browser"
                 ));
             }
         }
@@ -791,6 +811,44 @@ mod tests {
         axp_registry
             .register(Arc::new(provider))
             .expect("all 12 capabilities pass AXP DescriptionQuality");
+    }
+
+    #[cfg(feature = "plugin-browser")]
+    #[test]
+    fn build_plugin_registry_browser_mounts_and_passes_description_quality() {
+        let registry = build_plugin_registry(&["browser".into(), "browser".into()])
+            .expect("browser plugin registry");
+        assert_eq!(registry.plugins().len(), 1);
+
+        let provider = build_cu_provider_with_plugins(Arc::new(Dummy), &registry)
+            .expect("provider with browser plugin builds");
+        let caps: Vec<String> = provider
+            .index()
+            .expect("provider index")
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(caps.len(), 16);
+        for expected in [
+            "browser_tabs",
+            "browser_navigate",
+            "browser_dom_snapshot",
+            "browser_click",
+            "browser_type",
+            "browser_eval",
+            "browser_screenshot",
+            "browser_wait",
+        ] {
+            assert!(
+                caps.iter().any(|c| c == expected),
+                "missing expected capability {expected}"
+            );
+        }
+
+        let mut axp_registry = axp_core::ProviderRegistry::new();
+        axp_registry
+            .register(Arc::new(provider))
+            .expect("all 16 capabilities pass AXP DescriptionQuality");
     }
 
     #[cfg(feature = "plugin-office")]
