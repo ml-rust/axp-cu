@@ -355,7 +355,7 @@ where
         let b = Arc::clone(&backend);
         builder = builder.capability(
             "office_edit_cells",
-            "Atomically edit cells/formulas in an .xlsx file, closing and optionally reopening LibreOffice (edits: [{\"cell\":\"B3\",\"value\":\"Primary\"}] or {\"B3\":\"Primary\"})",
+            "Edit cells in an .xlsx file coherently (edits: [{\"cell\":\"B3\",\"value\":\"x\"}] or {\"B3\":\"x\"})",
             "office_edit_cells(path: string, edits: array|object, sheet?: string, reopen?: boolean) -> object",
             json!({
                 "type": "object",
@@ -408,4 +408,57 @@ where
     }
 
     builder.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axp_cu_core::{BoxFuture, CuResult, ExecResult, Screenshot};
+
+    struct Dummy;
+
+    impl ScreenCapture for Dummy {
+        fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+            Box::pin(async { unreachable!() })
+        }
+    }
+
+    impl InputInjector for Dummy {
+        fn click(
+            &self,
+            _x: i32,
+            _y: i32,
+            _button: ClickButton,
+            _double: bool,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { unreachable!() })
+        }
+
+        fn type_text(
+            &self,
+            _text: &str,
+            _press_enter: bool,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { unreachable!() })
+        }
+
+        fn hotkey(&self, _keys: &[String]) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { unreachable!() })
+        }
+
+        fn scroll(&self, _x: i32, _y: i32, _clicks: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { unreachable!() })
+        }
+    }
+
+    impl ShellExecutor for Dummy {
+        fn exec_shell(&self, _command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { unreachable!() })
+        }
+    }
+
+    #[test]
+    fn build_cu_provider_registers_cleanly() {
+        assert!(build_cu_provider(Arc::new(Dummy)).is_ok());
+    }
 }
