@@ -11,13 +11,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `axp-cu` umbrella crate re-exporting core traits, reactive vision helpers, and platform backends behind feature flags (`reactive`, `osworld`, `linux`, `macos`, `windows`, `all-backends`).
-- `axp-cu-core`: core computer-use traits (`ScreenCapture`, `InputInjector`, `A11yReader`, `ShellExecutor`), typed geometry/button/key/screenshot models, coherence primitives, and structured `CuError`.
+- `axp-cu-core`: core computer-use traits (`ScreenCapture`, `InputInjector`, `A11yReader`, `ShellExecutor`), Layer-3 plugin seam (`CuPlugin`, `PluginRegistry`, `PluginMetadata`, `PluginCapabilitySpec`), typed geometry/button/key/screenshot models, coherence primitives, and structured `CuError`.
 - `axp-cu-reactive`: reactive vision and grid target detection (`DetectedTarget`, `GridSpec`, `detect_grid_target_from_bytes`, `detect_grid_target_from_rgb`).
 - `axp-cu-linux`: Linux desktop backend (`xdotool`, `scrot`/`import`, AT-SPI2 accessibility tree with delta deduplication).
 - `axp-cu-macos`: macOS desktop backend (`screencapture`, JXA CoreGraphics input & `AXUIElement` accessibility).
 - `axp-cu-windows`: Windows desktop backend (PowerShell / Win32 screen capture, input injection, and UI Automation accessibility).
 - `axp-cu-osworld`: OSWorld guest VM HTTP backend (`http://127.0.0.1:5000` default).
-- `axp-cu-server`: AXP bridge server (`axp-cu-server --backend auto|osworld|linux|macos|windows --vm-url <URL> --listen <ADDR>`) exposing the AXP JSON-RPC control plane (`/`), `desktop://a11y` state provider, binary JPEG media endpoints (`/media/screen.jpg` and `/media/stream`), resource coherence (`resource_inspect_state`, `resource_coherent_exec`), and native Office `.xlsx` inspection/editing (`office_inspect_sheet`, `office_edit_cells`).
+- `axp-cu-server`: app-agnostic AXP bridge server (`axp-cu-server --backend auto|osworld|linux|macos|windows --vm-url <URL> --listen <ADDR>`) exposing the AXP JSON-RPC control plane (`/`), `desktop://a11y` state provider, binary JPEG media endpoints (`/media/screen.jpg` and `/media/stream`), 8 core capabilities including resource coherence (`resource_inspect_state`, `resource_coherent_exec`), and `build_cu_provider_with_plugins` for mounting `CuPlugin` extensions.
+- `axp-cu-plugin-office` (`plugins/office`): optional Layer-3 `CuPlugin` providing `.xlsx` inspection and coherent cell editing (`office_inspect_sheet`, `office_edit_cells`).
 
 ### Security
 

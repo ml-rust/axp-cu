@@ -28,13 +28,19 @@ Structured accessibility, resource-coherent native operations, binary JPEG frame
 
 </div>
 
-## What it does and what it lacks
+## Architecture (3 layers)
 
-`axp-cu` exposes desktop automation over AXP's JSON-RPC control plane (`POST /`) and a separate binary JPEG media plane (`GET /media/screen.jpg` and `GET /media/stream`). It does not bundle display servers, accessibility daemons, or hidden fallback drivers: each platform backend requires its native OS tools and permissions.
+`axp-cu` is organized into three strictly separated layers:
+
+1. **Protocol (`axp`)** — `axp-proto`, `axp-core`, and `axp-transport` provide the JSON-RPC control plane (`POST /`) and binary JPEG media plane (`GET /media/screen.jpg`, `GET /media/stream`).
+2. **Platform (`axp-cu`)** — `crates/axp-cu-core`, `crates/axp-cu-server`, `crates/axp-cu-reactive`, and the OS backends (`linux`, `macos`, `windows`, `osworld`) form a 100% app-agnostic computer-use runtime with 8 core capabilities.
+3. **Plugins (`plugins/*`)** — Optional application-specific extensions implement `axp_cu_core::CuPlugin` and live outside the core server (e.g. `plugins/office` / `axp-cu-plugin-office`).
+
+It does not bundle display servers, accessibility daemons, or hidden fallback drivers: each platform backend requires its native OS tools and permissions.
 
 **Roadmap (not yet shipped):**
 - Direct PipeWire / X11-SHM capture and `uinput` / XTest input without CLI subprocesses.
-- Additional native Office formats beyond `.xlsx` (e.g., `.docx`, `.pptx`).
+- Additional optional application plugins beyond `.xlsx` (e.g., `.docx`, `.pptx`, browser workflows).
 - Local neural UI grounding.
 
 ## Using `axp-cu` in your agent or harness
@@ -74,9 +80,7 @@ curl -sS -X POST http://127.0.0.1:7878/ \
         "tool:shell_exec",
         "tool:screen_capture",
         "tool:resource_inspect_state",
-        "tool:resource_coherent_exec",
-        "tool:office_inspect_sheet",
-        "tool:office_edit_cells"
+        "tool:resource_coherent_exec"
       ]
     }
   }'
@@ -175,8 +179,57 @@ async fn run() -> axp_cu::CuResult<()> {
 | `screen_capture` | `—` | Capture a PNG screenshot (`{ mime_type, base64 }`) |
 | `resource_inspect_state` | `path` | Inspect file locks, open handles, and sync strategy |
 | `resource_coherent_exec` | `path`, `command`, `reopen?` | Close owning app, run command, reopen cleanly |
-| `office_inspect_sheet` | `path`, `sheet?`, `start_row?`, `max_rows?` | Inspect `.xlsx` sheets, cell values, and formulas |
-| `office_edit_cells` | `path`, `edits`, `sheet?`, `reopen?` | Edit `.xlsx` cells coherently |
+
+### Plugins (Layer 3)
+
+`crates/axp-cu-server` exposes only the 8 app-agnostic core capabilities above. Application-specific capabilities live in **Layer 3** as `axp_cu_core::CuPlugin` implementations:
+
+- **First-party plugins (`plugins/`):** Official plugins live under `plugins/`—completely decoupled from `crates/axp-cu-server`. For example, `plugins/office` (`axp-cu-plugin-office`) provides `OfficePlugin` with `office_inspect_sheet` and `office_edit_cells` for `.xlsx` workbooks.
+- **Custom user plugins:** Implement `axp_cu_core::CuPlugin` (`metadata`, `capabilities`, `invoke`) and register your plugin in a `PluginRegistry` passed to `build_cu_provider_with_plugins`:
+
+```rust
+use std::sync::Arc;
+use async_trait::async_trait;
+use axp_cu_core::{
+    CuPlugin, CuResult, PluginCapabilitySpec, PluginMetadata, PluginRegistry, ShellExecutor,
+};
+use serde_json::{Value, json};
+
+struct MyAppPlugin;
+
+#[async_trait]
+impl CuPlugin for MyAppPlugin {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            name: "my-app".into(),
+            version: "0.1.0".into(),
+            description: "Custom app automation plugin".into(),
+        }
+    }
+
+    fn capabilities(&self) -> Vec<PluginCapabilitySpec> {
+        vec![PluginCapabilitySpec {
+            name: "my_app_ping".into(),
+            description: "Run a custom shell check".into(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        }]
+    }
+
+    async fn invoke(
+        &self,
+        capability: &str,
+        _params: Value,
+        shell: &dyn ShellExecutor,
+    ) -> CuResult<Value> {
+        let res = shell.exec_shell("echo ok").await?;
+        Ok(json!({ "capability": capability, "output": res.output.trim() }))
+    }
+}
+
+fn mount_plugins(registry: &mut PluginRegistry) -> CuResult<()> {
+    registry.register(Arc::new(MyAppPlugin))
+}
+```
 
 ### State & media endpoints
 
@@ -215,13 +268,14 @@ cargo add axp-cu
 | Crate | Role | Features |
 | :--- | :--- | :--- |
 | `axp-cu` | Umbrella re-export crate | `reactive` *(default)*, `osworld` *(default)*, `linux`, `macos`, `windows`, `all-backends` |
-| `axp-cu-core` | Core traits (`ScreenCapture`, `InputInjector`, `A11yReader`, `ShellExecutor`), types, coherence, `CuError` | — |
+| `axp-cu-core` | Core traits (`ScreenCapture`, `InputInjector`, `A11yReader`, `ShellExecutor`), `CuPlugin`, `PluginRegistry`, types, coherence, `CuError` | — |
 | `axp-cu-reactive` | Reactive vision and grid target detection | — |
 | `axp-cu-linux` | Linux desktop backend | — |
 | `axp-cu-macos` | macOS desktop backend | — |
 | `axp-cu-windows` | Windows desktop backend | — |
 | `axp-cu-osworld` | OSWorld guest VM HTTP backend | — |
-| `axp-cu-server` | Standalone AXP bridge server binary | — |
+| `axp-cu-server` | Standalone app-agnostic AXP bridge server binary | — |
+| `axp-cu-plugin-office` | Optional Layer-3 Office (`.xlsx`) plugin (`plugins/office`) | — |
 
 ## Server options
 

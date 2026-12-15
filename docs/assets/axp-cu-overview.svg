@@ -1,6 +1,6 @@
-<svg font-family="ui-sans-serif, -apple-system, system-ui, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-weight="400" fill="currentColor" viewBox="0 0 620 340" xmlns="http://www.w3.org/2000/svg">
-  <title>axp-cu architecture</title>
-  <desc>Agent harnesses connect to axp-cu over AXP's JSON-RPC control plane and binary JPEG media plane, reaching Linux, macOS, Windows, and OSWorld backends.</desc>
+<svg font-family="ui-sans-serif, -apple-system, system-ui, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-weight="400" fill="currentColor" viewBox="0 0 620 392" xmlns="http://www.w3.org/2000/svg">
+  <title>axp-cu 3-layer architecture</title>
+  <desc>Agent harnesses connect to axp-cu over Layer 1 AXP control and binary JPEG media planes, reaching Layer 2 app-agnostic platform core, optional Layer 3 CuPlugin extensions (such as plugins/office), and Linux, macOS, Windows, and OSWorld backends.</desc>
   <style>svg{color:#0d0d0d}@media (prefers-color-scheme:dark){svg{color:#e6edf3}}</style>
 
   <!-- Top: Your Agent / Harness -->
@@ -14,7 +14,7 @@
   <!-- Middle Left: AXP Control Plane -->
   <rect x="10" y="76" width="295" height="54" rx="6" stroke="#64748b" fill="#64748b" fill-opacity=".08"/>
   <text x="158" y="96" text-anchor="middle" font-size="12" font-weight="600" fill="currentColor">AXP Control Plane</text>
-  <text x="158" y="111" text-anchor="middle" font-size="10" fill="currentColor" opacity=".75">POST / JSON-RPC</text>
+  <text x="158" y="111" text-anchor="middle" font-size="10" fill="currentColor" opacity=".75">POST / JSON-RPC (Layer 1 · Protocol)</text>
   <text x="158" y="124" text-anchor="middle" font-size="9.5" fill="currentColor" opacity=".65">session.open · axp.index · job.start · state.read</text>
 
   <!-- Middle Right: Binary Media Plane -->
@@ -26,10 +26,10 @@
   <!-- Connectors: Middle Split to Core -->
   <path d="M158 130 V142 M462 130 V142 M158 142 H462 M310 142 V152" fill="none" stroke="#64748b"/>
 
-  <!-- Core Box: axp-cu -->
+  <!-- Core Box: axp-cu (Layer 2) -->
   <rect x="10" y="152" width="600" height="86" rx="8" stroke="#0d9488" stroke-width="1.5" fill="#0d9488" fill-opacity=".08"/>
   <text x="310" y="174" text-anchor="middle" font-size="15" font-weight="700" fill="#0d9488">axp-cu</text>
-  <text x="310" y="189" text-anchor="middle" font-size="10" fill="currentColor" opacity=".75">Hybrid computer-use engine built on AXP</text>
+  <text x="310" y="189" text-anchor="middle" font-size="10" fill="currentColor" opacity=".75">Layer 2 · App-agnostic computer-use platform</text>
 
   <!-- Core Pills -->
   <rect x="20" y="200" width="112" height="26" rx="4" fill="#0d9488" fill-opacity=".13"/>
@@ -42,30 +42,36 @@
   <text x="310" y="216" text-anchor="middle" font-size="9.5" fill="currentColor">Resource Coherence</text>
 
   <rect x="371" y="200" width="112" height="26" rx="4" fill="#0d9488" fill-opacity=".13"/>
-  <text x="427" y="216" text-anchor="middle" font-size="9.5" fill="currentColor">Native Office</text>
+  <text x="427" y="216" text-anchor="middle" font-size="9.5" fill="currentColor">Plugin API</text>
 
   <rect x="488" y="200" width="112" height="26" rx="4" fill="#0d9488" fill-opacity=".13"/>
   <text x="544" y="216" text-anchor="middle" font-size="9.5" fill="currentColor">Local Reactive</text>
 
+  <!-- Layer 3: Optional Plugins -->
+  <path d="M427 238 V250" fill="none" stroke="#0d9488" stroke-dasharray="3 2"/>
+  <rect x="85" y="250" width="450" height="40" rx="6" stroke="#0d9488" stroke-dasharray="4 3" fill="#0d9488" fill-opacity=".05"/>
+  <text x="310" y="267" text-anchor="middle" font-size="11" font-weight="600" fill="#0d9488">Layer 3 · Optional Plugins (CuPlugin)</text>
+  <text x="310" y="282" text-anchor="middle" font-size="9.5" fill="currentColor" opacity=".75">plugins/office (axp-cu-plugin-office) · Custom user plugins via PluginRegistry</text>
+
   <!-- Connectors: Core to Backends -->
-  <path d="M310 238 V252 M84 252 H536 M84 252 V264 M234 252 V264 M386 252 V264 M536 252 V264" fill="none" stroke="#64748b"/>
+  <path d="M310 290 V304 M84 304 H536 M84 304 V316 M234 304 V316 M386 304 V316 M536 304 V316" fill="none" stroke="#64748b"/>
 
   <!-- Bottom: Backends -->
-  <rect x="10" y="264" width="144" height="44" rx="5" stroke="#64748b" fill="#64748b" fill-opacity=".08"/>
-  <text x="82" y="283" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">Linux</text>
-  <text x="82" y="298" text-anchor="middle" font-size="9.5" fill="currentColor" opacity=".7">Wayland / X11</text>
+  <rect x="10" y="316" width="144" height="44" rx="5" stroke="#64748b" fill="#64748b" fill-opacity=".08"/>
+  <text x="82" y="335" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">Linux</text>
+  <text x="82" y="350" text-anchor="middle" font-size="9.5" fill="currentColor" opacity=".7">Wayland / X11</text>
 
-  <rect x="162" y="264" width="144" height="44" rx="5" stroke="#64748b" fill="#64748b" fill-opacity=".08"/>
-  <text x="234" y="283" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">macOS</text>
-  <text x="234" y="298" text-anchor="middle" font-size="9.5" fill="currentColor" opacity=".7">CoreGraphics / AX</text>
+  <rect x="162" y="316" width="144" height="44" rx="5" stroke="#64748b" fill="#64748b" fill-opacity=".08"/>
+  <text x="234" y="335" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">macOS</text>
+  <text x="234" y="350" text-anchor="middle" font-size="9.5" fill="currentColor" opacity=".7">CoreGraphics / AX</text>
 
-  <rect x="314" y="264" width="144" height="44" rx="5" stroke="#64748b" fill="#64748b" fill-opacity=".08"/>
-  <text x="386" y="283" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">Windows</text>
-  <text x="386" y="298" text-anchor="middle" font-size="9.5" fill="currentColor" opacity=".7">GDI / UIA</text>
+  <rect x="314" y="316" width="144" height="44" rx="5" stroke="#64748b" fill="#64748b" fill-opacity=".08"/>
+  <text x="386" y="335" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">Windows</text>
+  <text x="386" y="350" text-anchor="middle" font-size="9.5" fill="currentColor" opacity=".7">GDI / UIA</text>
 
-  <rect x="466" y="264" width="144" height="44" rx="5" stroke="#64748b" fill="#64748b" fill-opacity=".08"/>
-  <text x="538" y="283" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">OSWorld</text>
-  <text x="538" y="298" text-anchor="middle" font-size="9.5" fill="currentColor" opacity=".7">VM</text>
+  <rect x="466" y="316" width="144" height="44" rx="5" stroke="#64748b" fill="#64748b" fill-opacity=".08"/>
+  <text x="538" y="335" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">OSWorld</text>
+  <text x="538" y="350" text-anchor="middle" font-size="9.5" fill="currentColor" opacity=".7">VM</text>
 
-  <text x="310" y="328" text-anchor="middle" font-size="9" font-weight="600" fill="currentColor" opacity=".65">BACKENDS</text>
+  <text x="310" y="380" text-anchor="middle" font-size="9" font-weight="600" fill="currentColor" opacity=".65">BACKENDS</text>
 </svg>
