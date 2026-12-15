@@ -54,8 +54,11 @@ dirname = os.path.dirname(path)
 basename = os.path.basename(path)
 lock_path = os.path.join(dirname, f".~lock.{basename}#")
 lock_exists = os.path.exists(lock_path)
-pg = subprocess.run(["pgrep", "-f", "soffice.bin"], capture_output=True)
-libreoffice_open = lock_exists or (pg.returncode == 0)
+try:
+    pg_rc = subprocess.run(["pgrep", "-f", "soffice.bin"], capture_output=True).returncode
+except OSError:
+    pg_rc = 1
+libreoffice_open = lock_exists or (pg_rc == 0)
 
 with zipfile.ZipFile(path, "r") as zf:
     names = set(zf.namelist())
@@ -207,8 +210,11 @@ lock_path = os.path.join(dirname, f".~lock.{basename}#")
 before_mtime_ns = os.stat(path).st_mtime_ns
 
 had_lock = os.path.lexists(lock_path)
-pg = subprocess.run(["pgrep", "-f", "soffice.bin"], capture_output=True, text=True)
-lo_pids = [int(p) for p in pg.stdout.split() if p.isdigit()]
+try:
+    pg = subprocess.run(["pgrep", "-f", "soffice.bin"], capture_output=True, text=True)
+    lo_pids = [int(p) for p in pg.stdout.split() if p.isdigit()]
+except OSError:
+    lo_pids = []
 if had_lock or lo_pids:
     for pid in lo_pids:
         try:
