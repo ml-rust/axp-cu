@@ -8,5 +8,7 @@ pub mod backend;
 pub mod capture;
 pub mod input;
 pub mod shell;
+#[cfg(target_os = "linux")]
+pub(crate) mod x11;
 
 pub use backend::LinuxBackend;

@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::error::CuResult;
-use crate::types::{A11ySnapshot, ClickButton, ExecResult, Screenshot};
+use crate::types::{A11ySnapshot, ClickButton, ExecResult, RawFrame, Screenshot};
 
 /// Boxed `Send` future used for object-safe async traits.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -10,6 +10,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Captures screenshots from the target desktop.
 pub trait ScreenCapture: Send + Sync {
     fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>>;
+
+    /// Optionally captures raw uncompressed pixels directly, bypassing PNG encode/decode.
+    fn capture_raw(&self) -> BoxFuture<'_, CuResult<Option<RawFrame>>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Injects mouse and keyboard input into the target desktop.

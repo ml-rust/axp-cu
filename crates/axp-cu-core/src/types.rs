@@ -3,6 +3,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CuError;
+use crate::frame_delta::PixelFormat;
 
 /// Mouse button for click actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +46,36 @@ impl FromStr for ClickButton {
 pub struct Screenshot {
     pub mime_type: String,
     pub bytes: Vec<u8>,
+}
+
+/// Logical display geometry and HiDPI scale factor for a captured screen.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DisplayGeometry {
+    /// Horizontal origin of the display in logical desktop points.
+    pub origin_x: i32,
+    /// Vertical origin of the display in logical desktop points.
+    pub origin_y: i32,
+    /// Display width in logical points.
+    pub width_pt: u32,
+    /// Display height in logical points.
+    pub height_pt: u32,
+    /// Backing pixel scale factor (e.g. `2.0` on Retina displays).
+    pub scale_factor: f32,
+}
+
+/// Uncompressed raw pixel frame captured directly from a display backend.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawFrame {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Pixel channel layout of `bytes`.
+    pub format: PixelFormat,
+    /// Tightly packed raw pixel bytes.
+    pub bytes: Vec<u8>,
+    /// Optional logical display geometry associated with this capture.
+    pub display: Option<DisplayGeometry>,
 }
 
 /// Result of executing a command or input action in the target environment.

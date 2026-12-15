@@ -1,6 +1,6 @@
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, ExecResult, InputInjector,
-    ScreenCapture, Screenshot, ShellExecutor,
+    RawFrame, ScreenCapture, Screenshot, ShellExecutor,
 };
 use axp_cu_linux::LinuxBackend;
 use axp_cu_macos::MacOsBackend;
@@ -69,6 +69,15 @@ impl ScreenCapture for CuBackend {
             Self::Linux(b) => b.capture_screen(),
             Self::MacOs(b) => b.capture_screen(),
             Self::Windows(b) => b.capture_screen(),
+        }
+    }
+
+    fn capture_raw(&self) -> BoxFuture<'_, CuResult<Option<RawFrame>>> {
+        match self {
+            Self::OsWorld(b) => b.capture_raw(),
+            Self::Linux(b) => b.capture_raw(),
+            Self::MacOs(b) => b.capture_raw(),
+            Self::Windows(b) => b.capture_raw(),
         }
     }
 }

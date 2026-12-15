@@ -1,4 +1,5 @@
-use axp_cu_core::{CuError, CuResult, Screenshot};
+use axp_cu_core::{CuError, CuResult, RawFrame, Screenshot, convert_to_rgb8};
+use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
 /// Builds command-line arguments for macOS `screencapture` into `out_path`.
 #[must_use]
@@ -85,6 +86,21 @@ async fn capture_screen_macos() -> CuResult<Screenshot> {
     })
 }
 
+/// Encodes a [`RawFrame`] into an opaque RGB8 PNG [`Screenshot`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn encode_raw_frame_png(frame: &RawFrame) -> CuResult<Screenshot> {
+    let rgb = convert_to_rgb8(&frame.bytes, frame.width, frame.height, frame.format)?;
+    let mut png_bytes = Vec::new();
+    let encoder = PngEncoder::new(&mut png_bytes);
+    encoder
+        .write_image(&rgb, frame.width, frame.height, ExtendedColorType::Rgb8)
+        .map_err(|err| CuError::Backend(format!("PNG encoding failed: {err}")))?;
+    Ok(Screenshot {
+        mime_type: "image/png".to_string(),
+        bytes: png_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,6 +111,26 @@ mod tests {
             build_screencapture_args("/tmp/axp-shot.png"),
             vec!["-x", "-t", "png", "/tmp/axp-shot.png"]
         );
+    }
+
+    #[test]
+    fn encodes_rgba8_raw_frame_to_valid_png() {
+        let frame = RawFrame {
+            width: 2,
+            height: 1,
+            format: axp_cu_core::PixelFormat::Rgba8,
+            bytes: vec![255, 0, 0, 255, 0, 255, 0, 128],
+            display: None,
+        };
+        let shot = encode_raw_frame_png(&frame).expect("PNG encoding should succeed");
+        assert_eq!(shot.mime_type, "image/png");
+        assert!(shot.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&shot.bytes)
+            .expect("encoded bytes should decode as valid PNG")
+            .to_rgb8();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 255, 0]);
     }
 
     #[cfg(not(target_os = "macos"))]

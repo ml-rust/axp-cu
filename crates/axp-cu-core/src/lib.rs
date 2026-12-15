@@ -35,8 +35,11 @@ pub use coherence::{
 };
 pub use error::{CuError, CuResult};
 pub use frame_delta::{
-    DirtyRect, FrameDelta, FrameDeltaConfig, PixelFormat, compute_frame_delta, hash_frame,
+    DEFAULT_LUMA_THRESHOLD, DirtyRect, FrameDelta, FrameDeltaConfig, LUMA_GRID_HEIGHT,
+    LUMA_GRID_WIDTH, LumaGrid, PixelFormat, compute_frame_delta, convert_to_rgb8, hash_frame,
 };
 pub use plugin::{CuPlugin, PluginCapabilitySpec, PluginMetadata, PluginRegistry};
 pub use traits::{A11yReader, BoxFuture, InputInjector, ScreenCapture, ShellExecutor};
-pub use types::{A11yNode, A11ySnapshot, ClickButton, ExecResult, Screenshot};
+pub use types::{
+    A11yNode, A11ySnapshot, ClickButton, DisplayGeometry, ExecResult, RawFrame, Screenshot,
+};

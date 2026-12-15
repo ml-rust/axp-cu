@@ -54,7 +54,13 @@ cargo install --locked --path crates/axp-cu-server
 
 ## Quick start
 
-1. Start the server:
+1. Check host permissions and screen-capture readiness:
+
+```sh
+axp-cu-server doctor
+```
+
+2. Start the server:
 
 ```sh
 axp-cu-server --backend auto --listen 127.0.0.1:7878
@@ -64,14 +70,15 @@ axp-cu-server --backend auto --listen 127.0.0.1:7878
 axp-cu-server listening on 127.0.0.1:7878 (backend: linux)
 ```
 
-2. Connect your agent over AXP (`POST /`) to open a session and invoke capabilities (`ui_click`, `ui_type`, `ui_hotkey`, `ui_scroll`, `shell_exec`, `screen_capture`, `resource_inspect_state`, `resource_coherent_exec`).
-3. Check that the desktop backend can capture a live JPEG. Use `curl.exe` in Windows PowerShell.
+3. Connect your agent over AXP (`POST /`) to open a session and invoke capabilities (`ui_click`, `ui_type`, `ui_hotkey`, `ui_scroll`, `shell_exec`, `screen_capture`, `resource_inspect_state`, `resource_coherent_exec`).
+4. Check that the desktop backend can capture a live JPEG. Use `curl.exe` in Windows PowerShell.
 
 ```sh
 curl -fsS "http://127.0.0.1:7878/media/screen.jpg?q=75&max_w=1280" -o screen.jpg
 ```
 
-4. Check input by calling `ui_type` with test text in a focused scratch editor.
+5. Check input by calling `ui_type` with test text in a focused scratch editor.
+
 
 See [docs/API.md](docs/API.md) for full JSON-RPC payloads, WebSocket streaming, and CLI flags.
 
@@ -88,7 +95,12 @@ The server needs permission to bind its loopback listener. The agent needs permi
 
 ## Plugins
 
-Application-specific capabilities live outside the core server in `plugins/` (such as `plugins/office` for `.xlsx` workbooks and `.docx` documents). You can also build and mount your own plugins — see [docs/PLUGINS.md](docs/PLUGINS.md).
+Application-specific capabilities live outside the core server in `plugins/`:
+
+- `plugins/office` — `.xlsx` workbook and `.docx` document inspection and editing (`--plugin office`)
+- `plugins/browser` — Chrome DevTools Protocol (CDP) browser automation (`--plugin browser`)
+
+You can also build and mount your own plugins — see [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Documentation
 

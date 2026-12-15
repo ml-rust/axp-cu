@@ -530,10 +530,10 @@ if verify_cmd is not None and effective:
         attempts += 1
         rc, out_b, err_b, timed_out = run_probe(verify_cmd, max(0.001, rem))
         if timed_out:
-            verify_exit_code = None
-            verify_stdout = trunc_utf8(out_b, max_out_bytes)
-            err_text = trunc_utf8(err_b, max_out_bytes)
-            verify_stderr = err_text if err_text else "verify command timed out"
+            if verify_exit_code is None:
+                verify_stdout = trunc_utf8(out_b, max_out_bytes)
+                err_text = trunc_utf8(err_b, max_out_bytes)
+                verify_stderr = err_text if err_text else "verify command timed out"
             break
         verify_exit_code = int(rc)
         verify_stdout = trunc_utf8(out_b, max_out_bytes)

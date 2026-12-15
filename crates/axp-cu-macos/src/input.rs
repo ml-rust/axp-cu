@@ -3,9 +3,9 @@ use std::fmt::Write as _;
 use axp_cu_core::{ClickButton, CuError, CuResult, ExecResult};
 
 const MAX_SCREEN_COORD: i32 = 32_767;
-const MAX_SCROLL_CLICKS: u32 = 1_000;
+pub(crate) const MAX_SCROLL_CLICKS: u32 = 1_000;
 
-fn validate_coords(x: i32, y: i32) -> CuResult<()> {
+pub(crate) fn validate_coords(x: i32, y: i32) -> CuResult<()> {
     if !(0..=MAX_SCREEN_COORD).contains(&x) || !(0..=MAX_SCREEN_COORD).contains(&y) {
         return Err(CuError::InvalidInput(format!(
             "coordinates ({x}, {y}) out of range [0, {MAX_SCREEN_COORD}]"
@@ -33,7 +33,59 @@ fn modifier_flag(key: &str) -> Option<&'static str> {
     }
 }
 
-fn map_macos_keycode(key: &str) -> Option<u16> {
+pub(crate) fn validate_hotkey(keys: &[String]) -> CuResult<()> {
+    if keys.is_empty() {
+        return Err(CuError::InvalidInput(
+            "hotkey requires at least one key".to_string(),
+        ));
+    }
+    let mut has_non_modifier = false;
+    for key in keys {
+        if modifier_flag(key).is_some() {
+            continue;
+        }
+        if map_macos_keycode(key).is_some() {
+            has_non_modifier = true;
+        } else {
+            return Err(CuError::InvalidInput(format!(
+                "unsupported macOS key: {key:?}"
+            )));
+        }
+    }
+    if !has_non_modifier {
+        return Err(CuError::InvalidInput(
+            "hotkey requires at least one non-modifier key".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Splits `text` into valid UTF-8 chunks each occupying at most `max_units` UTF-16 code units,
+/// never splitting a surrogate pair.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn chunk_utf16_str(text: &str, max_units: usize) -> Vec<String> {
+    if text.is_empty() || max_units == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut units = 0usize;
+    for ch in text.chars() {
+        let ch_units = ch.len_utf16();
+        if units > 0 && units + ch_units > max_units {
+            chunks.push(std::mem::take(&mut current));
+            units = 0;
+        }
+        current.push(ch);
+        units += ch_units;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+pub(crate) fn map_macos_keycode(key: &str) -> Option<u16> {
     if key == " " {
         return Some(49);
     }
@@ -421,6 +473,30 @@ mod tests {
         assert!(script.contains("ObjC.import('CoreGraphics')"));
         assert!(script.contains("{ x: 400, y: 300 }"));
         assert!(script.contains("kCGScrollEventUnitLine, 1, -5"));
+    }
+
+    #[test]
+    fn chunks_utf16_ascii_multibyte_and_emoji_surrogate_pairs() {
+        assert!(chunk_utf16_str("", 20).is_empty());
+        assert!(chunk_utf16_str("abc", 0).is_empty());
+
+        let ascii = "abcdefghijklmnopqrstuvwxyz";
+        let ascii_chunks = chunk_utf16_str(ascii, 10);
+        assert_eq!(ascii_chunks, vec!["abcdefghij", "klmnopqrst", "uvwxyz"]);
+
+        let multibyte = "héllo 世界 café";
+        let mb_chunks = chunk_utf16_str(multibyte, 5);
+        assert_eq!(mb_chunks.concat(), multibyte);
+        assert!(mb_chunks.iter().all(|c| c.encode_utf16().count() <= 5));
+
+        // 19 ASCII units + 1 emoji (2 UTF-16 units) must split before the emoji so
+        // no chunk exceeds 20 UTF-16 units and surrogate pairs stay intact.
+        let boundary = format!("{}🚀✨", "a".repeat(19));
+        let emoji_chunks = chunk_utf16_str(&boundary, 20);
+        assert_eq!(emoji_chunks.len(), 2);
+        assert_eq!(emoji_chunks[0], "a".repeat(19));
+        assert_eq!(emoji_chunks[1], "🚀✨");
+        assert!(emoji_chunks.iter().all(|c| c.encode_utf16().count() <= 20));
     }
 
     #[cfg(not(target_os = "macos"))]

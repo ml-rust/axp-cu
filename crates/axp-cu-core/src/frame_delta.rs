@@ -7,6 +7,15 @@ use crate::error::{CuError, CuResult};
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 
+/// Horizontal sample resolution of [`LumaGrid`].
+pub const LUMA_GRID_WIDTH: usize = 256;
+
+/// Vertical sample resolution of [`LumaGrid`].
+pub const LUMA_GRID_HEIGHT: usize = 160;
+
+/// Default per-sample luma threshold used for fast unchanged-frame rejection.
+pub const DEFAULT_LUMA_THRESHOLD: u8 = 6;
+
 /// Raw pixel layout of an uncompressed frame buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PixelFormat {
@@ -14,6 +23,8 @@ pub enum PixelFormat {
     Rgb8,
     /// 32-bit packed red, green, blue, alpha bytes per pixel.
     Rgba8,
+    /// 32-bit packed blue, green, red, alpha bytes per pixel.
+    Bgra8,
 }
 
 impl PixelFormat {
@@ -22,7 +33,7 @@ impl PixelFormat {
     pub const fn bytes_per_pixel(self) -> usize {
         match self {
             Self::Rgb8 => 3,
-            Self::Rgba8 => 4,
+            Self::Rgba8 | Self::Bgra8 => 4,
         }
     }
 }
@@ -91,9 +102,9 @@ pub fn hash_frame(bytes: &[u8]) -> u64 {
 /// Computes a tile-grid delta between `prev` and `curr` raw pixel buffers.
 ///
 /// Adjacent dirty tiles are coalesced horizontally per row and then
-/// vertically into maximal [`DirtyRect`] regions. For [`PixelFormat::Rgba8`],
-/// only the RGB channels are compared against `config.channel_threshold`; the
-/// alpha channel is ignored.
+/// vertically into maximal [`DirtyRect`] regions. For [`PixelFormat::Rgba8`]
+/// and [`PixelFormat::Bgra8`], only the RGB channels are compared against
+/// `config.channel_threshold`; the alpha channel is ignored.
 ///
 /// # Errors
 ///
@@ -296,19 +307,17 @@ fn tile_exceeds_threshold(
                         .iter()
                         .zip(c_row.iter())
                         .any(|(&a, &b)| a.abs_diff(b) > threshold),
-                    PixelFormat::Rgba8 => {
-                        p_row
-                            .chunks_exact(4)
-                            .zip(c_row.chunks_exact(4))
-                            .any(|(p, c)| match (p, c) {
-                                ([pr, pg, pb, _], [cr, cg, cb, _]) => {
-                                    pr.abs_diff(*cr) > threshold
-                                        || pg.abs_diff(*cg) > threshold
-                                        || pb.abs_diff(*cb) > threshold
-                                }
-                                _ => false,
-                            })
-                    }
+                    PixelFormat::Rgba8 | PixelFormat::Bgra8 => p_row
+                        .chunks_exact(4)
+                        .zip(c_row.chunks_exact(4))
+                        .any(|(p, c)| match (p, c) {
+                            ([pr, pg, pb, _], [cr, cg, cb, _]) => {
+                                pr.abs_diff(*cr) > threshold
+                                    || pg.abs_diff(*cg) > threshold
+                                    || pb.abs_diff(*cb) > threshold
+                            }
+                            _ => false,
+                        }),
                 }
             });
         if dirty {
@@ -316,6 +325,199 @@ fn tile_exceeds_threshold(
         }
     }
     false
+}
+
+fn validate_raw_buffer(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+) -> CuResult<(usize, usize)> {
+    if width == 0 || height == 0 {
+        return Err(CuError::InvalidInput(
+            "frame width and height must be non-zero".to_string(),
+        ));
+    }
+    let bpp = format.bytes_per_pixel();
+    let w_usize = usize::try_from(width)
+        .map_err(|_| CuError::InvalidInput("frame width exceeds addressable size".to_string()))?;
+    let h_usize = usize::try_from(height)
+        .map_err(|_| CuError::InvalidInput("frame height exceeds addressable size".to_string()))?;
+    let row_stride = w_usize
+        .checked_mul(bpp)
+        .ok_or_else(|| CuError::InvalidInput("frame row stride overflows usize".to_string()))?;
+    let expected_len = row_stride
+        .checked_mul(h_usize)
+        .ok_or_else(|| CuError::InvalidInput("frame buffer size overflows usize".to_string()))?;
+    if bytes.len() != expected_len {
+        return Err(CuError::InvalidInput(format!(
+            "buffer length mismatch: expected {expected_len}, got {}",
+            bytes.len()
+        )));
+    }
+    Ok((row_stride, w_usize.saturating_mul(h_usize)))
+}
+
+/// Converts a raw pixel buffer in `format` to tightly packed 24-bit `Rgb8`.
+///
+/// # Errors
+///
+/// Returns [`CuError::InvalidInput`] if `width` or `height` is zero, if the
+/// buffer size overflows `usize`, or if `bytes.len()` does not match
+/// `width * height * format.bytes_per_pixel()`.
+pub fn convert_to_rgb8(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+) -> CuResult<Vec<u8>> {
+    let (_row_stride, pixel_count) = validate_raw_buffer(bytes, width, height, format)?;
+    match format {
+        PixelFormat::Rgb8 => Ok(bytes.to_vec()),
+        PixelFormat::Rgba8 => {
+            let out_len = pixel_count.checked_mul(3).ok_or_else(|| {
+                CuError::InvalidInput("RGB8 output size overflows usize".to_string())
+            })?;
+            let mut out = Vec::with_capacity(out_len);
+            for px in bytes.chunks_exact(4) {
+                if let [r, g, b, _] = px {
+                    out.extend_from_slice(&[*r, *g, *b]);
+                }
+            }
+            Ok(out)
+        }
+        PixelFormat::Bgra8 => {
+            let out_len = pixel_count.checked_mul(3).ok_or_else(|| {
+                CuError::InvalidInput("RGB8 output size overflows usize".to_string())
+            })?;
+            let mut out = Vec::with_capacity(out_len);
+            for px in bytes.chunks_exact(4) {
+                if let [b, g, r, _] = px {
+                    out.extend_from_slice(&[*r, *g, *b]);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Downsampled `256x160` BT.601 luma grid for fast frame change detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LumaGrid {
+    data: Vec<u8>,
+}
+
+impl LumaGrid {
+    /// Samples a `256x160` BT.601 luma grid from a raw pixel buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CuError::InvalidInput`] if `width` or `height` is zero, if the
+    /// buffer size overflows `usize`, or if `bytes.len()` does not match
+    /// `width * height * format.bytes_per_pixel()`.
+    pub fn from_raw(bytes: &[u8], width: u32, height: u32, format: PixelFormat) -> CuResult<Self> {
+        let (row_stride, _pixel_count) = validate_raw_buffer(bytes, width, height, format)?;
+        let bpp = format.bytes_per_pixel();
+        let mut x_offsets = [0usize; LUMA_GRID_WIDTH];
+        for (gx, slot) in x_offsets.iter_mut().enumerate() {
+            let src_x = ((gx as u64 * u64::from(width)) / LUMA_GRID_WIDTH as u64) as usize;
+            *slot = src_x.saturating_mul(bpp);
+        }
+
+        let mut data = Vec::with_capacity(LUMA_GRID_WIDTH * LUMA_GRID_HEIGHT);
+
+        for gy in 0..LUMA_GRID_HEIGHT {
+            let src_y = ((gy as u64 * u64::from(height)) / LUMA_GRID_HEIGHT as u64) as usize;
+            let row_offset = src_y.saturating_mul(row_stride);
+            let row = row_offset
+                .checked_add(row_stride)
+                .and_then(|end| bytes.get(row_offset..end))
+                .ok_or_else(|| {
+                    CuError::InvalidInput("sampled row offset out of bounds".to_string())
+                })?;
+
+            for &x_off in &x_offsets {
+                let pixel = x_off.checked_add(bpp).and_then(|end| row.get(x_off..end));
+                let (r, g, b) = match (format, pixel) {
+                    (PixelFormat::Rgb8, Some([r, g, b]))
+                    | (PixelFormat::Rgba8, Some([r, g, b, _])) => (*r, *g, *b),
+                    (PixelFormat::Bgra8, Some([b, g, r, _])) => (*r, *g, *b),
+                    _ => {
+                        return Err(CuError::InvalidInput(
+                            "sampled pixel offset out of bounds".to_string(),
+                        ));
+                    }
+                };
+                let luma =
+                    ((77 * u16::from(r) + 150 * u16::from(g) + 29 * u16::from(b)) >> 8) as u8;
+                data.push(luma);
+            }
+        }
+
+        Ok(Self { data })
+    }
+
+    /// Returns the flat row-major luma samples (`LUMA_GRID_WIDTH * LUMA_GRID_HEIGHT`).
+    #[must_use]
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Returns the bounding [`DirtyRect`] in frame coordinates where `self` and
+    /// `other` differ by more than `threshold`, or `None` if unchanged.
+    #[must_use]
+    pub fn diff_rect(
+        &self,
+        other: &Self,
+        threshold: u8,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Option<DirtyRect> {
+        if frame_width == 0 || frame_height == 0 || self.data == other.data {
+            return None;
+        }
+
+        let mut min_gx = usize::MAX;
+        let mut max_gx = 0usize;
+        let mut min_gy = usize::MAX;
+        let mut max_gy = 0usize;
+        let mut any_dirty = false;
+
+        for (idx, (&a, &b)) in self.data.iter().zip(other.data.iter()).enumerate() {
+            if a.abs_diff(b) > threshold {
+                let gx = idx % LUMA_GRID_WIDTH;
+                let gy = idx / LUMA_GRID_WIDTH;
+                min_gx = min_gx.min(gx);
+                max_gx = max_gx.max(gx);
+                min_gy = min_gy.min(gy);
+                max_gy = max_gy.max(gy);
+                any_dirty = true;
+            }
+        }
+
+        if !any_dirty {
+            return None;
+        }
+
+        let x0 = ((min_gx as u64 * u64::from(frame_width)) / LUMA_GRID_WIDTH as u64) as u32;
+        let y0 = ((min_gy as u64 * u64::from(frame_height)) / LUMA_GRID_HEIGHT as u64) as u32;
+        let x1 = (((max_gx + 1) as u64 * u64::from(frame_width)).div_ceil(LUMA_GRID_WIDTH as u64))
+            as u32;
+        let y1 = (((max_gy + 1) as u64 * u64::from(frame_height)).div_ceil(LUMA_GRID_HEIGHT as u64))
+            as u32;
+
+        let x = x0.min(frame_width.saturating_sub(1));
+        let y = y0.min(frame_height.saturating_sub(1));
+        let x1 = x1.clamp(x.saturating_add(1), frame_width);
+        let y1 = y1.clamp(y.saturating_add(1), frame_height);
+
+        Some(DirtyRect {
+            x,
+            y,
+            width: x1.saturating_sub(x),
+            height: y1.saturating_sub(y),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -613,5 +815,123 @@ mod tests {
         let b = b"frame-payload-2";
         assert_eq!(hash_frame(a), hash_frame(a));
         assert_ne!(hash_frame(a), hash_frame(b));
+    }
+
+    #[test]
+    fn bgra8_bytes_per_pixel_and_delta_ignores_alpha() {
+        assert_eq!(PixelFormat::Bgra8.bytes_per_pixel(), 4);
+        let prev = make_frame(64, 64, PixelFormat::Bgra8, 30);
+        let mut curr = prev.clone();
+        for px in curr.chunks_exact_mut(4) {
+            px[3] = 250;
+        }
+        let delta = compute_frame_delta(
+            &prev,
+            &curr,
+            64,
+            64,
+            PixelFormat::Bgra8,
+            FrameDeltaConfig::default(),
+        )
+        .expect("bgra8 delta");
+        assert!(delta.unchanged);
+
+        set_pixel(&mut curr, 64, PixelFormat::Bgra8, 5, 5, [120, 30, 30]);
+        let delta2 = compute_frame_delta(
+            &prev,
+            &curr,
+            64,
+            64,
+            PixelFormat::Bgra8,
+            FrameDeltaConfig::default(),
+        )
+        .expect("bgra8 delta2");
+        assert!(!delta2.unchanged);
+        assert_eq!(delta2.changed_tiles, 1);
+    }
+
+    #[test]
+    fn convert_to_rgb8_handles_all_formats_and_validates_len() {
+        let rgb = vec![10, 20, 30, 40, 50, 60];
+        assert_eq!(
+            convert_to_rgb8(&rgb, 2, 1, PixelFormat::Rgb8).expect("rgb8"),
+            rgb
+        );
+
+        let rgba = vec![10, 20, 30, 255, 40, 50, 60, 0];
+        assert_eq!(
+            convert_to_rgb8(&rgba, 2, 1, PixelFormat::Rgba8).expect("rgba8"),
+            rgb
+        );
+
+        let bgra = vec![30, 20, 10, 255, 60, 50, 40, 0];
+        assert_eq!(
+            convert_to_rgb8(&bgra, 2, 1, PixelFormat::Bgra8).expect("bgra8"),
+            rgb
+        );
+
+        assert!(matches!(
+            convert_to_rgb8(&bgra[..4], 2, 1, PixelFormat::Bgra8),
+            Err(CuError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            convert_to_rgb8(&[], 0, 1, PixelFormat::Rgb8),
+            Err(CuError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn luma_grid_from_raw_handles_normal_small_and_zero_dims() {
+        let normal = make_frame(512, 320, PixelFormat::Bgra8, 100);
+        let grid = LumaGrid::from_raw(&normal, 512, 320, PixelFormat::Bgra8).expect("normal grid");
+        assert_eq!(grid.data().len(), LUMA_GRID_WIDTH * LUMA_GRID_HEIGHT);
+        assert!(grid.data().iter().all(|&v| v == 100));
+
+        // Small frame (<256x160) must sample safely without out-of-bounds.
+        let small = make_frame(32, 20, PixelFormat::Rgb8, 80);
+        let small_grid = LumaGrid::from_raw(&small, 32, 20, PixelFormat::Rgb8).expect("small grid");
+        assert_eq!(small_grid.data().len(), LUMA_GRID_WIDTH * LUMA_GRID_HEIGHT);
+        assert!(small_grid.data().iter().all(|&v| v == 80));
+
+        assert!(matches!(
+            LumaGrid::from_raw(&[], 0, 100, PixelFormat::Rgb8),
+            Err(CuError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            LumaGrid::from_raw(&[], 100, 0, PixelFormat::Rgb8),
+            Err(CuError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn luma_grid_diff_rect_detects_changes_and_ignores_unchanged() {
+        let prev_buf = make_frame(256, 160, PixelFormat::Rgb8, 40);
+        let mut curr_buf = prev_buf.clone();
+        let prev_grid = LumaGrid::from_raw(&prev_buf, 256, 160, PixelFormat::Rgb8).expect("prev");
+        let same_grid = LumaGrid::from_raw(&curr_buf, 256, 160, PixelFormat::Rgb8).expect("same");
+
+        assert_eq!(
+            prev_grid.diff_rect(&same_grid, DEFAULT_LUMA_THRESHOLD, 256, 160),
+            None
+        );
+
+        for y in 40..50 {
+            for x in 100..120 {
+                set_pixel(&mut curr_buf, 256, PixelFormat::Rgb8, x, y, [220, 220, 220]);
+            }
+        }
+        let curr_grid = LumaGrid::from_raw(&curr_buf, 256, 160, PixelFormat::Rgb8).expect("curr");
+        let rect = prev_grid
+            .diff_rect(&curr_grid, DEFAULT_LUMA_THRESHOLD, 256, 160)
+            .expect("dirty rect");
+        assert_eq!(
+            rect,
+            DirtyRect {
+                x: 100,
+                y: 40,
+                width: 20,
+                height: 10,
+            }
+        );
     }
 }

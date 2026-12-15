@@ -16,8 +16,9 @@ name = "axp-cu-server"
 path = "src/main.rs"
 
 [features]
-default = ["plugin-office"]
+default = ["plugin-office", "plugin-browser"]
 plugin-office = ["dep:axp-cu-plugin-office"]
+plugin-browser = ["dep:axp-cu-plugin-browser"]
 
 [dependencies]
 axp-core = { workspace = true }
@@ -27,6 +28,7 @@ axp-cu-macos = { workspace = true }
 axp-cu-osworld = { workspace = true }
 axp-cu-windows = { workspace = true }
 axp-cu-plugin-office = { workspace = true, optional = true }
+axp-cu-plugin-browser = { workspace = true, optional = true }
 axp-proto = { workspace = true }
 axp-transport = { workspace = true }
 axum = { workspace = true }

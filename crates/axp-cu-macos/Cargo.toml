@@ -13,9 +13,14 @@ description = "Native macOS desktop backend for AXP computer-use"
 
 [dependencies]
 axp-cu-core = { workspace = true }
+image = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = { version = "0.24", features = ["highsierra"] }
+xcap = "0.8"
 
 [lints]
 workspace = true

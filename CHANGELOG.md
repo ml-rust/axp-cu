@@ -6,6 +6,17 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Added
+
+- Native OS raw-capture and input fast paths across `axp-cu-macos`, `axp-cu-linux`, and `axp-cu-windows` (with automatic fallback to CLI capture/input paths).
+- `axp-cu-core`: `RawFrame`, `DisplayGeometry`, `ScreenCapture::capture_raw()`, and `LumaGrid` fast downsampled change detection.
+- `axp-cu-server`: raw-frame `MediaCache` integration, `LumaGrid` pre-filtering, `/media/screen.jpg` geometry and sequence headers (`X-Frame-Seq`, `X-Image-Width`, `X-Image-Height`, `X-Display-Width-Pt`, `X-Display-Height-Pt`, `X-Display-Scale`), optional `frame_seq` staleness guard (`stale_target`) on `ui_click` and `ui_scroll`, `--dry-run` validation mode, and `axp-cu-server doctor [--json]` diagnostics subcommand.
+- `axp-cu-plugin-browser` (`plugins/browser`): optional Layer-3 CDP browser automation plugin (`--plugin browser`, feature `plugin-browser`) exposing 8 `browser_*` capabilities (`browser_tabs`, `browser_navigate`, `browser_dom_snapshot`, `browser_click`, `browser_type`, `browser_eval`, `browser_screenshot`, `browser_wait`) with `AXP_CU_CDP_URL` configuration and loopback-only SSRF protection (`AXP_CU_CDP_ALLOW_REMOTE=1`).
+
+### Security
+
+- Redacted and pruned password / secure text fields from desktop accessibility snapshots across `axp-cu-linux`, `axp-cu-macos`, `axp-cu-windows`, and `axp-cu-osworld`, as well as `browser_dom_snapshot`.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added
