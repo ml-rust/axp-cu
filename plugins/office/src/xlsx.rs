@@ -579,7 +579,7 @@ pub(crate) fn build_python_command(script: &str, payload: &Value) -> CuResult<St
     let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload_json);
     let script_b64 = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
     Ok(format!(
-        "python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv[1]).decode(\"utf-8\"))' {script_b64} {payload_b64}"
+        "python3 -c \"import base64,sys; exec(base64.b64decode(sys.argv[1]).decode())\" \"{script_b64}\" \"{payload_b64}\""
     ))
 }
 
@@ -828,7 +828,7 @@ mod tests {
         assert!(!cmd.contains("rm -rf"));
 
         let parts: Vec<&str> = cmd.split_whitespace().collect();
-        let payload_b64 = parts.last().expect("payload b64 arg");
+        let payload_b64 = parts.last().expect("payload b64 arg").trim_matches('"');
         let decoded_bytes = base64::engine::general_purpose::STANDARD
             .decode(payload_b64)
             .expect("decode payload b64");
