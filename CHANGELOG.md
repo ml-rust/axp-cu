@@ -6,16 +6,20 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
 ### Added
 
-- Native OS raw-capture and input fast paths across `axp-cu-macos`, `axp-cu-linux`, and `axp-cu-windows` (with automatic fallback to CLI capture/input paths).
-- `axp-cu-core`: `RawFrame`, `DisplayGeometry`, `ScreenCapture::capture_raw()`, and `LumaGrid` fast downsampled change detection.
-- `axp-cu-server`: raw-frame `MediaCache` integration, `LumaGrid` pre-filtering, `/media/screen.jpg` geometry and sequence headers (`X-Frame-Seq`, `X-Image-Width`, `X-Image-Height`, `X-Display-Width-Pt`, `X-Display-Height-Pt`, `X-Display-Scale`), optional `frame_seq` staleness guard (`stale_target`) on `ui_click` and `ui_scroll`, `--dry-run` validation mode, and `axp-cu-server doctor [--json]` diagnostics subcommand.
-- `axp-cu-plugin-browser` (`plugins/browser`): optional Layer-3 CDP browser automation plugin (`--plugin browser`, feature `plugin-browser`) exposing 8 `browser_*` capabilities (`browser_tabs`, `browser_navigate`, `browser_dom_snapshot`, `browser_click`, `browser_type`, `browser_eval`, `browser_screenshot`, `browser_wait`) with `AXP_CU_CDP_URL` configuration and loopback-only SSRF protection (`AXP_CU_CDP_ALLOW_REMOTE=1`).
+- **Native OS capture and input.** Linux, macOS, and Windows backends now capture screens and send mouse and keyboard input through native OS APIs instead of shelling out to CLI tools, falling back to CLI helpers automatically when native APIs are unavailable.
+- **Browser plugin.** Enable `--plugin browser` to control Chromium over CDP with `browser_tabs`, `browser_navigate`, `browser_dom_snapshot`, `browser_click`, `browser_type`, `browser_eval`, `browser_screenshot`, and `browser_wait`. Configure the endpoint with `AXP_CU_CDP_URL`; remote endpoints are blocked by default unless `AXP_CU_CDP_ALLOW_REMOTE=1` is set.
+- **Compact and incremental accessibility.** Read `desktop://a11y/compact` for a filtered interactive UI tree, or `desktop://a11y/delta?since=<seq>` to receive only added, changed, and removed elements. The server caches snapshots and refreshes them in the background after mutating actions.
+- **Postcondition verification.** `resource_coherent_exec` now accepts optional `path`, `readiness_command`, and `verify_command` parameters to confirm changes across four stages (`applied`, `persisted`, `effective`, and `verified`) within a bounded timeout.
+- **Stale-target protection and display metadata.** `/media/screen.jpg` returns frame sequence and HiDPI display geometry headers (`X-Frame-Seq`, `X-Image-Width`, `X-Image-Height`, `X-Display-*`). Pass `frame_seq` to `ui_click` or `ui_scroll` to abort with `stale_target` if the region changed since capture.
+- **Diagnostics and dry-run mode.** Run `axp-cu-server doctor` (or `doctor --json`) to check desktop capture, input, and accessibility prerequisites. Start the server with `--dry-run` to validate inputs without executing mutating actions.
 
 ### Security
 
-- Redacted and pruned password / secure text fields from desktop accessibility snapshots across `axp-cu-linux`, `axp-cu-macos`, `axp-cu-windows`, and `axp-cu-osworld`, as well as `browser_dom_snapshot`.
+- **Password redaction.** Desktop accessibility snapshots on Linux, macOS, Windows, and OSWorld—as well as `browser_dom_snapshot`—now exclude and redact password and secure text fields before data leaves the server.
 
 ## [0.2.0] - 2026-12-15
 
@@ -47,6 +51,7 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Desktop input.** The Windows, macOS, and Linux backends check input before passing it to platform tools.
 - **Protocol routes.** JPEG endpoints use `/media/*`. JSON-RPC commands use `/`.
 
-[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/ml-rust/axp-cu/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ml-rust/axp-cu/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ml-rust/axp-cu/releases/tag/v0.1.0
