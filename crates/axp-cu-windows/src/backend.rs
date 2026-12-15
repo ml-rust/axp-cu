@@ -64,6 +64,7 @@ impl ShellExecutor for WindowsBackend {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_os = "windows"))]
     use axp_cu_core::CuError;
 
     use super::*;
