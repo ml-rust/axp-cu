@@ -35,6 +35,7 @@ pub fn build_a11y_ps() -> &'static str {
         "    $visited++\n",
         "    try {\n",
         "        $cur = $el.Current\n",
+        "        if ($cur.IsPassword) { continue }\n",
         "        $rect = $cur.BoundingRectangle\n",
         "        if (-not [double]::IsNaN($rect.X) -and -not [double]::IsNaN($rect.Y) -and -not [double]::IsInfinity($rect.Width) -and -not [double]::IsInfinity($rect.Height)) {\n",
         "            $w = [int][Math]::Round($rect.Width)\n",
@@ -96,13 +97,48 @@ fn get_i32(obj: &Map<String, Value>, keys: &[&str]) -> Option<i32> {
     None
 }
 
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> &'a str {
+    match s.get(..prefix.len()) {
+        Some(head) if head.eq_ignore_ascii_case(prefix) => s.get(prefix.len()..).unwrap_or(s),
+        _ => s,
+    }
+}
+
 fn normalize_role(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("ControlType.")
-        .or_else(|| trimmed.strip_prefix("controltype."))
-        .unwrap_or(trimmed);
-    stripped.to_ascii_lowercase()
+    strip_ascii_prefix_ci(raw.trim(), "controltype.").to_ascii_lowercase()
+}
+
+fn is_password_flag(obj: &Map<String, Value>) -> bool {
+    ["is_password", "IsPassword", "isPassword"]
+        .iter()
+        .any(|key| obj.get(*key).and_then(Value::as_bool) == Some(true))
+}
+
+fn is_secure_uia_role(raw: &str) -> bool {
+    let stripped = strip_ascii_prefix_ci(raw.trim(), "controltype.");
+    let mut parts = stripped.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    match (parts.next(), parts.next()) {
+        (None, None) => {
+            let normalized = strip_ascii_prefix_ci(first, "ax");
+            normalized.eq_ignore_ascii_case("password-text")
+                || normalized.eq_ignore_ascii_case("password_text")
+                || normalized.eq_ignore_ascii_case("securetextfield")
+        }
+        (Some(second), None) => {
+            first.eq_ignore_ascii_case("password") && second.eq_ignore_ascii_case("text")
+        }
+        _ => false,
+    }
+}
+
+fn has_secure_uia_role(obj: &Map<String, Value>) -> bool {
+    ["role", "control_type", "ControlType"]
+        .iter()
+        .filter_map(|key| obj.get(*key).and_then(Value::as_str))
+        .any(is_secure_uia_role)
 }
 
 fn extract_bounds(obj: &Map<String, Value>) -> Option<(i32, i32, i32, i32)> {
@@ -175,7 +211,11 @@ pub fn parse_uia_json(raw: &str, max_nodes: usize, max_bytes: usize) -> CuResult
             continue;
         };
 
-        if let Some(Value::Array(children)) = obj.get("children") {
+        if is_password_flag(obj) || has_secure_uia_role(obj) {
+            continue;
+        }
+
+        if let Some(Value::Array(children)) = obj.get("children").or_else(|| obj.get("Children")) {
             for child in children {
                 queue.push_back(child);
             }
@@ -215,7 +255,7 @@ pub fn parse_uia_json(raw: &str, max_nodes: usize, max_bytes: usize) -> CuResult
             break;
         }
 
-        total_bytes += approx_bytes;
+        total_bytes = total_bytes.saturating_add(approx_bytes);
         nodes.push(A11yNode {
             role,
             name: clipped_name,
@@ -261,6 +301,145 @@ mod tests {
         assert!(script.contains("UIAutomationClient"));
         assert!(script.contains("ConvertTo-Json"));
         assert!(script.contains("BoundingRectangle"));
+    }
+
+    #[test]
+    fn probe_script_skips_password_elements_before_reading_or_descending() {
+        let script = build_a11y_ps();
+        let cur_pos = script.find("$cur = $el.Current").expect("reads Current");
+        let pw_pos = script
+            .find("if ($cur.IsPassword) { continue }")
+            .expect("guards IsPassword");
+        let name_pos = script.find("$cur.Name").expect("reads Name");
+        let value_pos = script.find("ValuePattern").expect("reads ValuePattern");
+        let child_pos = script
+            .find("$walker.GetFirstChild($el)")
+            .expect("walks children");
+
+        assert!(cur_pos < pw_pos);
+        assert!(pw_pos < name_pos);
+        assert!(pw_pos < value_pos);
+        assert!(pw_pos < child_pos);
+    }
+
+    #[test]
+    fn parse_uia_json_drops_password_nodes_and_their_children() {
+        let json = r#"[
+            {
+                "role": "ControlType.Edit",
+                "name": "Username",
+                "text": "alice",
+                "IsPassword": false,
+                "x": 10,
+                "y": 10,
+                "w": 200,
+                "h": 28
+            },
+            {
+                "role": "ControlType.Edit",
+                "name": "Password",
+                "text": "secret-pw",
+                "IsPassword": true,
+                "x": 10,
+                "y": 50,
+                "w": 200,
+                "h": 28,
+                "children": [
+                    {
+                        "role": "ControlType.Text",
+                        "name": "nested-pw-child",
+                        "text": "secret-child-1",
+                        "x": 12,
+                        "y": 52,
+                        "w": 100,
+                        "h": 20
+                    }
+                ]
+            },
+            {
+                "role": "ControlType.Edit",
+                "name": "PIN",
+                "text": "1234",
+                "is_password": true,
+                "x": 10,
+                "y": 90,
+                "w": 200,
+                "h": 28,
+                "children": [
+                    {
+                        "role": "ControlType.Button",
+                        "name": "nested-pin-child",
+                        "x": 12,
+                        "y": 92,
+                        "w": 40,
+                        "h": 20
+                    }
+                ]
+            },
+            {
+                "role": "password-text",
+                "name": "SecretRole",
+                "text": "secret-role-val",
+                "x": 10,
+                "y": 130,
+                "w": 200,
+                "h": 28,
+                "children": [
+                    {
+                        "role": "ControlType.Text",
+                        "name": "nested-role-child",
+                        "x": 12,
+                        "y": 132,
+                        "w": 100,
+                        "h": 20
+                    }
+                ]
+            },
+            {
+                "role": "ControlType.Edit",
+                "name": "CamelSecret",
+                "text": "camel-pw",
+                "isPassword": true,
+                "x": 10,
+                "y": 150,
+                "w": 200,
+                "h": 28,
+                "Children": [
+                    {
+                        "role": "ControlType.Text",
+                        "name": "nested-camel-child",
+                        "x": 12,
+                        "y": 152,
+                        "w": 100,
+                        "h": 20
+                    }
+                ]
+            },
+            {
+                "role": "",
+                "ControlType": "CONTROLTYPE.Password  Text",
+                "name": "AliasSecret",
+                "text": "alias-pw",
+                "x": 10,
+                "y": 165,
+                "w": 200,
+                "h": 28
+            },
+            {
+                "role": "ControlType.Button",
+                "name": "Sign In",
+                "text": "",
+                "x": 10,
+                "y": 180,
+                "w": 80,
+                "h": 30
+            }
+        ]"#;
+
+        let snap = parse_uia_json(json, 50, 4096).expect("valid UIA JSON");
+        assert!(!snap.truncated);
+        let names: Vec<&str> = snap.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["Username", "Sign In"]);
     }
 
     #[test]

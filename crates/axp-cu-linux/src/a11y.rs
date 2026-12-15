@@ -19,11 +19,13 @@ INTERESTING_ROLES = {
     "check box", "check-box", "radio button", "radio-button",
     "menu item", "menu-item", "check menu item", "check-menu-item",
     "radio menu item", "radio-menu-item", "text", "entry",
-    "password text", "password-text", "combo box", "combo-box",
+    "combo box", "combo-box",
     "link", "page tab", "page-tab", "tab", "list item", "list-item",
     "tree item", "tree-item", "slider", "spin button", "spin-button",
     "icon", "label", "heading", "frame", "dialog",
 }
+
+SECURE_ROLES = {"password text", "password-text", "password_text"}
 
 def collect_with_gi():
     import gi
@@ -45,7 +47,9 @@ def collect_with_gi():
         if depth > 32:
             continue
         try:
-            role = (acc.get_role_name() or "").strip()
+            role = " ".join((acc.get_role_name() or "").split())
+            if role.lower() in SECURE_ROLES:
+                continue
             name = (acc.get_name() or "").strip()
             text = ""
             try:
@@ -95,7 +99,9 @@ def collect_with_pyatspi():
         if depth > 32:
             continue
         try:
-            role = (acc.getRoleName() or "").strip()
+            role = " ".join((acc.getRoleName() or "").split())
+            if role.lower() in SECURE_ROLES:
+                continue
             name = (acc.name or "").strip()
             text = ""
             try:
@@ -158,6 +164,32 @@ struct RawA11yNode {
     h: i32,
 }
 
+fn strip_ax_prefix_ci(s: &str) -> &str {
+    match s.get(..2) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("ax") => s.get(2..).unwrap_or(s),
+        _ => s,
+    }
+}
+
+fn is_secure_role(role: &str) -> bool {
+    let mut parts = role.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    match (parts.next(), parts.next()) {
+        (None, None) => {
+            let normalized = strip_ax_prefix_ci(first);
+            normalized.eq_ignore_ascii_case("password-text")
+                || normalized.eq_ignore_ascii_case("password_text")
+                || normalized.eq_ignore_ascii_case("securetextfield")
+        }
+        (Some(second), None) => {
+            first.eq_ignore_ascii_case("password") && second.eq_ignore_ascii_case("text")
+        }
+        _ => false,
+    }
+}
+
 /// Parses and prunes raw AT-SPI JSON output into an `A11ySnapshot` bounded by `max_nodes` and `max_bytes`.
 pub fn parse_a11y_json(raw: &str, max_nodes: usize, max_bytes: usize) -> CuResult<A11ySnapshot> {
     let trimmed = raw.trim();
@@ -176,14 +208,13 @@ pub fn parse_a11y_json(raw: &str, max_nodes: usize, max_bytes: usize) -> CuResul
 
     for raw_node in raw_nodes {
         let role = raw_node.role.trim();
+        if role.is_empty() || is_secure_role(role) {
+            continue;
+        }
         let name = raw_node.name.trim();
         let text = raw_node.text.trim();
 
-        if role.is_empty()
-            || (name.is_empty() && text.is_empty())
-            || raw_node.w <= 0
-            || raw_node.h <= 0
-        {
+        if (name.is_empty() && text.is_empty()) || raw_node.w <= 0 || raw_node.h <= 0 {
             continue;
         }
 
@@ -200,7 +231,7 @@ pub fn parse_a11y_json(raw: &str, max_nodes: usize, max_bytes: usize) -> CuResul
             break;
         }
 
-        total_bytes += approx_bytes;
+        total_bytes = total_bytes.saturating_add(approx_bytes);
         nodes.push(A11yNode {
             role: role.to_string(),
             name: clipped_name,
@@ -292,5 +323,71 @@ mod tests {
         let empty = parse_a11y_json("[]", 120, 3_800).unwrap();
         assert!(empty.nodes.is_empty());
         assert!(!empty.truncated);
+    }
+
+    #[test]
+    fn probe_script_excludes_and_prunes_password_roles() {
+        let interesting_start = AT_SPI_PROBE_SCRIPT
+            .find("INTERESTING_ROLES = {")
+            .expect("INTERESTING_ROLES defined");
+        let interesting_end = AT_SPI_PROBE_SCRIPT[interesting_start..]
+            .find('}')
+            .expect("INTERESTING_ROLES closed");
+        let interesting_block =
+            &AT_SPI_PROBE_SCRIPT[interesting_start..interesting_start + interesting_end];
+        assert!(!interesting_block.contains("password text"));
+        assert!(!interesting_block.contains("password-text"));
+
+        assert!(
+            AT_SPI_PROBE_SCRIPT
+                .contains(r#"SECURE_ROLES = {"password text", "password-text", "password_text"}"#)
+        );
+
+        let (gi_body, py_body) = AT_SPI_PROBE_SCRIPT
+            .split_once("def collect_with_pyatspi():")
+            .expect("both collectors present");
+
+        let gi_guard = gi_body
+            .find("if role.lower() in SECURE_ROLES:")
+            .expect("gi checks SECURE_ROLES");
+        let gi_name = gi_body.find("acc.get_name()").expect("gi reads name");
+        let gi_text = gi_body.find("ti.get_text(").expect("gi reads text");
+        let gi_children = gi_body
+            .find("cc = acc.get_child_count()")
+            .expect("gi descends into children");
+        assert!(gi_guard < gi_name);
+        assert!(gi_guard < gi_text);
+        assert!(gi_guard < gi_children);
+
+        let py_guard = py_body
+            .find("if role.lower() in SECURE_ROLES:")
+            .expect("pyatspi checks SECURE_ROLES");
+        let py_name = py_body.find("acc.name").expect("pyatspi reads name");
+        let py_text = py_body.find("ti.getText(").expect("pyatspi reads text");
+        let py_children = py_body
+            .find("children = list(acc)")
+            .expect("pyatspi descends into children");
+        assert!(py_guard < py_name);
+        assert!(py_guard < py_text);
+        assert!(py_guard < py_children);
+    }
+
+    #[test]
+    fn parse_a11y_json_strips_password_roles() {
+        let json = r#"[
+            {"role": "entry", "name": "Username", "text": "alice", "x": 10, "y": 10, "w": 200, "h": 28},
+            {"role": "password-text", "name": "Password", "text": "secret1", "x": 10, "y": 40, "w": 200, "h": 28},
+            {"role": "password text", "name": "Confirm", "text": "secret2", "x": 10, "y": 70, "w": 200, "h": 28},
+            {"role": "password_text", "name": "PIN", "text": "secret3", "x": 10, "y": 100, "w": 200, "h": 28},
+            {"role": "Password Text", "name": "Passphrase", "text": "secret4", "x": 10, "y": 130, "w": 200, "h": 28},
+            {"role": "securetextfield", "name": "Secret", "text": "secret5", "x": 10, "y": 160, "w": 200, "h": 28},
+            {"role": "AXSecureTextField", "name": "MacSecret", "text": "secret6", "x": 10, "y": 190, "w": 200, "h": 28},
+            {"role": "  Password   Text \t ", "name": "SpacedSecret", "text": "secret7", "x": 10, "y": 210, "w": 200, "h": 28},
+            {"role": "push-button", "name": "Sign In", "text": "", "x": 10, "y": 230, "w": 80, "h": 30}
+        ]"#;
+
+        let snap = parse_a11y_json(json, DEFAULT_MAX_A11Y_NODES, DEFAULT_MAX_A11Y_BYTES).unwrap();
+        let names: Vec<&str> = snap.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["Username", "Sign In"]);
     }
 }

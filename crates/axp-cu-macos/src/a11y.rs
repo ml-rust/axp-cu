@@ -11,12 +11,19 @@ pub fn build_ax_probe_jxa(max_nodes: usize) -> String {
         "const se = Application('System Events');\n\
          const procs = se.processes.whose({{ frontmost: true }});\n\
          const out = [];\n\
+         function isSecureRole(raw) {{\n\
+           const s = String(raw || '').trim().replace(/\\s+/g, ' ').toLowerCase().replace(/^ax/, '');\n\
+           return s === 'securetextfield' || s === 'password-text' || s === 'password text' || s === 'password_text';\n\
+         }}\n\
          if (procs.length > 0) {{\n\
            const proc = procs[0];\n\
            function walk(el, depth) {{\n\
              if (out.length >= {max_nodes} || depth > 8) return;\n\
              try {{\n\
                const role = String(el.role() || '');\n\
+               let subrole = '';\n\
+               try {{ subrole = String(el.subrole() || ''); }} catch (e) {{}}\n\
+               if (role === 'AXSecureTextField' || subrole === 'AXSecureTextField' || isSecureRole(role) || isSecureRole(subrole)) return;\n\
                const name = String(el.name() || el.title() || '');\n\
                const val = el.value();\n\
                const text = (val === null || val === undefined) ? '' : String(val);\n\
@@ -48,15 +55,45 @@ pub fn build_ax_probe_jxa(max_nodes: usize) -> String {
     )
 }
 
+fn strip_ax_prefix_ci(s: &str) -> &str {
+    match s.get(..2) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("ax") => s.get(2..).unwrap_or(s),
+        _ => s,
+    }
+}
+
+fn is_secure_ax_role(role: &str) -> bool {
+    let mut parts = role.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    match (parts.next(), parts.next()) {
+        (None, None) => {
+            let normalized = strip_ax_prefix_ci(first);
+            normalized.eq_ignore_ascii_case("securetextfield")
+                || normalized.eq_ignore_ascii_case("password-text")
+                || normalized.eq_ignore_ascii_case("password_text")
+        }
+        (Some(second), None) => {
+            first.eq_ignore_ascii_case("password") && second.eq_ignore_ascii_case("text")
+        }
+        _ => false,
+    }
+}
+
+fn has_secure_ax_field(obj: &serde_json::Map<String, Value>) -> bool {
+    ["role", "AXRole", "subrole", "AXSubrole"]
+        .iter()
+        .filter_map(|key| obj.get(*key).and_then(Value::as_str))
+        .any(is_secure_ax_role)
+}
+
 fn is_interesting_ax_role(role: &str) -> bool {
     let trimmed = role.trim();
-    let stripped = trimmed
-        .strip_prefix("AX")
-        .or_else(|| trimmed.strip_prefix("ax"))
-        .unwrap_or(trimmed);
-    let normalized = stripped.to_ascii_lowercase();
+    let lowered = trimmed.to_ascii_lowercase();
+    let normalized = lowered.strip_prefix("ax").unwrap_or(&lowered);
     matches!(
-        normalized.as_str(),
+        normalized,
         "button"
             | "push-button"
             | "toggle-button"
@@ -71,11 +108,9 @@ fn is_interesting_ax_role(role: &str) -> bool {
             | "radio-menu-item"
             | "textfield"
             | "textarea"
-            | "securetextfield"
             | "searchfield"
             | "text"
             | "entry"
-            | "password-text"
             | "combobox"
             | "combo-box"
             | "popupbutton"
@@ -210,6 +245,10 @@ pub fn parse_ax_json(json_str: &str, max_nodes: usize, max_bytes: usize) -> CuRe
             continue;
         };
 
+        if has_secure_ax_field(obj) {
+            continue;
+        }
+
         if let Some(Value::Array(children)) = obj
             .get("children")
             .or_else(|| obj.get("AXChildren"))
@@ -317,6 +356,144 @@ mod tests {
         assert!(script.contains("Application('System Events')"));
         assert!(script.contains("out.length >= 120"));
         assert!(script.contains("JSON.stringify(out)"));
+    }
+
+    #[test]
+    fn probe_script_checks_secure_field_before_reading_value_or_children() {
+        let script = build_ax_probe_jxa(120);
+        let subrole_pos = script
+            .find("el.subrole()")
+            .expect("probe must inspect subrole");
+        let secure_guard_pos = script
+            .find("AXSecureTextField")
+            .expect("probe must check AXSecureTextField");
+        let name_pos = script.find("el.name()").expect("probe reads name");
+        let value_pos = script.find("el.value()").expect("probe reads value");
+        let children_pos = script
+            .find("el.uiElements()")
+            .expect("probe reads children");
+
+        assert!(subrole_pos < secure_guard_pos);
+        assert!(secure_guard_pos < name_pos);
+        assert!(secure_guard_pos < value_pos);
+        assert!(secure_guard_pos < children_pos);
+    }
+
+    #[test]
+    fn parse_ax_json_drops_secure_fields_and_nested_children() {
+        let payload = r#"{
+            "AXRole": "AXWindow",
+            "AXTitle": "Sign In",
+            "AXPosition": [0, 0],
+            "AXSize": [800, 600],
+            "AXChildren": [
+                {
+                    "AXRole": "AXTextField",
+                    "AXTitle": "Username",
+                    "AXValue": "alice",
+                    "AXPosition": [10, 20],
+                    "AXSize": [200, 24]
+                },
+                {
+                    "AXRole": "AXSecureTextField",
+                    "AXTitle": "Password",
+                    "AXValue": "super-secret-1",
+                    "AXPosition": [10, 50],
+                    "AXSize": [200, 24],
+                    "AXChildren": [
+                        {
+                            "AXRole": "AXStaticText",
+                            "AXTitle": "nested-secret-1",
+                            "AXPosition": [12, 52],
+                            "AXSize": [100, 20]
+                        }
+                    ]
+                },
+                {
+                    "role": "password-text",
+                    "name": "PIN",
+                    "text": "9999",
+                    "x": 10,
+                    "y": 80,
+                    "w": 200,
+                    "h": 24,
+                    "children": [
+                        {
+                            "role": "AXButton",
+                            "name": "nested-secret-2",
+                            "x": 12,
+                            "y": 82,
+                            "w": 50,
+                            "h": 20
+                        }
+                    ]
+                },
+                {
+                    "AXRole": "AXTextField",
+                    "AXSubrole": "AXSecureTextField",
+                    "AXTitle": "Token",
+                    "AXValue": "tok_secret_3",
+                    "AXPosition": [10, 110],
+                    "AXSize": [200, 24],
+                    "uiElements": [
+                        {
+                            "role": "AXStaticText",
+                            "name": "nested-secret-3",
+                            "x": 12,
+                            "y": 112,
+                            "w": 100,
+                            "h": 20
+                        }
+                    ]
+                },
+                {
+                    "role": "AXTextField",
+                    "subrole": "",
+                    "AXSubrole": "  axSecureTextField  ",
+                    "AXTitle": "MaskedAlias",
+                    "AXValue": "alias_secret_4",
+                    "AXPosition": [10, 125],
+                    "AXSize": [200, 24],
+                    "AXChildren": [
+                        {
+                            "role": "AXStaticText",
+                            "name": "nested-secret-4",
+                            "x": 12,
+                            "y": 127,
+                            "w": 100,
+                            "h": 20
+                        }
+                    ]
+                },
+                {
+                    "role": "  Password   Text \t ",
+                    "name": "MultiSpaceSecret",
+                    "text": "space_secret_5",
+                    "x": 10,
+                    "y": 135,
+                    "w": 200,
+                    "h": 24
+                },
+                {
+                    "AXRole": "AXButton",
+                    "AXTitle": "Submit",
+                    "AXPosition": [10, 150],
+                    "AXSize": [80, 28]
+                }
+            ]
+        }"#;
+
+        let snap = parse_ax_json(payload, 50, 4096).expect("valid AX JSON");
+        assert!(!snap.truncated);
+        let names: Vec<&str> = snap.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["Sign In", "Username", "Submit"]);
+        for node in &snap.nodes {
+            assert!(!node.name.contains("secret"));
+            assert!(!node.text.contains("secret"));
+            assert_ne!(node.name, "Password");
+            assert_ne!(node.name, "PIN");
+            assert_ne!(node.name, "Token");
+        }
     }
 
     #[test]
