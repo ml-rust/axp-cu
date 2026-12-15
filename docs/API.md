@@ -94,6 +94,14 @@ curl -sS -X POST http://127.0.0.1:7878/ \
 
 ### 4. Read desktop accessibility state (`state.read`)
 
+`axp-cu-server` caches accessibility snapshots (with proactive invalidation after mutating capabilities) and serves three URIs:
+
+| URI | Payload | Purpose |
+| :--- | :--- | :--- |
+| `desktop://a11y` | Raw `A11ySnapshot` (`{ nodes, truncated }`) | Full backwards-compatible accessibility tree |
+| `desktop://a11y/compact` | `{ seq, nodes, total_nodes, truncated? }` | Filtered interactive controls with deterministic short IDs, `[x, y, w, h]` bounds, and truncated text (empty `name`/`text` omitted) |
+| `desktop://a11y/delta` / `desktop://a11y/delta?since=<seq>` | `A11yDelta` (`{ seq, since_seq?, unchanged, full_reset?, added?, changed?, removed?, total_nodes }`) | Incremental diff against cached `since` sequence (`unchanged: true` when current, `full_reset: true` when `since` is omitted or evicted from history) |
+
 ```sh
 curl -sS -X POST http://127.0.0.1:7878/ \
   -H 'content-type: application/json' \
@@ -104,7 +112,7 @@ curl -sS -X POST http://127.0.0.1:7878/ \
     "params": {
       "session_id": "<SESSION_ID>",
       "cap_token": "<CAP_TOKEN>",
-      "uri": "desktop://a11y"
+      "uri": "desktop://a11y/delta?since=1"
     }
   }'
 ```
@@ -120,7 +128,7 @@ curl -sS -X POST http://127.0.0.1:7878/ \
 | `shell_exec` | `command` | Execute a shell command in the target environment |
 | `screen_capture` | `—` | Capture a PNG screenshot (`{ mime_type, base64 }`) |
 | `resource_inspect_state` | `path` | Inspect file locks, open handles, and sync strategy |
-| `resource_coherent_exec` | `path`, `command`, `reopen?` | Close owning app, run command, reopen cleanly |
+| `resource_coherent_exec` | `path?`, `command`, `reopen?`, `readiness_command?`, `verify_command?`, `verify_timeout_ms?`, `verify_poll_interval_ms?` | Close owning app (if `path` set), run command, reopen cleanly, and report 4-stage postcondition verification (`applied` → `persisted` → `effective` → `verified`) |
 
 ## Binary media plane
 

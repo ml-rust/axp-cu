@@ -4,11 +4,15 @@ use std::sync::Arc;
 
 use axp_core::{Error as AxpError, InProcessOutput, InProcessProvider};
 use axp_cu_core::{
-    ClickButton, CuError, InputInjector, PluginRegistry, ScreenCapture, ShellExecutor,
+    A11yReader, ClickButton, CuError, DEFAULT_POSTCONDITION_POLL_MS,
+    DEFAULT_POSTCONDITION_TIMEOUT_MS, InputInjector, MAX_POSTCONDITION_POLL_MS,
+    MAX_POSTCONDITION_TIMEOUT_MS, MIN_POSTCONDITION_POLL_MS, PluginRegistry, PostconditionSpec,
+    ScreenCapture, ShellExecutor,
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+use crate::a11y_cache::A11yCache;
 use crate::media::MediaCache;
 
 const MAX_SCREEN_COORD: i64 = 32_767;
@@ -91,7 +95,7 @@ fn optional_bool(args: &Value, field: &str) -> Result<Option<bool>, AxpError> {
 fn optional_u64(args: &Value, field: &str) -> Result<Option<u64>, AxpError> {
     match args.get(field) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+        Some(val) => val.as_u64().map(Some).ok_or_else(|| {
             invalid_params(format!("field `{field}` must be a non-negative integer"))
         }),
     }
@@ -190,10 +194,24 @@ pub fn build_plugin_registry(names: &[String]) -> Result<PluginRegistry, String>
     Ok(registry)
 }
 
+fn invalidate_caches<B>(
+    media_cache: Option<&Arc<MediaCache<B>>>,
+    a11y_cache: Option<&Arc<A11yCache<B>>>,
+) where
+    B: ScreenCapture + A11yReader + Send + Sync + 'static,
+{
+    if let Some(cache) = media_cache {
+        cache.invalidate_and_prefetch();
+    }
+    if let Some(cache) = a11y_cache {
+        cache.invalidate_and_prefetch();
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn build_cu_provider<B>(backend: Arc<B>) -> axp_core::Result<InProcessProvider>
 where
-    B: InputInjector + ScreenCapture + ShellExecutor + Send + Sync + 'static,
+    B: InputInjector + ScreenCapture + A11yReader + ShellExecutor + Send + Sync + 'static,
 {
     build_cu_provider_with_plugins(backend, &PluginRegistry::new())
 }
@@ -206,42 +224,46 @@ pub fn build_cu_provider_with_plugins<B>(
     plugins: &PluginRegistry,
 ) -> axp_core::Result<InProcessProvider>
 where
-    B: InputInjector + ScreenCapture + ShellExecutor + Send + Sync + 'static,
+    B: InputInjector + ScreenCapture + A11yReader + ShellExecutor + Send + Sync + 'static,
 {
-    build_cu_provider_with_plugins_and_cache(backend, plugins, None)
+    build_cu_provider_with_plugins_and_cache(backend, plugins, None, None)
 }
 
 /// Builds the app-agnostic AXP computer-use provider, mounts Layer-3
 /// [`CuPlugin`](axp_cu_core::CuPlugin) capabilities, and optionally triggers
-/// `cache.invalidate_and_prefetch()` after successful mutating operations.
+/// `invalidate_and_prefetch()` on the media and accessibility caches after
+/// successful mutating operations.
 #[allow(dead_code)]
 pub fn build_cu_provider_with_plugins_and_cache<B>(
     backend: Arc<B>,
     plugins: &PluginRegistry,
-    cache: Option<Arc<MediaCache<B>>>,
+    media_cache: Option<Arc<MediaCache<B>>>,
+    a11y_cache: Option<Arc<A11yCache<B>>>,
 ) -> axp_core::Result<InProcessProvider>
 where
-    B: InputInjector + ScreenCapture + ShellExecutor + Send + Sync + 'static,
+    B: InputInjector + ScreenCapture + A11yReader + ShellExecutor + Send + Sync + 'static,
 {
-    build_cu_provider_with_options(backend, plugins, cache, false)
+    build_cu_provider_with_options(backend, plugins, media_cache, a11y_cache, false)
 }
 
 /// Builds the app-agnostic AXP computer-use provider with optional Layer-3
-/// plugins, [`MediaCache`] integration, and `dry_run` mode.
+/// plugins, [`MediaCache`] and [`A11yCache`] integration, and `dry_run` mode.
 pub fn build_cu_provider_with_options<B>(
     backend: Arc<B>,
     plugins: &PluginRegistry,
-    cache: Option<Arc<MediaCache<B>>>,
+    media_cache: Option<Arc<MediaCache<B>>>,
+    a11y_cache: Option<Arc<A11yCache<B>>>,
     dry_run: bool,
 ) -> axp_core::Result<InProcessProvider>
 where
-    B: InputInjector + ScreenCapture + ShellExecutor + Send + Sync + 'static,
+    B: InputInjector + ScreenCapture + A11yReader + ShellExecutor + Send + Sync + 'static,
 {
     let mut builder = InProcessProvider::builder("axp_cu");
 
     {
         let b = Arc::clone(&backend);
-        let c = cache.clone();
+        let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
         builder = builder.capability(
             "ui_click",
             "Click at screen coordinates (x, y) on the Ubuntu desktop",
@@ -259,7 +281,8 @@ where
             }),
             move |args, ctx| {
                 let b = Arc::clone(&b);
-                let c = c.clone();
+                let mc = mc.clone();
+                let ac = ac.clone();
                 let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let x = require_coord(args, "x")?;
@@ -268,7 +291,7 @@ where
                     let button = ClickButton::from_str(button_str).map_err(map_cu_err)?;
                     let double = optional_bool(args, "double")?.unwrap_or(false);
                     let frame_seq = optional_u64(args, "frame_seq")?;
-                    if let (Some(seq), Some(cache)) = (frame_seq, c.as_ref()) {
+                    if let (Some(seq), Some(cache)) = (frame_seq, mc.as_ref()) {
                         cache.get_or_refresh().await.map_err(map_cu_err)?;
                         if cache.is_region_stale(seq, x, y, 8) {
                             return Err(invalid_params(format!(
@@ -280,9 +303,7 @@ where
                         return dry_run_output("ui_click", args);
                     }
                     let res = b.click(x, y, button, double).await.map_err(map_cu_err)?;
-                    if let Some(cache) = c.as_ref() {
-                        cache.invalidate_and_prefetch();
-                    }
+                    invalidate_caches(mc.as_ref(), ac.as_ref());
                     InProcessOutput::json(&res)
                 })
             },
@@ -291,7 +312,8 @@ where
 
     {
         let b = Arc::clone(&backend);
-        let c = cache.clone();
+        let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
         builder = builder.capability(
             "ui_type",
             "Type text into the currently focused element",
@@ -306,7 +328,8 @@ where
             }),
             move |args, ctx| {
                 let b = Arc::clone(&b);
-                let c = c.clone();
+                let mc = mc.clone();
+                let ac = ac.clone();
                 let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let text = require_str(args, "text")?;
@@ -315,9 +338,7 @@ where
                         return dry_run_output("ui_type", args);
                     }
                     let res = b.type_text(text, press_enter).await.map_err(map_cu_err)?;
-                    if let Some(cache) = c.as_ref() {
-                        cache.invalidate_and_prefetch();
-                    }
+                    invalidate_caches(mc.as_ref(), ac.as_ref());
                     InProcessOutput::json(&res)
                 })
             },
@@ -326,7 +347,8 @@ where
 
     {
         let b = Arc::clone(&backend);
-        let c = cache.clone();
+        let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
         builder = builder.capability(
             "ui_hotkey",
             "Press a keyboard shortcut combination",
@@ -344,7 +366,8 @@ where
             }),
             move |args, ctx| {
                 let b = Arc::clone(&b);
-                let c = c.clone();
+                let mc = mc.clone();
+                let ac = ac.clone();
                 let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let keys = require_keys(args)?;
@@ -352,9 +375,7 @@ where
                         return dry_run_output("ui_hotkey", args);
                     }
                     let res = b.hotkey(&keys).await.map_err(map_cu_err)?;
-                    if let Some(cache) = c.as_ref() {
-                        cache.invalidate_and_prefetch();
-                    }
+                    invalidate_caches(mc.as_ref(), ac.as_ref());
                     InProcessOutput::json(&res)
                 })
             },
@@ -363,7 +384,8 @@ where
 
     {
         let b = Arc::clone(&backend);
-        let c = cache.clone();
+        let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
         builder = builder.capability(
             "ui_scroll",
             "Scroll at screen coordinates (x, y)",
@@ -380,7 +402,8 @@ where
             }),
             move |args, ctx| {
                 let b = Arc::clone(&b);
-                let c = c.clone();
+                let mc = mc.clone();
+                let ac = ac.clone();
                 let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let x = require_coord(args, "x")?;
@@ -388,7 +411,7 @@ where
                     let clicks =
                         require_i32_range(args, "clicks", MIN_SCROLL_CLICKS, MAX_SCROLL_CLICKS)?;
                     let frame_seq = optional_u64(args, "frame_seq")?;
-                    if let (Some(seq), Some(cache)) = (frame_seq, c.as_ref()) {
+                    if let (Some(seq), Some(cache)) = (frame_seq, mc.as_ref()) {
                         cache.get_or_refresh().await.map_err(map_cu_err)?;
                         if cache.is_region_stale(seq, x, y, 8) {
                             return Err(invalid_params(format!(
@@ -400,9 +423,7 @@ where
                         return dry_run_output("ui_scroll", args);
                     }
                     let res = b.scroll(x, y, clicks).await.map_err(map_cu_err)?;
-                    if let Some(cache) = c.as_ref() {
-                        cache.invalidate_and_prefetch();
-                    }
+                    invalidate_caches(mc.as_ref(), ac.as_ref());
                     InProcessOutput::json(&res)
                 })
             },
@@ -411,7 +432,8 @@ where
 
     {
         let b = Arc::clone(&backend);
-        let c = cache.clone();
+        let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
         builder = builder.capability(
             "shell_exec",
             "Execute a bash shell command directly inside the Ubuntu guest VM",
@@ -425,7 +447,8 @@ where
             }),
             move |args, ctx| {
                 let b = Arc::clone(&b);
-                let c = c.clone();
+                let mc = mc.clone();
+                let ac = ac.clone();
                 let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let cmd = require_non_empty_str(args, "command")?;
@@ -433,9 +456,7 @@ where
                         return dry_run_output("shell_exec", args);
                     }
                     let res = b.exec_shell(cmd).await.map_err(map_cu_err)?;
-                    if let Some(cache) = c.as_ref() {
-                        cache.invalidate_and_prefetch();
-                    }
+                    invalidate_caches(mc.as_ref(), ac.as_ref());
                     InProcessOutput::json(&res)
                 })
             },
@@ -494,42 +515,80 @@ where
 
     {
         let b = Arc::clone(&backend);
-        let c = cache.clone();
+        let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
         builder = builder.capability(
             "resource_coherent_exec",
-            "Mutate a file coherently: close owning app, run shell command, reopen with original flags",
-            "resource_coherent_exec(path: string, command: string, reopen?: boolean) -> object",
+            "Mutate resource coherently: close owner, run command, reopen, and optionally verify postconditions",
+            "resource_coherent_exec(path?: string, command: string, reopen?: boolean, verify_command?: string, readiness_command?: string, verify_timeout_ms?: integer, verify_poll_interval_ms?: integer) -> object",
             json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "minLength": 1 },
                     "command": { "type": "string", "minLength": 1 },
-                    "reopen": { "type": "boolean" }
+                    "reopen": { "type": "boolean" },
+                    "verify_command": { "type": "string", "minLength": 1 },
+                    "readiness_command": { "type": "string", "minLength": 1 },
+                    "verify_timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_POSTCONDITION_TIMEOUT_MS
+                    },
+                    "verify_poll_interval_ms": {
+                        "type": "integer",
+                        "minimum": MIN_POSTCONDITION_POLL_MS,
+                        "maximum": MAX_POSTCONDITION_POLL_MS
+                    }
                 },
-                "required": ["path", "command"]
+                "required": ["command"]
             }),
             move |args, ctx| {
                 let b = Arc::clone(&b);
-                let c = c.clone();
+                let mc = mc.clone();
+                let ac = ac.clone();
                 let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
-                    let path = require_non_empty_str(args, "path")?;
+                    let path = optional_str(args, "path")?;
                     let command = require_non_empty_str(args, "command")?;
                     let reopen = optional_bool(args, "reopen")?;
+                    let verify_command = optional_str(args, "verify_command")?;
+                    let readiness_command = optional_str(args, "readiness_command")?;
+                    let verify_timeout_ms = optional_u64(args, "verify_timeout_ms")?;
+                    let verify_poll_interval_ms = optional_u64(args, "verify_poll_interval_ms")?;
+
+                    let postcondition = if verify_command.is_some()
+                        || readiness_command.is_some()
+                        || verify_timeout_ms.is_some()
+                        || verify_poll_interval_ms.is_some()
+                    {
+                        let spec = PostconditionSpec {
+                            verify_command: verify_command.map(str::to_owned),
+                            readiness_command: readiness_command.map(str::to_owned),
+                            timeout_ms: verify_timeout_ms
+                                .unwrap_or(DEFAULT_POSTCONDITION_TIMEOUT_MS),
+                            poll_interval_ms: verify_poll_interval_ms
+                                .unwrap_or(DEFAULT_POSTCONDITION_POLL_MS),
+                        };
+                        spec.validate().map_err(map_cu_err)?;
+                        Some(spec)
+                    } else {
+                        None
+                    };
+
                     if is_dry_run {
                         return dry_run_output("resource_coherent_exec", args);
                     }
-                    let res = crate::coherence::run_coherent_shell(
+
+                    let res = crate::coherence::execute_coherently(
                         b.as_ref(),
                         path,
                         command,
                         reopen,
+                        postcondition.as_ref(),
                     )
                     .await
                     .map_err(map_cu_err)?;
-                    if let Some(cache) = c.as_ref() {
-                        cache.invalidate_and_prefetch();
-                    }
+                    invalidate_caches(mc.as_ref(), ac.as_ref());
                     InProcessOutput::json(&res)
                 })
             },
@@ -552,7 +611,8 @@ where
             }
             let b = Arc::clone(&backend);
             let p = Arc::clone(plugin);
-            let c = cache.clone();
+            let mc = media_cache.clone();
+            let ac = a11y_cache.clone();
             let cap_name = cap.name.clone();
             let signature = format!("{}(...) -> object", cap.name);
             builder = builder.capability(
@@ -563,7 +623,8 @@ where
                 move |args, ctx| {
                     let b = Arc::clone(&b);
                     let p = Arc::clone(&p);
-                    let c = c.clone();
+                    let mc = mc.clone();
+                    let ac = ac.clone();
                     let cap_name = cap_name.clone();
                     let is_dry_run = dry_run || ctx.dry_run;
                     let read_only = p.is_read_only(&cap_name);
@@ -575,8 +636,8 @@ where
                             .invoke(&cap_name, args.clone(), b.as_ref())
                             .await
                             .map_err(map_cu_err)?;
-                        if !read_only && let Some(cache) = c.as_ref() {
-                            cache.invalidate_and_prefetch();
+                        if !read_only {
+                            invalidate_caches(mc.as_ref(), ac.as_ref());
                         }
                         InProcessOutput::json(&res)
                     })
@@ -635,6 +696,12 @@ mod tests {
 
     impl ShellExecutor for Dummy {
         fn exec_shell(&self, _command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { unreachable!() })
+        }
+    }
+
+    impl A11yReader for Dummy {
+        fn read_a11y(&self) -> BoxFuture<'_, CuResult<axp_cu_core::A11ySnapshot>> {
             Box::pin(async { unreachable!() })
         }
     }
@@ -1001,6 +1068,12 @@ mod tests {
         }
     }
 
+    impl A11yReader for RecordingBackend {
+        fn read_a11y(&self) -> BoxFuture<'_, CuResult<axp_cu_core::A11ySnapshot>> {
+            Box::pin(async { unreachable!() })
+        }
+    }
+
     #[tokio::test]
     async fn frame_seq_rejects_stale_click_and_scroll() {
         let backend = Arc::new(RecordingBackend::new([20, 20, 20, 255]));
@@ -1027,6 +1100,7 @@ mod tests {
             Arc::clone(&backend),
             &PluginRegistry::new(),
             Some(Arc::clone(&cache)),
+            None,
             false,
         )
         .expect("provider");
@@ -1085,6 +1159,7 @@ mod tests {
             Arc::clone(&backend),
             &PluginRegistry::new(),
             Some(Arc::clone(&cache)),
+            None,
             true,
         )
         .expect("dry-run provider");
@@ -1174,6 +1249,12 @@ mod tests {
         }
     }
 
+    impl A11yReader for FailingCaptureBackend {
+        fn read_a11y(&self) -> BoxFuture<'_, CuResult<axp_cu_core::A11ySnapshot>> {
+            Box::pin(async { unreachable!() })
+        }
+    }
+
     #[tokio::test]
     async fn frame_seq_check_propagates_capture_failure_as_execution_failed() {
         let backend = Arc::new(FailingCaptureBackend);
@@ -1182,6 +1263,7 @@ mod tests {
             Arc::clone(&backend),
             &PluginRegistry::new(),
             Some(cache),
+            None,
         )
         .expect("provider");
 
