@@ -37,6 +37,14 @@ pub trait CuPlugin: Send + Sync {
     /// Returns the capabilities provided by this plugin.
     fn capabilities(&self) -> Vec<PluginCapabilitySpec>;
 
+    /// Returns `true` if `capability` is read-only (no desktop/document side effects).
+    ///
+    /// Read-only plugin capabilities execute normally under `--dry-run` and do not
+    /// invalidate the desktop media cache. Defaults to `false` (fail-safe).
+    fn is_read_only(&self, _capability: &str) -> bool {
+        false
+    }
+
     /// Invokes one of this plugin's capabilities using `shell` for execution.
     async fn invoke(
         &self,

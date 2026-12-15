@@ -38,6 +38,10 @@ impl CuPlugin for OfficePlugin {
         }
     }
 
+    fn is_read_only(&self, capability: &str) -> bool {
+        matches!(capability, "office_inspect_sheet" | "office_inspect_doc")
+    }
+
     fn capabilities(&self) -> Vec<PluginCapabilitySpec> {
         vec![
             PluginCapabilitySpec {

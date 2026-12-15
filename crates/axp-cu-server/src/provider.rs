@@ -269,7 +269,7 @@ where
                     let double = optional_bool(args, "double")?.unwrap_or(false);
                     let frame_seq = optional_u64(args, "frame_seq")?;
                     if let (Some(seq), Some(cache)) = (frame_seq, c.as_ref()) {
-                        let _ = cache.get_or_refresh().await;
+                        cache.get_or_refresh().await.map_err(map_cu_err)?;
                         if cache.is_region_stale(seq, x, y, 8) {
                             return Err(invalid_params(format!(
                                 "stale_target: screen region around ({x}, {y}) changed since frame_seq {seq}"
@@ -389,7 +389,7 @@ where
                         require_i32_range(args, "clicks", MIN_SCROLL_CLICKS, MAX_SCROLL_CLICKS)?;
                     let frame_seq = optional_u64(args, "frame_seq")?;
                     if let (Some(seq), Some(cache)) = (frame_seq, c.as_ref()) {
-                        let _ = cache.get_or_refresh().await;
+                        cache.get_or_refresh().await.map_err(map_cu_err)?;
                         if cache.is_region_stale(seq, x, y, 8) {
                             return Err(invalid_params(format!(
                                 "stale_target: screen region around ({x}, {y}) changed since frame_seq {seq}"
@@ -566,15 +566,16 @@ where
                     let c = c.clone();
                     let cap_name = cap_name.clone();
                     let is_dry_run = dry_run || ctx.dry_run;
+                    let read_only = p.is_read_only(&cap_name);
                     Box::pin(async move {
-                        if is_dry_run {
+                        if is_dry_run && !read_only {
                             return dry_run_output(&cap_name, args);
                         }
                         let res = p
                             .invoke(&cap_name, args.clone(), b.as_ref())
                             .await
                             .map_err(map_cu_err)?;
-                        if let Some(cache) = c.as_ref() {
+                        if !read_only && let Some(cache) = c.as_ref() {
                             cache.invalidate_and_prefetch();
                         }
                         InProcessOutput::json(&res)
@@ -1129,5 +1130,96 @@ mod tests {
         );
         let shot_json = shot_out.result.expect("shot json result");
         assert_eq!(shot_json["mime_type"], json!("image/png"));
+    }
+
+    struct FailingCaptureBackend;
+
+    impl ScreenCapture for FailingCaptureBackend {
+        fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+            Box::pin(async { Err(CuError::Backend("display disconnected".to_string())) })
+        }
+    }
+
+    impl InputInjector for FailingCaptureBackend {
+        fn click(
+            &self,
+            _x: i32,
+            _y: i32,
+            _button: ClickButton,
+            _double: bool,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { unreachable!("click must not run when capture fails") })
+        }
+
+        fn type_text(
+            &self,
+            _text: &str,
+            _press_enter: bool,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { unreachable!() })
+        }
+
+        fn hotkey(&self, _keys: &[String]) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { unreachable!() })
+        }
+
+        fn scroll(&self, _x: i32, _y: i32, _clicks: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { unreachable!("scroll must not run when capture fails") })
+        }
+    }
+
+    impl ShellExecutor for FailingCaptureBackend {
+        fn exec_shell(&self, _command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { unreachable!() })
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_seq_check_propagates_capture_failure_as_execution_failed() {
+        let backend = Arc::new(FailingCaptureBackend);
+        let cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let provider = build_cu_provider_with_plugins_and_cache(
+            Arc::clone(&backend),
+            &PluginRegistry::new(),
+            Some(cache),
+        )
+        .expect("provider");
+
+        let ctx = axp_core::InvocationContext {
+            workspace: None,
+            cwd: None,
+            effective_capabilities: axp_core::CapabilitySet::default(),
+            cancel_token: axp_core::CancellationToken::new(),
+            byte_cap: 1024 * 1024,
+            deadline: None,
+            emitter: None,
+            dry_run: false,
+        };
+
+        let click_err = provider
+            .invoke_in_process(
+                "ui_click",
+                &json!({ "x": 10, "y": 20, "frame_seq": 1 }),
+                ctx.clone(),
+            )
+            .await
+            .expect_err("click must fail on capture error");
+        assert!(
+            matches!(click_err, AxpError::ExecutionFailed { .. }),
+            "expected ExecutionFailed, got {click_err:?}"
+        );
+
+        let scroll_err = provider
+            .invoke_in_process(
+                "ui_scroll",
+                &json!({ "x": 10, "y": 20, "clicks": 3, "frame_seq": 1 }),
+                ctx,
+            )
+            .await
+            .expect_err("scroll must fail on capture error");
+        assert!(
+            matches!(scroll_err, AxpError::ExecutionFailed { .. }),
+            "expected ExecutionFailed, got {scroll_err:?}"
+        );
     }
 }
