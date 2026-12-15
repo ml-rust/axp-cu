@@ -148,7 +148,11 @@ fn map_enigo_key(key: &str) -> CuResult<Key> {
 
     let mut chars = trimmed.chars();
     if let (Some(ch), None) = (chars.next(), chars.next()) {
-        return Ok(Key::Unicode(ch));
+        return Ok(match ch {
+            'a'..='z' | 'A'..='Z' => Key::Other(u32::from(ch.to_ascii_uppercase())),
+            '0'..='9' => Key::Other(u32::from(ch)),
+            _ => Key::Unicode(ch),
+        });
     }
 
     Err(CuError::Backend(format!(
