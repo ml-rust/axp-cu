@@ -3,6 +3,7 @@
 //! Exposes a configured computer-use backend over the AXP transport layer.
 mod backend;
 mod coherence;
+mod doctor;
 mod media;
 mod provider;
 mod state;
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use crate::backend::{BackendArg, CuBackend};
 use axp_core::{AxpRuntime, ProviderRegistry};
 use axp_transport::{AppState, ServerPolicy};
-use clap::Parser;
+use clap::{Args as ClapArgs, Parser, Subcommand};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -38,18 +39,31 @@ impl axum::serve::Listener for NoDelayTcpListener {
     }
 }
 
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+enum Command {
+    /// Check host environment, backend capture readiness, and remediation hints
+    Doctor(DoctorArgs),
+}
+
+#[derive(ClapArgs, Debug, PartialEq, Eq)]
+struct DoctorArgs {
+    /// Output diagnostic report as JSON
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "axp-cu-server",
-    about = "AXP bridge server for OSWorld guest VM"
+    about = "AXP bridge server for desktop and OSWorld environments"
 )]
 struct Args {
     /// Computer-use backend to use
-    #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+    #[arg(long, value_enum, default_value_t = BackendArg::Auto, global = true)]
     backend: BackendArg,
 
     /// OSWorld guest VM HTTP server URL
-    #[arg(long)]
+    #[arg(long, global = true)]
     vm_url: Option<String>,
 
     /// TCP address to listen on
@@ -63,11 +77,18 @@ struct Args {
     /// Validate mutating actions without executing them on the backend
     #[arg(long, default_value_t = false)]
     dry_run: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    if let Some(Command::Doctor(doctor_args)) = args.command {
+        return doctor::run(args.backend, args.vm_url.as_deref(), doctor_args.json).await;
+    }
+
     let backend = Arc::new(CuBackend::resolve(
         args.backend,
         args.vm_url.as_deref(),
@@ -119,4 +140,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_server_flags_without_subcommand() {
+        let args = Args::try_parse_from([
+            "axp-cu-server",
+            "--backend",
+            "auto",
+            "--plugin",
+            "browser",
+            "--dry-run",
+        ])
+        .expect("parse server flags");
+
+        assert_eq!(args.backend, BackendArg::Auto);
+        assert_eq!(args.plugins, vec!["browser".to_string()]);
+        assert!(args.dry_run);
+        assert!(args.command.is_none());
+    }
+
+    #[test]
+    fn cli_parses_doctor_subcommand_with_json_and_global_flags() {
+        let doctor_json =
+            Args::try_parse_from(["axp-cu-server", "doctor", "--json"]).expect("parse doctor");
+        assert_eq!(doctor_json.backend, BackendArg::Auto);
+        assert_eq!(
+            doctor_json.command,
+            Some(Command::Doctor(DoctorArgs { json: true }))
+        );
+
+        let doctor_osworld =
+            Args::try_parse_from(["axp-cu-server", "--backend", "osworld", "doctor"])
+                .expect("parse global backend before doctor");
+        assert_eq!(doctor_osworld.backend, BackendArg::Osworld);
+        assert_eq!(
+            doctor_osworld.command,
+            Some(Command::Doctor(DoctorArgs { json: false }))
+        );
+
+        let doctor_after = Args::try_parse_from([
+            "axp-cu-server",
+            "doctor",
+            "--backend",
+            "osworld",
+            "--vm-url",
+            "http://127.0.0.1:5000",
+            "--json",
+        ])
+        .expect("parse global flags after doctor");
+        assert_eq!(doctor_after.backend, BackendArg::Osworld);
+        assert_eq!(
+            doctor_after.vm_url.as_deref(),
+            Some("http://127.0.0.1:5000")
+        );
+        assert_eq!(
+            doctor_after.command,
+            Some(Command::Doctor(DoctorArgs { json: true }))
+        );
+    }
 }
