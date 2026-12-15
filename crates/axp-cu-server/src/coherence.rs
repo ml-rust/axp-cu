@@ -35,6 +35,15 @@ def inspect_resource_raw(target_path):
     lock_real_set = {os.path.realpath(p) for p in lock_files}
 
     target_paths = {abs_path, real_path}
+    chrome_apps = {
+        "chrome",
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    }
+    path_segments = set(abs_path.split(os.sep) + real_path.split(os.sep))
+    is_chrome_config = bool(path_segments & {"google-chrome", "chromium"})
     self_pid = os.getpid()
     owners_map = {}
 
@@ -107,13 +116,33 @@ def inspect_resource_raw(target_path):
                         matched_file = True
                         break
 
+        app_low = app.lower()
+        if not matched_file and app_low in chrome_apps:
+            is_helper = any(arg.startswith("--type=") for arg in parts[1:])
+            if not is_helper:
+                if is_chrome_config:
+                    matched_file = True
+                else:
+                    for idx, arg in enumerate(parts[1:], start=1):
+                        udd = None
+                        if arg.startswith("--user-data-dir="):
+                            udd = arg.split("=", 1)[1]
+                        elif arg == "--user-data-dir" and idx + 1 < len(parts):
+                            udd = parts[idx + 1]
+                        if udd:
+                            udd_real = os.path.realpath(udd)
+                            if real_path == udd_real or real_path.startswith(udd_real + os.sep):
+                                matched_file = True
+                                break
+
         if matched_file:
-            if matched_lock is None and app.lower() == "soffice.bin" and lo_lock in lock_set:
+            if matched_lock is None and app_low == "soffice.bin" and lo_lock in lock_set:
                 matched_lock = lo_lock
             owners_map[pid] = {
                 "pid": pid,
                 "app": app,
                 "lock_file": matched_lock,
+                "cmdline": parts,
             }
 
     owners = [owners_map[p] for p in sorted(owners_map)]
@@ -135,7 +164,21 @@ print(json.dumps(inspect_resource_raw(payload["path"])))
 const TX_SCRIPT_BODY: &str = r#"
 def is_known_app(app):
     low = app.strip().lower()
-    return low in ("soffice.bin", "gimp", "code", "gedit", "evince") or low.startswith("gimp-")
+    return (
+        low in (
+            "soffice.bin",
+            "gimp",
+            "code",
+            "gedit",
+            "evince",
+            "chrome",
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "google-chrome-stable",
+        )
+        or low.startswith("gimp-")
+    )
 
 def is_pid_alive(pid):
     stat_path = f"/proc/{pid}/stat"
@@ -154,7 +197,14 @@ def is_pid_alive(pid):
 
 def pick_reopen_cmd(path, owners):
     for owner in owners:
-        low = owner["app"].strip().lower()
+        low = owner.get("app", "").strip().lower()
+        cmdline = [c for c in owner.get("cmdline", []) if isinstance(c, str) and c]
+        if cmdline:
+            if low == "soffice.bin":
+                if "--norestore" not in cmdline:
+                    cmdline.insert(1, "--norestore")
+                return cmdline, True
+            return cmdline, False
         if low == "soffice.bin":
             return ["libreoffice", "--norestore", path], True
         if low == "gimp" or low.startswith("gimp-"):
@@ -165,6 +215,8 @@ def pick_reopen_cmd(path, owners):
             return ["gedit", path], False
         if low == "evince":
             return ["evince", path], False
+        if low in ("chrome", "chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+            return [low], False
 
     ext = os.path.splitext(path)[1].lower()
     if ext in (".xlsx", ".xls", ".ods", ".docx", ".doc", ".odt", ".pptx", ".ppt", ".odp", ".csv"):
@@ -180,8 +232,9 @@ path = os.path.abspath(tx["path"])
 before_mtime_ns = int(tx.get("before_mtime_ns", 0))
 owners = tx.get("owners", [])
 lock_files = tx.get("lock_files", [])
-edit_body = tx["edit_body"]
-user_payload = tx["payload"]
+shell_command = tx.get("shell_command")
+edit_body = tx.get("edit_body")
+user_payload = tx.get("payload")
 reopen_opt = tx.get("reopen")
 recalc_save = bool(tx.get("recalc_save", False))
 
@@ -225,48 +278,61 @@ if known_pids:
                     sys.stderr.write(f"timed out waiting for lock release {lf}: {exc}\n")
                     sys.exit(1)
 
-# Step 4: Execute atomic edit transaction via temp file + os.replace.
+# Step 4: Execute either a shell command or an atomic temp-file + os.replace edit.
 dirname = os.path.dirname(path) or "."
 os.makedirs(dirname, exist_ok=True)
-fd, tmp_path = tempfile.mkstemp(dir=dirname, prefix=".axp_tx_", suffix=".tmp")
-os.close(fd)
-if os.path.exists(path):
-    try:
-        shutil.copymode(path, tmp_path)
-    except OSError:
-        pass
-try:
-    os.utime(tmp_path, (0, 0))
-except OSError:
-    pass
 
-edit_ns = {
-    "path": path,
-    "tmp_path": tmp_path,
-    "payload": user_payload,
-    "result": {},
-}
-
-try:
-    exec(compile(edit_body, "<coherence_tx_edit>", "exec"), edit_ns)
-    if os.path.exists(tmp_path):
-        st_tmp = os.stat(tmp_path)
-        if st_tmp.st_size > 0 or st_tmp.st_mtime_ns != 0:
-            os.replace(tmp_path, path)
-        else:
-            os.remove(tmp_path)
-except BaseException as exc:
-    if os.path.exists(tmp_path):
+if shell_command is not None:
+    res_cmd = subprocess.run(shell_command, shell=True, capture_output=True, text=True)
+    if res_cmd.returncode != 0:
+        detail = res_cmd.stderr.strip() or res_cmd.stdout.strip()
+        sys.stderr.write(f"shell command failed (exit {res_cmd.returncode}): {detail}\n")
+        sys.exit(1)
+    edit_result = {
+        "returncode": res_cmd.returncode,
+        "stdout": res_cmd.stdout,
+        "stderr": res_cmd.stderr,
+    }
+else:
+    fd, tmp_path = tempfile.mkstemp(dir=dirname, prefix=".axp_tx_", suffix=".tmp")
+    os.close(fd)
+    if os.path.exists(path):
         try:
-            os.remove(tmp_path)
+            shutil.copymode(path, tmp_path)
         except OSError:
             pass
-    if isinstance(exc, SystemExit):
-        raise
-    sys.stderr.write(f"edit transaction failed: {exc}\n")
-    sys.exit(1)
+    try:
+        os.utime(tmp_path, (0, 0))
+    except OSError:
+        pass
 
-edit_result = edit_ns.get("result", {})
+    edit_ns = {
+        "path": path,
+        "tmp_path": tmp_path,
+        "payload": user_payload,
+        "result": {},
+    }
+
+    try:
+        exec(compile(edit_body, "<coherence_tx_edit>", "exec"), edit_ns)
+        if os.path.exists(tmp_path):
+            st_tmp = os.stat(tmp_path)
+            if st_tmp.st_size > 0 or st_tmp.st_mtime_ns != 0:
+                os.replace(tmp_path, path)
+            else:
+                os.remove(tmp_path)
+    except BaseException as exc:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        if isinstance(exc, SystemExit):
+            raise
+        sys.stderr.write(f"edit transaction failed: {exc}\n")
+        sys.exit(1)
+
+    edit_result = edit_ns.get("result", {})
 
 # Step 5: Reopen app if requested/owned, and optionally send Ctrl+S for formula recalc.
 should_reopen = (len(owners) > 0) if reopen_opt is None else bool(reopen_opt)
@@ -505,6 +571,60 @@ pub async fn run_coherent_file_tx<B: ShellExecutor>(
     }))
 }
 
+/// Coordinates a coherent shell command against a file resource:
+/// inspects state, guards against unknown live owners, closes known apps
+/// (recording their `cmdline`), runs `command` via `subprocess.run(command, shell=True)`,
+/// reopens with preserved `cmdline`, and verifies post-action disk state.
+pub async fn run_coherent_shell<B: ShellExecutor>(
+    backend: &B,
+    path: &str,
+    command: &str,
+    reopen: Option<bool>,
+) -> CuResult<Value> {
+    if path.trim().is_empty() {
+        return Err(CuError::InvalidInput(
+            "resource `path` must not be empty".to_string(),
+        ));
+    }
+    if command.trim().is_empty() {
+        return Err(CuError::InvalidInput(
+            "`command` must not be empty".to_string(),
+        ));
+    }
+
+    let pre_state = inspect_resource(backend, path).await?;
+    if pre_state.fallback_to_visual && reopen != Some(false) {
+        return Ok(json!({
+            "ok": false,
+            "fallback_to_visual": true,
+            "state": pre_state,
+        }));
+    }
+
+    let tx_script = format!("{PY_INSPECT_HELPER}\n{TX_SCRIPT_BODY}");
+    let tx_payload = json!({
+        "path": pre_state.path,
+        "before_mtime_ns": pre_state.mtime_ns,
+        "owners": pre_state.owners,
+        "lock_files": pre_state.lock_files,
+        "shell_command": command,
+        "payload": Value::Null,
+        "reopen": reopen,
+        "recalc_save": false,
+    });
+    let val = run_python_json(backend, &tx_script, &tx_payload, "coherence shell").await?;
+    let tx_out: TxScriptOutput = serde_json::from_value(val)
+        .map_err(|e| CuError::Protocol(format!("invalid coherence shell output: {e}")))?;
+    let post_state = tx_out.raw_state.into_resource_state();
+
+    Ok(json!({
+        "ok": true,
+        "result": tx_out.result,
+        "verification": tx_out.verification,
+        "state": post_state,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -514,7 +634,7 @@ mod tests {
     use base64::Engine as _;
     use serde_json::{Value, json};
 
-    use super::{build_python_command, inspect_resource, run_coherent_file_tx};
+    use super::{build_python_command, inspect_resource, run_coherent_file_tx, run_coherent_shell};
 
     struct MockShell {
         commands: Mutex<Vec<String>>,
@@ -699,5 +819,118 @@ mod tests {
         )
         .expect("json");
         assert_eq!(decoded["path"], "/tmp/a 'b' $(id).txt");
+    }
+
+    #[tokio::test]
+    async fn coherent_shell_preserves_chrome_cmdline_and_verifies() {
+        let chrome_cmdline = vec![
+            "/usr/bin/google-chrome".to_string(),
+            "--remote-debugging-port=9222".to_string(),
+            "--no-first-run".to_string(),
+        ];
+        let mock = MockShell::new(vec![
+            ok_json(json!({
+                "path": "/home/user/.config/google-chrome/Default/Preferences",
+                "exists": true,
+                "size_bytes": 1024,
+                "mtime_ns": 1000,
+                "owners": [{
+                    "pid": 512,
+                    "app": "chrome",
+                    "lock_file": null,
+                    "cmdline": chrome_cmdline,
+                }],
+                "lock_files": []
+            })),
+            ok_json(json!({
+                "result": {
+                    "returncode": 0,
+                    "stdout": "updated\n",
+                    "stderr": ""
+                },
+                "verification": {
+                    "verified": true,
+                    "before_mtime_ns": 1000,
+                    "after_mtime_ns": 2000,
+                    "after_size_bytes": 1048,
+                    "reopened": true,
+                    "notes": "file readable; mtime updated; reopened via /usr/bin/google-chrome"
+                },
+                "raw_state": {
+                    "path": "/home/user/.config/google-chrome/Default/Preferences",
+                    "exists": true,
+                    "size_bytes": 1048,
+                    "mtime_ns": 2000,
+                    "owners": [{
+                        "pid": 612,
+                        "app": "chrome",
+                        "lock_file": null,
+                        "cmdline": chrome_cmdline,
+                    }],
+                    "lock_files": []
+                }
+            })),
+        ]);
+
+        let out = run_coherent_shell(
+            &mock,
+            "/home/user/.config/google-chrome/Default/Preferences",
+            "jq '.foo=1' Preferences > tmp && mv tmp Preferences",
+            None,
+        )
+        .await
+        .expect("coherent shell succeeds");
+
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["result"]["returncode"], 0);
+        assert_eq!(out["verification"]["verified"], true);
+        assert_eq!(out["verification"]["reopened"], true);
+        assert_eq!(out["state"]["recommended_strategy"], "close_edit_reopen");
+        assert_eq!(out["state"]["owners"][0]["cmdline"], json!(chrome_cmdline));
+
+        let cmds = mock.recorded_commands();
+        assert_eq!(cmds.len(), 2);
+        let tx_b64 = cmds[1].split_whitespace().last().expect("tx payload b64");
+        let tx_payload: Value = serde_json::from_slice(
+            &base64::engine::general_purpose::STANDARD
+                .decode(tx_b64)
+                .expect("decode tx payload"),
+        )
+        .expect("tx json");
+        assert_eq!(
+            tx_payload["shell_command"],
+            "jq '.foo=1' Preferences > tmp && mv tmp Preferences"
+        );
+        assert_eq!(tx_payload["owners"][0]["cmdline"], json!(chrome_cmdline));
+    }
+
+    #[tokio::test]
+    async fn coherent_shell_rejects_empty_inputs_and_guards_unknown_owner() {
+        let mock_empty = MockShell::new(vec![]);
+        let err = run_coherent_shell(&mock_empty, "/tmp/x", "   ", None)
+            .await
+            .expect_err("empty command must fail");
+        assert!(matches!(err, CuError::InvalidInput(_)));
+        assert!(mock_empty.recorded_commands().is_empty());
+
+        let mock_guard = MockShell::new(vec![ok_json(json!({
+            "path": "/tmp/notes.txt",
+            "exists": true,
+            "size_bytes": 128,
+            "mtime_ns": 500,
+            "owners": [{ "pid": 77, "app": "nano", "lock_file": null, "cmdline": ["nano", "/tmp/notes.txt"] }],
+            "lock_files": []
+        }))]);
+        let res = run_coherent_shell(
+            &mock_guard,
+            "/tmp/notes.txt",
+            "echo hi > /tmp/notes.txt",
+            None,
+        )
+        .await
+        .expect("guard response");
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["fallback_to_visual"], true);
+        assert_eq!(mock_guard.recorded_commands().len(), 1);
     }
 }

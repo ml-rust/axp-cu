@@ -316,6 +316,41 @@ where
     {
         let b = Arc::clone(&backend);
         builder = builder.capability(
+            "resource_coherent_exec",
+            "Mutate a file coherently: close owning app, run shell command, reopen with original flags",
+            "resource_coherent_exec(path: string, command: string, reopen?: boolean) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "minLength": 1 },
+                    "command": { "type": "string", "minLength": 1 },
+                    "reopen": { "type": "boolean" }
+                },
+                "required": ["path", "command"]
+            }),
+            move |args, _ctx| {
+                let b = Arc::clone(&b);
+                Box::pin(async move {
+                    let path = require_non_empty_str(args, "path")?;
+                    let command = require_non_empty_str(args, "command")?;
+                    let reopen = optional_bool(args, "reopen")?;
+                    let res = crate::coherence::run_coherent_shell(
+                        b.as_ref(),
+                        path,
+                        command,
+                        reopen,
+                    )
+                    .await
+                    .map_err(map_cu_err)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        builder = builder.capability(
             "office_inspect_sheet",
             "Inspect sheets, rows, cell values, formulas, and LibreOffice lock state of an .xlsx file",
             "office_inspect_sheet(path: string, sheet?: string, start_row?: integer, max_rows?: integer) -> object",

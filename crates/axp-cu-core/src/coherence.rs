@@ -7,6 +7,8 @@ pub struct ResourceOwner {
     pub app: String,
     #[serde(default)]
     pub lock_file: Option<String>,
+    #[serde(default)]
+    pub cmdline: Vec<String>,
 }
 
 /// Strategy for synchronizing edits to a target file resource.
@@ -61,6 +63,13 @@ pub fn known_app_family(app: &str) -> Option<&'static str> {
         Some("gedit")
     } else if trimmed.eq_ignore_ascii_case("evince") {
         Some("evince")
+    } else if trimmed.eq_ignore_ascii_case("chrome")
+        || trimmed.eq_ignore_ascii_case("chromium")
+        || trimmed.eq_ignore_ascii_case("chromium-browser")
+        || trimmed.eq_ignore_ascii_case("google-chrome")
+        || trimmed.eq_ignore_ascii_case("google-chrome-stable")
+    {
+        Some("chrome")
     } else {
         None
     }
@@ -122,11 +131,15 @@ mod tests {
             "code",
             "gedit",
             "evince",
+            "chrome",
+            "chromium",
+            "google-chrome",
         ] {
             let owners = vec![ResourceOwner {
                 pid: 1001,
                 app: app.to_string(),
                 lock_file: None,
+                cmdline: vec![app.to_string()],
             }];
             assert_eq!(
                 recommend_sync_strategy(&owners, &[]),
@@ -141,11 +154,13 @@ mod tests {
                 pid: 1001,
                 app: "code".to_string(),
                 lock_file: None,
+                cmdline: vec!["code".to_string()],
             },
             ResourceOwner {
                 pid: 1002,
                 app: "code".to_string(),
                 lock_file: None,
+                cmdline: vec!["code".to_string()],
             },
         ];
         assert_eq!(
@@ -158,6 +173,7 @@ mod tests {
             pid: 2001,
             app: "custom_editor".to_string(),
             lock_file: None,
+            cmdline: Vec::new(),
         }];
         assert_eq!(
             recommend_sync_strategy(&unknown_owners, &[]),
@@ -170,11 +186,13 @@ mod tests {
                 pid: 3001,
                 app: "soffice.bin".to_string(),
                 lock_file: Some("/tmp/.~lock.book.xlsx#".to_string()),
+                cmdline: vec!["soffice.bin".to_string()],
             },
             ResourceOwner {
                 pid: 3002,
                 app: "gedit".to_string(),
                 lock_file: None,
+                cmdline: vec!["gedit".to_string()],
             },
         ];
         assert_eq!(
@@ -187,6 +205,22 @@ mod tests {
         assert_eq!(
             recommend_sync_strategy(&[], &orphan_locks),
             (SyncStrategy::VisualFallback, true)
+        );
+    }
+
+    #[test]
+    fn resource_owner_cmdline_defaults_and_roundtrips() {
+        let without_cmdline: ResourceOwner =
+            serde_json::from_str(r#"{"pid":10,"app":"chrome"}"#).expect("deserialize");
+        assert!(without_cmdline.cmdline.is_empty());
+
+        let with_cmdline: ResourceOwner = serde_json::from_str(
+            r#"{"pid":10,"app":"chrome","cmdline":["/usr/bin/google-chrome","--remote-debugging-port=9222"]}"#,
+        )
+        .expect("deserialize with cmdline");
+        assert_eq!(
+            with_cmdline.cmdline,
+            vec!["/usr/bin/google-chrome", "--remote-debugging-port=9222"]
         );
     }
 }
