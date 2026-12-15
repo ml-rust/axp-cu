@@ -39,11 +39,17 @@ It does not bundle display servers or hidden drivers; each platform uses its nat
 
 ## Install
 
-Requires **Rust 1.85+**.
+Use the current stable Rust toolchain.
 
 ```sh
 cargo install axp-cu-server
 cargo add axp-cu
+```
+
+Build from a checkout when the server crate is unavailable on the registry. Cargo still needs crates.io access to fetch uncached dependencies.
+
+```sh
+cargo install --locked --path crates/axp-cu-server
 ```
 
 ## Quick start
@@ -59,20 +65,26 @@ axp-cu-server listening on 127.0.0.1:7878 (backend: linux)
 ```
 
 2. Connect your agent over AXP (`POST /`) to open a session and invoke capabilities (`ui_click`, `ui_type`, `ui_hotkey`, `ui_scroll`, `shell_exec`, `screen_capture`, `resource_inspect_state`, `resource_coherent_exec`).
-3. Grab a live JPEG frame:
+3. Check that the desktop backend can capture a live JPEG. Use `curl.exe` in Windows PowerShell.
 
 ```sh
-curl -sS "http://127.0.0.1:7878/media/screen.jpg?q=75&max_w=1280" -o screen.jpg
+curl -fsS "http://127.0.0.1:7878/media/screen.jpg?q=75&max_w=1280" -o screen.jpg
 ```
+
+4. Check input by calling `ui_type` with test text in a focused scratch editor.
 
 See [docs/API.md](docs/API.md) for full JSON-RPC payloads, WebSocket streaming, and CLI flags.
 
 ## Platforms
 
-- **Linux** — Desktop session with native display/accessibility tools installed.
+- **Linux (Wayland)** — Use a compositor that supports `grim` capture. Input requires `ydotool` and access to its `ydotoold` socket.
+- **Linux (X11)** — Use `xdotool` for input. Capture requires `scrot`, ImageMagick `import`, or FFmpeg with `x11grab`.
+- **Linux accessibility** — Install Python bindings for AT-SPI (`gi` with `Atspi` or `pyatspi`).
 - **macOS** — Grant **Screen Recording** and **Accessibility** permissions to your terminal or binary.
-- **Windows** — Standard Windows desktop session.
+- **Windows** — Run the Windows binary with `--backend windows` from an interactive Windows desktop session. Use this backend for the Windows desktop on a machine with WSL.
 - **OSWorld** — Running OSWorld guest VM (`--backend osworld --vm-url http://127.0.0.1:5000`).
+
+The server needs permission to bind its loopback listener. The agent needs permission to connect to that address.
 
 ## Plugins
 
