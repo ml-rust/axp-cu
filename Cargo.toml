@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "crates/axp-cu-reactive"]
 
 [workspace.package]
 version = "0.1.0"
@@ -25,6 +25,7 @@ axp-transport = { path = "../axp-perf/crates/axp-transport" }
 
 axp-cu-core = { path = "crates/axp-cu-core" }
 axp-cu-osworld = { path = "crates/axp-cu-osworld" }
+axp-cu-reactive = { path = "crates/axp-cu-reactive" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

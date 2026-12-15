@@ -181,6 +181,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "axp-cu-reactive"
+version = "0.1.0"
+dependencies = [
+ "axp-cu-core",
+ "image",
+ "serde",
+]
+
+[[package]]
 name = "axp-cu-server"
 version = "0.1.0"
 dependencies = [

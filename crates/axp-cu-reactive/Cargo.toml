@@ -1,0 +1,14 @@
+[package]
+name = "axp-cu-reactive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+axp-cu-core = { workspace = true }
+image = { workspace = true }
+serde = { workspace = true }
+
+[lints]
+workspace = true
