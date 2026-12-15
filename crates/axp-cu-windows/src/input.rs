@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use crate::shell::WINDOWS_ONLY_ERROR;
 
 const MAX_SCREEN_COORD: i32 = 32_767;
-const MAX_SCROLL_CLICKS: u32 = 1_000;
+pub(crate) const MAX_SCROLL_CLICKS: u32 = 1_000;
 const WHEEL_DELTA: i32 = 120;
 
 #[cfg(target_os = "windows")]
@@ -27,7 +27,7 @@ const USER32_MOUSE_PREAMBLE: &str = concat!(
     "'@\n",
 );
 
-fn validate_coords(x: i32, y: i32) -> CuResult<()> {
+pub(crate) fn validate_coords(x: i32, y: i32) -> CuResult<()> {
     if !(0..=MAX_SCREEN_COORD).contains(&x) || !(0..=MAX_SCREEN_COORD).contains(&y) {
         return Err(CuError::InvalidInput(format!(
             "coordinates ({x}, {y}) out of range [0, {MAX_SCREEN_COORD}]"
@@ -209,6 +209,31 @@ fn map_sendkeys_token(key: &str) -> CuResult<(&'static str, Option<String>)> {
     Err(CuError::InvalidInput(format!(
         "unsupported Windows hotkey key: {key:?}"
     )))
+}
+
+/// Validates a hotkey key sequence before dispatching to native or PowerShell backends.
+pub(crate) fn validate_hotkey_keys(keys: &[String]) -> CuResult<()> {
+    if keys.is_empty() {
+        return Err(CuError::InvalidInput(
+            "hotkey requires at least one key".to_string(),
+        ));
+    }
+
+    let mut has_target = false;
+    for key in keys {
+        let (_, target) = map_sendkeys_token(key)?;
+        if target.is_some() {
+            has_target = true;
+        }
+    }
+
+    if !has_target {
+        return Err(CuError::InvalidInput(
+            "hotkey requires at least one non-modifier key".to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 /// Builds a PowerShell `SendKeys` script for a hotkey combination (e.g. `["ctrl", "c"]`).

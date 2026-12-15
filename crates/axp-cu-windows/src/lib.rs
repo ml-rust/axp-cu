@@ -7,6 +7,8 @@ pub mod a11y;
 pub mod backend;
 pub mod capture;
 pub mod input;
+#[cfg(target_os = "windows")]
+mod native;
 pub mod shell;
 
 pub use backend::WindowsBackend;

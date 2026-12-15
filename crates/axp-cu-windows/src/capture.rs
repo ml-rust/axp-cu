@@ -1,6 +1,7 @@
-use axp_cu_core::{CuError, CuResult, Screenshot};
+use axp_cu_core::{CuError, CuResult, RawFrame, Screenshot, convert_to_rgb8};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
 #[cfg(not(target_os = "windows"))]
 use crate::shell::WINDOWS_ONLY_ERROR;
@@ -82,6 +83,21 @@ pub async fn capture_screen() -> CuResult<Screenshot> {
     }
 }
 
+/// Encodes a [`RawFrame`] into an opaque RGB8 PNG [`Screenshot`].
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn encode_raw_frame_png(frame: &RawFrame) -> CuResult<Screenshot> {
+    let rgb = convert_to_rgb8(&frame.bytes, frame.width, frame.height, frame.format)?;
+    let mut png_bytes = Vec::new();
+    let encoder = PngEncoder::new(&mut png_bytes);
+    encoder
+        .write_image(&rgb, frame.width, frame.height, ExtendedColorType::Rgb8)
+        .map_err(|err| CuError::Backend(format!("PNG encoding failed: {err}")))?;
+    Ok(Screenshot {
+        mime_type: "image/png".to_string(),
+        bytes: png_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,6 +120,20 @@ mod tests {
         let shot = decode_png_base64(&encoded).expect("valid PNG base64 should decode");
         assert_eq!(shot.mime_type, "image/png");
         assert_eq!(shot.bytes, fake_png);
+    }
+
+    #[test]
+    fn encodes_rgba8_raw_frame_to_valid_png() {
+        let frame = RawFrame {
+            width: 2,
+            height: 1,
+            format: axp_cu_core::PixelFormat::Rgba8,
+            bytes: vec![255, 0, 0, 255, 0, 255, 0, 128],
+            display: None,
+        };
+        let shot = encode_raw_frame_png(&frame).expect("RGBA8 frame should encode to PNG");
+        assert_eq!(shot.mime_type, "image/png");
+        assert!(shot.bytes.starts_with(PNG_MAGIC));
     }
 
     #[test]
