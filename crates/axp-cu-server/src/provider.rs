@@ -9,6 +9,8 @@ use axp_cu_core::{
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+use crate::media::MediaCache;
+
 const MAX_SCREEN_COORD: i64 = 32_767;
 const MIN_SCROLL_CLICKS: i64 = -1_000;
 const MAX_SCROLL_CLICKS: i64 = 1_000;
@@ -159,9 +161,24 @@ where
 
 /// Builds the app-agnostic AXP computer-use provider and mounts any
 /// registered Layer-3 [`CuPlugin`](axp_cu_core::CuPlugin) capabilities.
+#[cfg(test)]
 pub fn build_cu_provider_with_plugins<B>(
     backend: Arc<B>,
     plugins: &PluginRegistry,
+) -> axp_core::Result<InProcessProvider>
+where
+    B: InputInjector + ScreenCapture + ShellExecutor + Send + Sync + 'static,
+{
+    build_cu_provider_with_plugins_and_cache(backend, plugins, None)
+}
+
+/// Builds the app-agnostic AXP computer-use provider, mounts Layer-3
+/// [`CuPlugin`](axp_cu_core::CuPlugin) capabilities, and optionally triggers
+/// `cache.invalidate_and_prefetch()` after successful mutating operations.
+pub fn build_cu_provider_with_plugins_and_cache<B>(
+    backend: Arc<B>,
+    plugins: &PluginRegistry,
+    cache: Option<Arc<MediaCache<B>>>,
 ) -> axp_core::Result<InProcessProvider>
 where
     B: InputInjector + ScreenCapture + ShellExecutor + Send + Sync + 'static,
@@ -170,6 +187,7 @@ where
 
     {
         let b = Arc::clone(&backend);
+        let c = cache.clone();
         builder = builder.capability(
             "ui_click",
             "Click at screen coordinates (x, y) on the Ubuntu desktop",
@@ -186,6 +204,7 @@ where
             }),
             move |args, _ctx| {
                 let b = Arc::clone(&b);
+                let c = c.clone();
                 Box::pin(async move {
                     let x = require_coord(args, "x")?;
                     let y = require_coord(args, "y")?;
@@ -193,6 +212,9 @@ where
                     let button = ClickButton::from_str(button_str).map_err(map_cu_err)?;
                     let double = optional_bool(args, "double")?.unwrap_or(false);
                     let res = b.click(x, y, button, double).await.map_err(map_cu_err)?;
+                    if let Some(cache) = c.as_ref() {
+                        cache.invalidate_and_prefetch();
+                    }
                     InProcessOutput::json(&res)
                 })
             },
@@ -201,6 +223,7 @@ where
 
     {
         let b = Arc::clone(&backend);
+        let c = cache.clone();
         builder = builder.capability(
             "ui_type",
             "Type text into the currently focused element",
@@ -215,10 +238,14 @@ where
             }),
             move |args, _ctx| {
                 let b = Arc::clone(&b);
+                let c = c.clone();
                 Box::pin(async move {
                     let text = require_str(args, "text")?;
                     let press_enter = optional_bool(args, "press_enter")?.unwrap_or(false);
                     let res = b.type_text(text, press_enter).await.map_err(map_cu_err)?;
+                    if let Some(cache) = c.as_ref() {
+                        cache.invalidate_and_prefetch();
+                    }
                     InProcessOutput::json(&res)
                 })
             },
@@ -227,6 +254,7 @@ where
 
     {
         let b = Arc::clone(&backend);
+        let c = cache.clone();
         builder = builder.capability(
             "ui_hotkey",
             "Press a keyboard shortcut combination",
@@ -244,9 +272,13 @@ where
             }),
             move |args, _ctx| {
                 let b = Arc::clone(&b);
+                let c = c.clone();
                 Box::pin(async move {
                     let keys = require_keys(args)?;
                     let res = b.hotkey(&keys).await.map_err(map_cu_err)?;
+                    if let Some(cache) = c.as_ref() {
+                        cache.invalidate_and_prefetch();
+                    }
                     InProcessOutput::json(&res)
                 })
             },
@@ -255,6 +287,7 @@ where
 
     {
         let b = Arc::clone(&backend);
+        let c = cache.clone();
         builder = builder.capability(
             "ui_scroll",
             "Scroll at screen coordinates (x, y)",
@@ -270,12 +303,16 @@ where
             }),
             move |args, _ctx| {
                 let b = Arc::clone(&b);
+                let c = c.clone();
                 Box::pin(async move {
                     let x = require_coord(args, "x")?;
                     let y = require_coord(args, "y")?;
                     let clicks =
                         require_i32_range(args, "clicks", MIN_SCROLL_CLICKS, MAX_SCROLL_CLICKS)?;
                     let res = b.scroll(x, y, clicks).await.map_err(map_cu_err)?;
+                    if let Some(cache) = c.as_ref() {
+                        cache.invalidate_and_prefetch();
+                    }
                     InProcessOutput::json(&res)
                 })
             },
@@ -284,6 +321,7 @@ where
 
     {
         let b = Arc::clone(&backend);
+        let c = cache.clone();
         builder = builder.capability(
             "shell_exec",
             "Execute a bash shell command directly inside the Ubuntu guest VM",
@@ -297,9 +335,13 @@ where
             }),
             move |args, _ctx| {
                 let b = Arc::clone(&b);
+                let c = c.clone();
                 Box::pin(async move {
                     let cmd = require_non_empty_str(args, "command")?;
                     let res = b.exec_shell(cmd).await.map_err(map_cu_err)?;
+                    if let Some(cache) = c.as_ref() {
+                        cache.invalidate_and_prefetch();
+                    }
                     InProcessOutput::json(&res)
                 })
             },
@@ -358,6 +400,7 @@ where
 
     {
         let b = Arc::clone(&backend);
+        let c = cache.clone();
         builder = builder.capability(
             "resource_coherent_exec",
             "Mutate a file coherently: close owning app, run shell command, reopen with original flags",
@@ -373,6 +416,7 @@ where
             }),
             move |args, _ctx| {
                 let b = Arc::clone(&b);
+                let c = c.clone();
                 Box::pin(async move {
                     let path = require_non_empty_str(args, "path")?;
                     let command = require_non_empty_str(args, "command")?;
@@ -385,6 +429,9 @@ where
                     )
                     .await
                     .map_err(map_cu_err)?;
+                    if let Some(cache) = c.as_ref() {
+                        cache.invalidate_and_prefetch();
+                    }
                     InProcessOutput::json(&res)
                 })
             },
@@ -407,6 +454,7 @@ where
             }
             let b = Arc::clone(&backend);
             let p = Arc::clone(plugin);
+            let c = cache.clone();
             let cap_name = cap.name.clone();
             let signature = format!("{}(...) -> object", cap.name);
             builder = builder.capability(
@@ -417,6 +465,7 @@ where
                 move |args, _ctx| {
                     let b = Arc::clone(&b);
                     let p = Arc::clone(&p);
+                    let c = c.clone();
                     let cap_name = cap_name.clone();
                     let params = args.clone();
                     Box::pin(async move {
@@ -424,6 +473,9 @@ where
                             .invoke(&cap_name, params, b.as_ref())
                             .await
                             .map_err(map_cu_err)?;
+                        if let Some(cache) = c.as_ref() {
+                            cache.invalidate_and_prefetch();
+                        }
                         InProcessOutput::json(&res)
                     })
                 },

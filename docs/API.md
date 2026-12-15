@@ -1,6 +1,6 @@
 # `axp-cu-server` API & CLI Reference
 
-`axp-cu-server` exposes an [AXP](https://github.com/ml-rust/axp) JSON-RPC control plane on `POST /` and a binary JPEG media plane on `/media/screen.jpg` and `/media/stream`.
+`axp-cu-server` exposes an [AXP](https://github.com/ml-rust/axp) JSON-RPC control plane on `POST /` and a media plane on `/media/screen.jpg`, `/media/delta`, and `/media/stream`.
 
 ## Server CLI flags
 
@@ -112,9 +112,12 @@ curl -sS -X POST http://127.0.0.1:7878/ \
 
 | Endpoint | Query parameters | Purpose |
 | :--- | :--- | :--- |
-| `GET /media/screen.jpg` | `q` (`1..=100`, default `75`), `max_w` (`64..=3840`, default `1280`) | On-demand resized JPEG frame |
-| `GET /media/stream` | `q` (`1..=100`), `max_w` (`64..=3840`), `fps` (`1..=30`, default `10`) | Continuous WebSocket stream of binary JPEG frames |
+| `GET /media/screen.jpg` | `q` (`1..=100`, default `75`), `max_w` (`64..=3840`, default `1280`) | Cached resized JPEG frame with `ETag: "<seq>"` and `Cache-Control: no-cache`; `If-None-Match` returns `304 Not Modified` with an empty body |
+| `GET /media/delta` | `since` (optional `seq`), `q` (`1..=100`, default `75`), `max_w` (`64..=3840`, default `1280`) | JSON tile delta (`{ seq, unchanged, width, height, changed_ratio, dirty_rects, changed_tiles, total_tiles, jpeg_bytes_len }`) against cached `since` frame (falls back to full-frame if `since` is absent, evicted, or resized) |
+| `GET /media/stream` | `q` (`1..=100`), `max_w` (`64..=3840`), `fps` (`1..=30`, default `10`), `dedup` (`0`\|`1`, default `1`) | Continuous WebSocket stream of binary JPEG frames; skips duplicate unchanged frames when `dedup != 0` |
 
 ```sh
-curl -sS "http://127.0.0.1:7878/media/screen.jpg?q=75&max_w=1280" -o screen.jpg
+curl -sS -D - "http://127.0.0.1:7878/media/screen.jpg?q=75&max_w=1280" -o screen.jpg
+curl -sS -H 'If-None-Match: "1"' -i "http://127.0.0.1:7878/media/screen.jpg"
+curl -sS "http://127.0.0.1:7878/media/delta?since=1&q=75&max_w=1280"
 ```

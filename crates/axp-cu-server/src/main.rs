@@ -17,7 +17,8 @@ use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-use crate::provider::{build_cu_provider_with_plugins, build_plugin_registry};
+use crate::media::MediaCache;
+use crate::provider::{build_cu_provider_with_plugins_and_cache, build_plugin_registry};
 use crate::state::DesktopA11yProvider;
 
 struct NoDelayTcpListener(TcpListener);
@@ -70,10 +71,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?);
 
     let plugin_registry = build_plugin_registry(&args.plugins)?;
+    let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
     let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
-    let cu_provider = Arc::new(build_cu_provider_with_plugins(
+    let cu_provider = Arc::new(build_cu_provider_with_plugins_and_cache(
         Arc::clone(&backend),
         &plugin_registry,
+        Some(Arc::clone(&media_cache)),
     )?);
     runtime.register_provider(cu_provider)?;
 
@@ -88,7 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app_state = AppState::with_runtime(runtime).try_with_policy(policy)?;
     let router = axp_transport::build_router(app_state.clone())
-        .merge(media::media_router(Arc::clone(&backend)));
+        .merge(media::media_router(Arc::clone(&media_cache)));
 
     let listener = TcpListener::bind(args.listen).await?;
     eprintln!(
