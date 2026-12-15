@@ -92,6 +92,13 @@ impl CuPlugin for BrowserPlugin {
         }
     }
 
+    fn is_read_only(&self, capability: &str) -> bool {
+        matches!(
+            capability,
+            "browser_dom_snapshot" | "browser_screenshot" | "browser_wait"
+        )
+    }
+
     fn capabilities(&self) -> Vec<PluginCapabilitySpec> {
         vec![
             PluginCapabilitySpec {
@@ -438,6 +445,18 @@ impl BrowserPlugin {
             .call(
                 "Input.dispatchMouseEvent",
                 json!({
+                    "type": "mouseMoved",
+                    "x": x,
+                    "y": y
+                }),
+                rem,
+            )
+            .await?;
+        let rem = remaining_or_timeout(deadline, timeout, "browser_click")?;
+        session
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({
                     "type": "mousePressed",
                     "x": x,
                     "y": y,
@@ -697,6 +716,12 @@ impl BrowserPlugin {
                     remaining,
                 )
                 .await?;
+
+            if let Some(exc) = resp.get("exceptionDetails") {
+                return Err(CuError::Backend(format!(
+                    "browser_wait JS exception: {exc}"
+                )));
+            }
 
             let ready = resp
                 .get("result")
@@ -963,7 +988,12 @@ mod tests {
                                     .get("expression")
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
-                                if expr.contains("BIG_STRING") {
+                                if expr.contains("THROW_ERR") {
+                                    json!({
+                                        "result": { "type": "object", "subtype": "error" },
+                                        "exceptionDetails": { "text": "Uncaught ReferenceError: boom" }
+                                    })
+                                } else if expr.contains("BIG_STRING") {
                                     json!({ "result": { "value": "x".repeat(512) } })
                                 } else if expr.contains("document.querySelector")
                                     || expr.starts_with("Boolean(")
@@ -1232,6 +1262,44 @@ mod tests {
             )
             .await;
         assert!(matches!(bad_target, Err(CuError::InvalidInput(_))));
+
+        http_task.abort();
+        ws_task.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_wait_fails_fast_on_exception_details() {
+        let (cdp_url, http_task, ws_task) = spawn_mock_cdp_server().await;
+        let plugin = BrowserPlugin::new();
+        let shell = DummyShell;
+
+        let started = Instant::now();
+        let err = plugin
+            .invoke(
+                "browser_wait",
+                json!({
+                    "cdp_url": cdp_url,
+                    "expression": "THROW_ERR",
+                    "timeout_ms": 5000,
+                    "poll_ms": 500
+                }),
+                &shell,
+            )
+            .await
+            .expect_err("exceptionDetails must fail fast");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "browser_wait polled instead of failing fast: {:?}",
+            started.elapsed()
+        );
+        match err {
+            CuError::Backend(msg) => assert!(
+                msg.contains("browser_wait JS exception"),
+                "unexpected error message: {msg}"
+            ),
+            other => panic!("expected Backend error, got {other:?}"),
+        }
 
         http_task.abort();
         ws_task.abort();

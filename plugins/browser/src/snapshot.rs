@@ -2,6 +2,7 @@
 //! over Chrome DevTools Protocol (CDP).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::time::Duration;
 
 use axp_cu_core::{CuError, CuResult};
@@ -29,6 +30,19 @@ const INTERACTIVE_ROLES: [&str; 15] = [
 ];
 
 const MAX_BOX_MODEL_ENRICHMENTS: usize = 32;
+
+struct ByteCounter(usize);
+
+impl Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Prunes a CDP `Accessibility.getFullAXTree` response into a compact list of
 /// interactive accessibility nodes with sequential `#N` ref IDs.
@@ -141,7 +155,12 @@ pub fn prune_ax_tree(
         }
 
         let entry_val = Value::Object(entry);
-        let entry_bytes = serde_json::to_string(&entry_val).map_or(0, |s| s.len());
+        let mut counter = ByteCounter(0);
+        let entry_bytes = if serde_json::to_writer(&mut counter, &entry_val).is_ok() {
+            counter.0
+        } else {
+            0
+        };
         let added = if out.is_empty() {
             entry_bytes
         } else {
