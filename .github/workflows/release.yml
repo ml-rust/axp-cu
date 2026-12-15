@@ -55,7 +55,7 @@ jobs:
           VERSION: ${{ needs.validate-version.outputs.version }}
         run: |
           set -euo pipefail
-          CRATES=(axp-cu-core axp-cu-reactive axp-cu-osworld axp-cu-linux axp-cu-macos axp-cu-windows axp-cu axp-cu-server)
+          CRATES=(axp-cu-core axp-cu-plugin-office axp-cu-reactive axp-cu-osworld axp-cu-linux axp-cu-macos axp-cu-windows axp-cu axp-cu-server)
 
           index_has_version() {
             local crate="$1"
