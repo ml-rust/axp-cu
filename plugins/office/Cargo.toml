@@ -1,0 +1,25 @@
+[package]
+name = "axp-cu-plugin-office"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Optional Office (.xlsx) application plugin for axp-cu"
+
+[dependencies]
+async-trait = { workspace = true }
+axp-cu-core = { workspace = true }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

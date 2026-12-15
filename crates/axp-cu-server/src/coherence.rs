@@ -519,6 +519,7 @@ pub async fn inspect_resource<B: ShellExecutor>(
 /// inspects state, guards against unknown live owners, closes known apps,
 /// performs an atomic temp-file + `os.replace` edit, optionally reopens and
 /// triggers Ctrl+S recalculation, and verifies post-edit disk state.
+#[cfg(test)]
 pub async fn run_coherent_file_tx<B: ShellExecutor>(
     backend: &B,
     path: &str,

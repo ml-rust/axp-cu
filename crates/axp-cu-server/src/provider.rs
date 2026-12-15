@@ -1,14 +1,27 @@
+use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use axp_core::{Error as AxpError, InProcessOutput, InProcessProvider};
-use axp_cu_core::{ClickButton, CuError, InputInjector, ScreenCapture, ShellExecutor};
+use axp_cu_core::{
+    ClickButton, CuError, InputInjector, PluginRegistry, ScreenCapture, ShellExecutor,
+};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
 const MAX_SCREEN_COORD: i64 = 32_767;
 const MIN_SCROLL_CLICKS: i64 = -1_000;
 const MAX_SCROLL_CLICKS: i64 = 1_000;
+const CORE_CAPABILITIES: [&str; 8] = [
+    "ui_click",
+    "ui_type",
+    "ui_hotkey",
+    "ui_scroll",
+    "shell_exec",
+    "screen_capture",
+    "resource_inspect_state",
+    "resource_coherent_exec",
+];
 
 fn invalid_params(reason: impl Into<String>) -> AxpError {
     AxpError::InvalidParams {
@@ -73,31 +86,6 @@ fn optional_bool(args: &Value, field: &str) -> Result<Option<bool>, AxpError> {
     }
 }
 
-fn optional_usize_range(
-    args: &Value,
-    field: &str,
-    min: usize,
-    max: usize,
-    default: usize,
-) -> Result<usize, AxpError> {
-    match args.get(field) {
-        None | Some(Value::Null) => Ok(default),
-        Some(val) => {
-            let raw = val.as_u64().ok_or_else(|| {
-                invalid_params(format!("field `{field}` must be a positive integer"))
-            })?;
-            let n = usize::try_from(raw)
-                .map_err(|_| invalid_params(format!("`{field}` value {raw} out of range")))?;
-            if !(min..=max).contains(&n) {
-                return Err(invalid_params(format!(
-                    "`{field}` value {n} out of range [{min}, {max}]"
-                )));
-            }
-            Ok(n)
-        }
-    }
-}
-
 fn require_keys(args: &Value) -> Result<Vec<String>, AxpError> {
     let arr = args
         .get("keys")
@@ -123,7 +111,19 @@ pub(crate) fn build_cu_provider<B>(backend: Arc<B>) -> axp_core::Result<InProces
 where
     B: InputInjector + ScreenCapture + ShellExecutor + Send + Sync + 'static,
 {
-    let mut builder = InProcessProvider::builder("osworld_cu");
+    build_cu_provider_with_plugins(backend, &PluginRegistry::new())
+}
+
+/// Builds the app-agnostic AXP computer-use provider and mounts any
+/// registered Layer-3 [`CuPlugin`](axp_cu_core::CuPlugin) capabilities.
+pub fn build_cu_provider_with_plugins<B>(
+    backend: Arc<B>,
+    plugins: &PluginRegistry,
+) -> axp_core::Result<InProcessProvider>
+where
+    B: InputInjector + ScreenCapture + ShellExecutor + Send + Sync + 'static,
+{
+    let mut builder = InProcessProvider::builder("axp_cu");
 
     {
         let b = Arc::clone(&backend);
@@ -348,98 +348,44 @@ where
         );
     }
 
-    {
-        let b = Arc::clone(&backend);
-        builder = builder.capability(
-            "office_inspect_sheet",
-            "Inspect sheets, rows, cell values, formulas, and LibreOffice lock state of an .xlsx file",
-            "office_inspect_sheet(path: string, sheet?: string, start_row?: integer, max_rows?: integer) -> object",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "minLength": 1 },
-                    "sheet": { "type": "string", "minLength": 1 },
-                    "start_row": { "type": "integer", "minimum": 1 },
-                    "max_rows": { "type": "integer", "minimum": 1, "maximum": 200 }
-                },
-                "required": ["path"]
-            }),
-            move |args, _ctx| {
-                let b = Arc::clone(&b);
-                Box::pin(async move {
-                    let path = require_non_empty_str(args, "path")?;
-                    let sheet = optional_str(args, "sheet")?.filter(|s| !s.trim().is_empty());
-                    let start_row = optional_usize_range(args, "start_row", 1, usize::MAX, 1)?;
-                    let max_rows = optional_usize_range(args, "max_rows", 1, 200, 60)?;
-                    let res = crate::office::inspect_sheet(
-                        b.as_ref(),
-                        path,
-                        sheet,
-                        start_row,
-                        max_rows,
-                    )
-                    .await
-                    .map_err(map_cu_err)?;
-                    InProcessOutput::json(&res)
-                })
-            },
-        );
-    }
+    let mut registered_caps: HashSet<String> =
+        CORE_CAPABILITIES.into_iter().map(str::to_owned).collect();
 
-    {
-        let b = Arc::clone(&backend);
-        builder = builder.capability(
-            "office_edit_cells",
-            "Edit cells in an .xlsx file coherently (edits: [{\"cell\":\"B3\",\"value\":\"x\"}] or {\"B3\":\"x\"})",
-            "office_edit_cells(path: string, edits: array|object, sheet?: string, reopen?: boolean) -> object",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "minLength": 1 },
-                    "sheet": { "type": "string", "minLength": 1 },
-                    "edits": {
-                        "oneOf": [
-                            {
-                                "type": "array",
-                                "minItems": 1,
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "cell": { "type": "string", "minLength": 2 },
-                                        "value": { "type": ["string", "number", "boolean"] },
-                                        "formula": { "type": "string", "minLength": 1 }
-                                    },
-                                    "required": ["cell"]
-                                }
-                            },
-                            {
-                                "type": "object",
-                                "minProperties": 1
-                            }
-                        ]
-                    },
-                    "reopen": { "type": "boolean" }
-                },
-                "required": ["path", "edits"]
-            }),
-            move |args, _ctx| {
-                let b = Arc::clone(&b);
-                Box::pin(async move {
-                    let path = require_non_empty_str(args, "path")?;
-                    let sheet = optional_str(args, "sheet")?.filter(|s| !s.trim().is_empty());
-                    let reopen = optional_bool(args, "reopen")?;
-                    let edits_val = args
-                        .get("edits")
-                        .ok_or_else(|| invalid_params("missing field `edits`"))?;
-                    let edits = crate::office::parse_cell_edits(edits_val).map_err(map_cu_err)?;
-                    let res =
-                        crate::office::edit_cells(b.as_ref(), path, sheet, &edits, reopen)
+    for plugin in plugins.plugins() {
+        for cap in plugin.capabilities() {
+            if cap.name.trim().is_empty() {
+                return Err(invalid_params("plugin capability name must not be empty"));
+            }
+            if !registered_caps.insert(cap.name.clone()) {
+                return Err(invalid_params(format!(
+                    "duplicate capability registration: `{}`",
+                    cap.name
+                )));
+            }
+            let b = Arc::clone(&backend);
+            let p = Arc::clone(plugin);
+            let cap_name = cap.name.clone();
+            let signature = format!("{}(...) -> object", cap.name);
+            builder = builder.capability(
+                &cap.name,
+                &cap.description,
+                &signature,
+                cap.input_schema,
+                move |args, _ctx| {
+                    let b = Arc::clone(&b);
+                    let p = Arc::clone(&p);
+                    let cap_name = cap_name.clone();
+                    let params = args.clone();
+                    Box::pin(async move {
+                        let res = p
+                            .invoke(&cap_name, params, b.as_ref())
                             .await
                             .map_err(map_cu_err)?;
-                    InProcessOutput::json(&res)
-                })
-            },
-        );
+                        InProcessOutput::json(&res)
+                    })
+                },
+            );
+        }
     }
 
     builder.build()
@@ -448,7 +394,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axp_cu_core::{BoxFuture, CuResult, ExecResult, Screenshot};
+    use async_trait::async_trait;
+    use axp_core::Provider as _;
+    use axp_cu_core::{
+        BoxFuture, CuPlugin, CuResult, ExecResult, PluginCapabilitySpec, PluginMetadata, Screenshot,
+    };
 
     struct Dummy;
 
@@ -492,8 +442,124 @@ mod tests {
         }
     }
 
+    struct MockPlugin;
+
+    #[async_trait]
+    impl CuPlugin for MockPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                name: "mock".to_string(),
+                version: "0.1.0".to_string(),
+                description: "Mock Layer-3 plugin".to_string(),
+            }
+        }
+
+        fn capabilities(&self) -> Vec<PluginCapabilitySpec> {
+            vec![PluginCapabilitySpec {
+                name: "mock_custom_action".to_string(),
+                description: "Run a mock plugin action".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "target": { "type": "string" } }
+                }),
+            }]
+        }
+
+        async fn invoke(
+            &self,
+            capability: &str,
+            params: Value,
+            _shell: &dyn ShellExecutor,
+        ) -> CuResult<Value> {
+            Ok(json!({ "capability": capability, "params": params }))
+        }
+    }
+
     #[test]
     fn build_cu_provider_registers_cleanly() {
-        assert!(build_cu_provider(Arc::new(Dummy)).is_ok());
+        let provider = build_cu_provider(Arc::new(Dummy)).expect("core provider builds");
+        let mut caps: Vec<String> = provider
+            .index()
+            .expect("provider index")
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        caps.sort();
+        assert_eq!(
+            caps,
+            vec![
+                "resource_coherent_exec",
+                "resource_inspect_state",
+                "screen_capture",
+                "shell_exec",
+                "ui_click",
+                "ui_hotkey",
+                "ui_scroll",
+                "ui_type",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_cu_provider_with_plugins_mounts_plugin_capabilities() {
+        let mut registry = PluginRegistry::new();
+        registry
+            .register(Arc::new(MockPlugin))
+            .expect("register mock plugin");
+
+        let provider = build_cu_provider_with_plugins(Arc::new(Dummy), &registry)
+            .expect("provider with plugins builds");
+        let caps: Vec<String> = provider
+            .index()
+            .expect("provider index")
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(caps.len(), 9);
+        assert!(caps.iter().any(|c| c == "mock_custom_action"));
+    }
+
+    struct CoreCollisionPlugin;
+
+    #[async_trait]
+    impl CuPlugin for CoreCollisionPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                name: "core-collision".to_string(),
+                version: "0.1.0".to_string(),
+                description: "Attempts to override core capability".to_string(),
+            }
+        }
+
+        fn capabilities(&self) -> Vec<PluginCapabilitySpec> {
+            vec![PluginCapabilitySpec {
+                name: "ui_click".to_string(),
+                description: "Conflicting core capability".to_string(),
+                input_schema: json!({ "type": "object" }),
+            }]
+        }
+
+        async fn invoke(
+            &self,
+            _capability: &str,
+            _params: Value,
+            _shell: &dyn ShellExecutor,
+        ) -> CuResult<Value> {
+            Ok(json!({}))
+        }
+    }
+
+    #[test]
+    fn build_cu_provider_with_plugins_rejects_core_capability_collision() {
+        let mut registry = PluginRegistry::new();
+        registry
+            .register(Arc::new(CoreCollisionPlugin))
+            .expect("registry accepts non-duplicate plugin capability");
+
+        let err = match build_cu_provider_with_plugins(Arc::new(Dummy), &registry) {
+            Ok(_) => panic!("core capability collision must fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, AxpError::InvalidParams { .. }));
     }
 }
