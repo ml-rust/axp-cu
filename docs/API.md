@@ -9,6 +9,7 @@
 | `--backend` | `auto` | Computer-use backend (`auto`, `osworld`, `linux`, `macos`, `windows`) |
 | `--vm-url` | `None` (uses `http://127.0.0.1:5000` for `osworld`) | OSWorld guest VM HTTP server URL |
 | `--listen` | `127.0.0.1:7878` | TCP address to listen on |
+| `--plugin <NAME>` | None (repeatable) | Enable a Layer-3 plugin (supported: `office`) |
 
 ## Control plane (`POST /`)
 

@@ -76,7 +76,7 @@ See [docs/API.md](docs/API.md) for full JSON-RPC payloads, WebSocket streaming, 
 
 ## Plugins
 
-Application-specific capabilities live outside the core server in `plugins/` (such as `plugins/office` for `.xlsx` workbooks). You can also build and mount your own plugins — see [docs/PLUGINS.md](docs/PLUGINS.md).
+Application-specific capabilities live outside the core server in `plugins/` (such as `plugins/office` for `.xlsx` workbooks and `.docx` documents). You can also build and mount your own plugins — see [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Documentation
 

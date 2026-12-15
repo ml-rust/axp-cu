@@ -68,4 +68,4 @@ fn mount_plugins(registry: &mut PluginRegistry) -> CuResult<()> {
 
 ## Mounting into an AXP server
 
-Pass your populated `PluginRegistry` to `build_cu_provider_with_plugins` when constructing the AXP provider so registered plugin capabilities are advertised in `axp.index` and dispatched through `job.start`.
+Pass your populated `PluginRegistry` to `build_cu_provider_with_plugins_and_cache` when constructing the AXP provider so registered plugin capabilities are advertised in `axp.index` and dispatched through `job.start`.

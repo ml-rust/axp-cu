@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
+### Added
+
+- `axp-cu-core`: tile-based `frame_delta` computation (`PixelFormat`, `DirtyRect`, `FrameDeltaConfig`, `FrameDelta`, `compute_frame_delta`, `hash_frame`).
+- `axp-cu-server`: `MediaCache` with single-flight generation tracking, `ETag`/`If-None-Match` (`304 Not Modified`) on `/media/screen.jpg`, `GET /media/delta?since=<seq>`, `/media/stream?dedup=1`, post-action async prefetch, and repeatable `--plugin <NAME>` CLI flag (`--plugin office`).
+- `axp-cu-plugin-office`: `.docx` support (`office_inspect_doc`, `office_edit_doc`) with multi-run XML preservation and atomic coherence.
+
+### Changed
+
+- CI/Release: `Retry-After` handling on crates.io 429 rate limits.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added
@@ -26,5 +38,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Input validation and shell/script injection hardening across PowerShell (`axp-cu-windows`), JXA (`axp-cu-macos`), and `xdotool` (`axp-cu-linux`).
 - Strict separation of the binary JPEG media plane (`/media/*`) from the JSON-RPC control plane.
 
-[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/ml-rust/axp-cu/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ml-rust/axp-cu/releases/tag/v0.1.0
