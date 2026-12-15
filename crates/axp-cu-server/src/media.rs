@@ -85,12 +85,15 @@ enum RawRefreshOutcome {
     },
 }
 
+type EncodedJpegEntry = ((u64, u8, u32), Arc<Vec<u8>>);
+
 /// Single-flight screen cache with bounded history and proactive invalidation.
 pub struct MediaCache<B> {
     backend: Arc<B>,
     refresh_lock: tokio::sync::Mutex<()>,
     state: RwLock<CacheState>,
     invalidation_gen: AtomicU64,
+    encoded_jpeg: RwLock<Option<EncodedJpegEntry>>,
 }
 
 impl<B> MediaCache<B> {
@@ -106,7 +109,43 @@ impl<B> MediaCache<B> {
                 history: VecDeque::with_capacity(MAX_HISTORY),
             }),
             invalidation_gen: AtomicU64::new(1),
+            encoded_jpeg: RwLock::new(None),
         }
+    }
+
+    /// Returns the JPEG-encoded bytes for `(frame.seq, q, max_w)`, reusing the
+    /// cached buffer on hit or encoding on a blocking worker thread on miss.
+    pub async fn get_encoded_jpeg(
+        &self,
+        frame: &CachedFrame,
+        q: u8,
+        max_w: u32,
+    ) -> Result<Arc<Vec<u8>>, String> {
+        let key = (frame.seq, q, max_w);
+        {
+            let guard = self.encoded_jpeg.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_key, bytes)) = guard.as_ref()
+                && *cached_key == key
+            {
+                return Ok(Arc::clone(bytes));
+            }
+        }
+
+        let rgb = Arc::clone(&frame.rgb);
+        let width = frame.width;
+        let height = frame.height;
+        let encoded = tokio::task::spawn_blocking(move || {
+            encode_jpeg_from_rgb(&rgb, width, height, q, max_w)
+        })
+        .await
+        .map_err(|err| format!("jpeg encoding task failed: {err}"))??;
+
+        let arc = Arc::new(encoded);
+        {
+            let mut guard = self.encoded_jpeg.write().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((key, Arc::clone(&arc)));
+        }
+        Ok(arc)
     }
 
     /// Returns the most recently cached frame, if any.
@@ -588,13 +627,8 @@ async fn screen_jpg_handler<B: ScreenCapture + Send + Sync + 'static>(
         return (StatusCode::NOT_MODIFIED, resp_headers).into_response();
     }
 
-    let encoded = tokio::task::spawn_blocking(move || {
-        encode_jpeg_from_rgb(&frame.rgb, frame.width, frame.height, q, max_w)
-    })
-    .await;
-
-    match encoded {
-        Ok(Ok(jpeg)) => {
+    match cache.get_encoded_jpeg(&frame, q, max_w).await {
+        Ok(jpeg) => {
             let mut resp_headers = HeaderMap::new();
             resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
             resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -625,14 +659,9 @@ async fn screen_jpg_handler<B: ScreenCapture + Send + Sync + 'static>(
                     header_value_or_zero(d.scale_factor),
                 );
             }
-            (StatusCode::OK, resp_headers, jpeg).into_response()
+            (StatusCode::OK, resp_headers, (*jpeg).clone()).into_response()
         }
-        Ok(Err(err)) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("jpeg encoding task failed: {err}"),
-        )
-            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     }
 }
 
@@ -677,24 +706,20 @@ async fn delta_handler<B: ScreenCapture + Send + Sync + 'static>(
         .and_then(|seq| cache.frame_by_seq(seq))
         .filter(|prev| prev.width == curr.width && prev.height == curr.height);
 
-    let computed = tokio::task::spawn_blocking(move || -> Result<DeltaResponse, String> {
-        if let Some(prev) = prev_matching {
+    let mut resp = if let Some(prev) = prev_matching {
+        let curr_for_delta = curr.clone();
+        let computed = tokio::task::spawn_blocking(move || -> Result<DeltaResponse, String> {
             let delta = compute_frame_delta(
                 &prev.rgb,
-                &curr.rgb,
-                curr.width,
-                curr.height,
+                &curr_for_delta.rgb,
+                curr_for_delta.width,
+                curr_for_delta.height,
                 PixelFormat::Rgb8,
                 cfg,
             )
             .map_err(|e| format!("compute frame delta failed: {e}"))?;
-            let jpeg_bytes_len = if delta.unchanged {
-                0
-            } else {
-                encode_jpeg_from_rgb(&curr.rgb, curr.width, curr.height, q, max_w)?.len()
-            };
             Ok(DeltaResponse {
-                seq: curr.seq,
+                seq: curr_for_delta.seq,
                 unchanged: delta.unchanged,
                 width: delta.width,
                 height: delta.height,
@@ -702,40 +727,49 @@ async fn delta_handler<B: ScreenCapture + Send + Sync + 'static>(
                 dirty_rects: delta.dirty_rects,
                 changed_tiles: delta.changed_tiles,
                 total_tiles: delta.total_tiles,
-                jpeg_bytes_len,
+                jpeg_bytes_len: 0,
             })
-        } else {
-            let jpeg_bytes_len =
-                encode_jpeg_from_rgb(&curr.rgb, curr.width, curr.height, q, max_w)?.len();
-            Ok(DeltaResponse {
-                seq: curr.seq,
-                unchanged: false,
+        })
+        .await;
+
+        match computed {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("delta computation task failed: {err}"),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        DeltaResponse {
+            seq: curr.seq,
+            unchanged: false,
+            width: curr.width,
+            height: curr.height,
+            changed_ratio: 1.0,
+            dirty_rects: vec![DirtyRect {
+                x: 0,
+                y: 0,
                 width: curr.width,
                 height: curr.height,
-                changed_ratio: 1.0,
-                dirty_rects: vec![DirtyRect {
-                    x: 0,
-                    y: 0,
-                    width: curr.width,
-                    height: curr.height,
-                }],
-                changed_tiles: total_tiles,
-                total_tiles,
-                jpeg_bytes_len,
-            })
+            }],
+            changed_tiles: total_tiles,
+            total_tiles,
+            jpeg_bytes_len: 0,
         }
-    })
-    .await;
+    };
 
-    match computed {
-        Ok(Ok(resp)) => Json(resp).into_response(),
-        Ok(Err(err)) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("delta computation task failed: {err}"),
-        )
-            .into_response(),
+    if !resp.unchanged {
+        match cache.get_encoded_jpeg(&curr, q, max_w).await {
+            Ok(jpeg) => resp.jpeg_bytes_len = jpeg.len(),
+            Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+        }
     }
+
+    Json(resp).into_response()
 }
 
 async fn stream_handler<B: ScreenCapture + Send + Sync + 'static>(
@@ -1525,5 +1559,49 @@ mod tests {
 
         let f2 = cache.refresh_force().await.expect("forced refresh");
         assert_eq!(f2.seq, 2);
+    }
+
+    #[tokio::test]
+    async fn get_encoded_jpeg_caches_by_seq_quality_and_max_width() {
+        let backend = Arc::new(RawMockScreen {
+            frame: Mutex::new(make_raw_bgra(64, 64, [50, 100, 150, 255], None)),
+            raw_captures: AtomicUsize::new(0),
+            png_captures: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+
+        let f1 = cache.get_or_refresh().await.expect("frame 1");
+        let a = cache.get_encoded_jpeg(&f1, 75, 64).await.expect("encode 1");
+        let b = cache
+            .get_encoded_jpeg(&f1, 75, 64)
+            .await
+            .expect("cache hit");
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "identical (seq, q, max_w) must hit cache"
+        );
+
+        // Different quality re-encodes.
+        let c = cache
+            .get_encoded_jpeg(&f1, 50, 64)
+            .await
+            .expect("encode q=50");
+        assert!(!Arc::ptr_eq(&a, &c));
+
+        // Different max_w re-encodes.
+        let d = cache
+            .get_encoded_jpeg(&f1, 50, 32)
+            .await
+            .expect("encode w=32");
+        assert!(!Arc::ptr_eq(&c, &d));
+
+        // Different seq re-encodes.
+        *backend.frame.lock().expect("lock") = make_raw_bgra(64, 64, [200, 200, 200, 255], None);
+        let f2 = cache.refresh_force().await.expect("frame 2");
+        let e = cache
+            .get_encoded_jpeg(&f2, 50, 32)
+            .await
+            .expect("encode f2");
+        assert!(!Arc::ptr_eq(&d, &e));
     }
 }
