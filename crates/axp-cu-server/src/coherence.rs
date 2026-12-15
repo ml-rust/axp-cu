@@ -1,8 +1,11 @@
+use std::io::Write as _;
+
 use axp_cu_core::{
     CoherenceVerification, CuError, CuResult, MAX_POSTCONDITION_OUTPUT_BYTES, PostconditionReport,
     PostconditionSpec, ResourceOwner, ResourceState, ShellExecutor, recommend_sync_strategy,
 };
 use base64::Engine as _;
+use flate2::{Compression, write::ZlibEncoder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -516,10 +519,14 @@ else:
 
 verified = False
 if verify_cmd is not None and effective:
+    verify_ran = False
     while True:
         rem = probe_deadline - time.monotonic()
         if attempts > 0 and rem <= 0:
+            if not verify_ran:
+                verify_stderr = "postcondition deadline exhausted before verify command"
             break
+        verify_ran = True
         attempts += 1
         rc, out_b, err_b, timed_out = run_probe(verify_cmd, max(0.001, rem))
         if timed_out:
@@ -614,9 +621,16 @@ pub(crate) fn build_python_command(script: &str, payload: &Value) -> CuResult<St
     let payload_json = serde_json::to_vec(payload)
         .map_err(|e| CuError::InvalidInput(format!("failed to serialize payload: {e}")))?;
     let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload_json);
-    let script_b64 = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+    encoder
+        .write_all(script.as_bytes())
+        .map_err(|e| CuError::Backend(format!("failed to compress script: {e}")))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| CuError::Backend(format!("failed to finish script compression: {e}")))?;
+    let script_b64 = base64::engine::general_purpose::STANDARD.encode(compressed);
     Ok(format!(
-        "python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv[1]).decode(\"utf-8\"))' {script_b64} {payload_b64}"
+        "python3 -c 'import base64,sys,zlib; exec(zlib.decompress(base64.b64decode(sys.argv[1])).decode())' {script_b64} {payload_b64}"
     ))
 }
 
@@ -1068,6 +1082,39 @@ mod tests {
         assert_eq!(decoded["path"], "/tmp/a 'b' $(id).txt");
     }
 
+    #[test]
+    fn python_command_full_tx_script_stays_under_windows_cli_limit() {
+        let tx_script = format!("{}\n{}", super::PY_INSPECT_HELPER, super::TX_SCRIPT_BODY);
+        let payload = json!({
+            "path": "/home/user/.config/google-chrome/Default/Preferences",
+            "mode": "shell",
+            "shell_command": "python3 -c 'import json; print(1)'",
+            "close_pids": [1234, 5678],
+            "reopen_cmdline": [
+                "/usr/bin/google-chrome",
+                "--remote-debugging-port=9222",
+                "--no-first-run",
+            ],
+            "postcondition": {
+                "readiness_command": "test -f /tmp/ready",
+                "verify_command": "grep -q expected /home/user/.config/google-chrome/Default/Preferences",
+                "timeout_ms": 5000,
+                "poll_interval_ms": 100,
+            },
+            "max_output_bytes": super::MAX_POSTCONDITION_OUTPUT_BYTES,
+        });
+        let cmd = build_python_command(&tx_script, &payload).expect("build full tx cmd");
+        assert!(
+            cmd.len() < 8000,
+            "compressed full tx command ({} bytes) must stay below Windows 8191-char CLI limit",
+            cmd.len()
+        );
+        assert!(
+            !cmd.contains("\\\""),
+            "command must not embed escaped double quotes inside single quotes"
+        );
+    }
+
     #[tokio::test]
     async fn coherent_shell_preserves_chrome_cmdline_and_verifies() {
         let chrome_cmdline = vec![
@@ -1216,7 +1263,7 @@ mod tests {
                 let output = Command::new(python)
                     .args([
                         "-c",
-                        "import base64,sys; exec(base64.b64decode(sys.argv[1]).decode('utf-8'))",
+                        "import base64,sys,zlib; exec(zlib.decompress(base64.b64decode(sys.argv[1])).decode())",
                         &script_b64,
                         &payload_b64,
                     ])
