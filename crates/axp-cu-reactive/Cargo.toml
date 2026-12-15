@@ -15,6 +15,17 @@ description = "Reactive vision and grid target detection for AXP computer-use"
 axp-cu-core = { workspace = true }
 image = { workspace = true }
 serde = { workspace = true }
+thiserror = { workspace = true }
+reqwest = { workspace = true, features = ["rustls"], optional = true }
+base64 = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tract-onnx = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt"], optional = true }
+
+[features]
+default = []
+remote = ["dep:reqwest", "dep:base64", "dep:serde_json"]
+onnx = ["dep:tract-onnx", "dep:tokio"]
 
 [lints]
 workspace = true
