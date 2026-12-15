@@ -18,7 +18,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use crate::media::MediaCache;
-use crate::provider::{build_cu_provider_with_plugins_and_cache, build_plugin_registry};
+use crate::provider::{build_cu_provider_with_options, build_plugin_registry};
 use crate::state::DesktopA11yProvider;
 
 struct NoDelayTcpListener(TcpListener);
@@ -59,6 +59,10 @@ struct Args {
     /// Layer-3 plugins to enable (repeatable; supported: office)
     #[arg(long = "plugin", value_name = "NAME")]
     plugins: Vec<String>,
+
+    /// Validate mutating actions without executing them on the backend
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
 }
 
 #[tokio::main]
@@ -73,10 +77,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let plugin_registry = build_plugin_registry(&args.plugins)?;
     let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
     let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
-    let cu_provider = Arc::new(build_cu_provider_with_plugins_and_cache(
+    let cu_provider = Arc::new(build_cu_provider_with_options(
         Arc::clone(&backend),
         &plugin_registry,
         Some(Arc::clone(&media_cache)),
+        args.dry_run,
     )?);
     runtime.register_provider(cu_provider)?;
 

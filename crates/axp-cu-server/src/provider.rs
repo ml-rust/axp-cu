@@ -88,6 +88,25 @@ fn optional_bool(args: &Value, field: &str) -> Result<Option<bool>, AxpError> {
     }
 }
 
+fn optional_u64(args: &Value, field: &str) -> Result<Option<u64>, AxpError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            invalid_params(format!("field `{field}` must be a non-negative integer"))
+        }),
+    }
+}
+
+fn dry_run_output(capability: &str, args: &Value) -> axp_core::Result<InProcessOutput> {
+    InProcessOutput::json(&json!({
+        "dry_run": true,
+        "planned": {
+            "capability": capability,
+            "params": args
+        }
+    }))
+}
+
 fn require_keys(args: &Value) -> Result<Vec<String>, AxpError> {
     let arr = args
         .get("keys")
@@ -175,10 +194,25 @@ where
 /// Builds the app-agnostic AXP computer-use provider, mounts Layer-3
 /// [`CuPlugin`](axp_cu_core::CuPlugin) capabilities, and optionally triggers
 /// `cache.invalidate_and_prefetch()` after successful mutating operations.
+#[allow(dead_code)]
 pub fn build_cu_provider_with_plugins_and_cache<B>(
     backend: Arc<B>,
     plugins: &PluginRegistry,
     cache: Option<Arc<MediaCache<B>>>,
+) -> axp_core::Result<InProcessProvider>
+where
+    B: InputInjector + ScreenCapture + ShellExecutor + Send + Sync + 'static,
+{
+    build_cu_provider_with_options(backend, plugins, cache, false)
+}
+
+/// Builds the app-agnostic AXP computer-use provider with optional Layer-3
+/// plugins, [`MediaCache`] integration, and `dry_run` mode.
+pub fn build_cu_provider_with_options<B>(
+    backend: Arc<B>,
+    plugins: &PluginRegistry,
+    cache: Option<Arc<MediaCache<B>>>,
+    dry_run: bool,
 ) -> axp_core::Result<InProcessProvider>
 where
     B: InputInjector + ScreenCapture + ShellExecutor + Send + Sync + 'static,
@@ -191,26 +225,40 @@ where
         builder = builder.capability(
             "ui_click",
             "Click at screen coordinates (x, y) on the Ubuntu desktop",
-            "ui_click(x: integer, y: integer, button?: string, double?: boolean) -> object",
+            "ui_click(x: integer, y: integer, button?: string, double?: boolean, frame_seq?: integer) -> object",
             json!({
                 "type": "object",
                 "properties": {
                     "x": { "type": "integer", "minimum": 0, "maximum": MAX_SCREEN_COORD },
                     "y": { "type": "integer", "minimum": 0, "maximum": MAX_SCREEN_COORD },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
-                    "double": { "type": "boolean" }
+                    "double": { "type": "boolean" },
+                    "frame_seq": { "type": "integer", "minimum": 0 }
                 },
                 "required": ["x", "y"]
             }),
-            move |args, _ctx| {
+            move |args, ctx| {
                 let b = Arc::clone(&b);
                 let c = c.clone();
+                let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let x = require_coord(args, "x")?;
                     let y = require_coord(args, "y")?;
                     let button_str = optional_str(args, "button")?.unwrap_or("left");
                     let button = ClickButton::from_str(button_str).map_err(map_cu_err)?;
                     let double = optional_bool(args, "double")?.unwrap_or(false);
+                    let frame_seq = optional_u64(args, "frame_seq")?;
+                    if let (Some(seq), Some(cache)) = (frame_seq, c.as_ref()) {
+                        let _ = cache.get_or_refresh().await;
+                        if cache.is_region_stale(seq, x, y, 8) {
+                            return Err(invalid_params(format!(
+                                "stale_target: screen region around ({x}, {y}) changed since frame_seq {seq}"
+                            )));
+                        }
+                    }
+                    if is_dry_run {
+                        return dry_run_output("ui_click", args);
+                    }
                     let res = b.click(x, y, button, double).await.map_err(map_cu_err)?;
                     if let Some(cache) = c.as_ref() {
                         cache.invalidate_and_prefetch();
@@ -236,12 +284,16 @@ where
                 },
                 "required": ["text"]
             }),
-            move |args, _ctx| {
+            move |args, ctx| {
                 let b = Arc::clone(&b);
                 let c = c.clone();
+                let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let text = require_str(args, "text")?;
                     let press_enter = optional_bool(args, "press_enter")?.unwrap_or(false);
+                    if is_dry_run {
+                        return dry_run_output("ui_type", args);
+                    }
                     let res = b.type_text(text, press_enter).await.map_err(map_cu_err)?;
                     if let Some(cache) = c.as_ref() {
                         cache.invalidate_and_prefetch();
@@ -270,11 +322,15 @@ where
                 },
                 "required": ["keys"]
             }),
-            move |args, _ctx| {
+            move |args, ctx| {
                 let b = Arc::clone(&b);
                 let c = c.clone();
+                let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let keys = require_keys(args)?;
+                    if is_dry_run {
+                        return dry_run_output("ui_hotkey", args);
+                    }
                     let res = b.hotkey(&keys).await.map_err(map_cu_err)?;
                     if let Some(cache) = c.as_ref() {
                         cache.invalidate_and_prefetch();
@@ -291,24 +347,38 @@ where
         builder = builder.capability(
             "ui_scroll",
             "Scroll at screen coordinates (x, y)",
-            "ui_scroll(x: integer, y: integer, clicks: integer) -> object",
+            "ui_scroll(x: integer, y: integer, clicks: integer, frame_seq?: integer) -> object",
             json!({
                 "type": "object",
                 "properties": {
                     "x": { "type": "integer", "minimum": 0, "maximum": MAX_SCREEN_COORD },
                     "y": { "type": "integer", "minimum": 0, "maximum": MAX_SCREEN_COORD },
-                    "clicks": { "type": "integer", "minimum": MIN_SCROLL_CLICKS, "maximum": MAX_SCROLL_CLICKS }
+                    "clicks": { "type": "integer", "minimum": MIN_SCROLL_CLICKS, "maximum": MAX_SCROLL_CLICKS },
+                    "frame_seq": { "type": "integer", "minimum": 0 }
                 },
                 "required": ["x", "y", "clicks"]
             }),
-            move |args, _ctx| {
+            move |args, ctx| {
                 let b = Arc::clone(&b);
                 let c = c.clone();
+                let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let x = require_coord(args, "x")?;
                     let y = require_coord(args, "y")?;
                     let clicks =
                         require_i32_range(args, "clicks", MIN_SCROLL_CLICKS, MAX_SCROLL_CLICKS)?;
+                    let frame_seq = optional_u64(args, "frame_seq")?;
+                    if let (Some(seq), Some(cache)) = (frame_seq, c.as_ref()) {
+                        let _ = cache.get_or_refresh().await;
+                        if cache.is_region_stale(seq, x, y, 8) {
+                            return Err(invalid_params(format!(
+                                "stale_target: screen region around ({x}, {y}) changed since frame_seq {seq}"
+                            )));
+                        }
+                    }
+                    if is_dry_run {
+                        return dry_run_output("ui_scroll", args);
+                    }
                     let res = b.scroll(x, y, clicks).await.map_err(map_cu_err)?;
                     if let Some(cache) = c.as_ref() {
                         cache.invalidate_and_prefetch();
@@ -333,11 +403,15 @@ where
                 },
                 "required": ["command"]
             }),
-            move |args, _ctx| {
+            move |args, ctx| {
                 let b = Arc::clone(&b);
                 let c = c.clone();
+                let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let cmd = require_non_empty_str(args, "command")?;
+                    if is_dry_run {
+                        return dry_run_output("shell_exec", args);
+                    }
                     let res = b.exec_shell(cmd).await.map_err(map_cu_err)?;
                     if let Some(cache) = c.as_ref() {
                         cache.invalidate_and_prefetch();
@@ -414,13 +488,17 @@ where
                 },
                 "required": ["path", "command"]
             }),
-            move |args, _ctx| {
+            move |args, ctx| {
                 let b = Arc::clone(&b);
                 let c = c.clone();
+                let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let path = require_non_empty_str(args, "path")?;
                     let command = require_non_empty_str(args, "command")?;
                     let reopen = optional_bool(args, "reopen")?;
+                    if is_dry_run {
+                        return dry_run_output("resource_coherent_exec", args);
+                    }
                     let res = crate::coherence::run_coherent_shell(
                         b.as_ref(),
                         path,
@@ -462,15 +540,18 @@ where
                 &cap.description,
                 &signature,
                 cap.input_schema,
-                move |args, _ctx| {
+                move |args, ctx| {
                     let b = Arc::clone(&b);
                     let p = Arc::clone(&p);
                     let c = c.clone();
                     let cap_name = cap_name.clone();
-                    let params = args.clone();
+                    let is_dry_run = dry_run || ctx.dry_run;
                     Box::pin(async move {
+                        if is_dry_run {
+                            return dry_run_output(&cap_name, args);
+                        }
                         let res = p
-                            .invoke(&cap_name, params, b.as_ref())
+                            .invoke(&cap_name, args.clone(), b.as_ref())
                             .await
                             .map_err(map_cu_err)?;
                         if let Some(cache) = c.as_ref() {
@@ -740,5 +821,255 @@ mod tests {
         };
         assert!(err.contains("unknown"));
         assert!(err.contains("office"));
+    }
+
+    struct RecordingBackend {
+        raw: std::sync::Mutex<axp_cu_core::RawFrame>,
+        clicks: std::sync::atomic::AtomicUsize,
+        scrolls: std::sync::atomic::AtomicUsize,
+        captures: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RecordingBackend {
+        fn new(bgra: [u8; 4]) -> Self {
+            let mut bytes = Vec::with_capacity(64 * 64 * 4);
+            for _ in 0..(64 * 64) {
+                bytes.extend_from_slice(&bgra);
+            }
+            Self {
+                raw: std::sync::Mutex::new(axp_cu_core::RawFrame {
+                    width: 64,
+                    height: 64,
+                    format: axp_cu_core::PixelFormat::Bgra8,
+                    bytes,
+                    display: None,
+                }),
+                clicks: std::sync::atomic::AtomicUsize::new(0),
+                scrolls: std::sync::atomic::AtomicUsize::new(0),
+                captures: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl ScreenCapture for RecordingBackend {
+        fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+            self.captures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                Ok(Screenshot {
+                    mime_type: "image/png".to_string(),
+                    bytes: b"png".to_vec(),
+                })
+            })
+        }
+
+        fn capture_raw(&self) -> BoxFuture<'_, CuResult<Option<axp_cu_core::RawFrame>>> {
+            let frame = self.raw.lock().expect("raw lock").clone();
+            Box::pin(async move { Ok(Some(frame)) })
+        }
+    }
+
+    impl InputInjector for RecordingBackend {
+        fn click(
+            &self,
+            _x: i32,
+            _y: i32,
+            _button: ClickButton,
+            _double: bool,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.clicks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn type_text(
+            &self,
+            _text: &str,
+            _press_enter: bool,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async {
+                Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn hotkey(&self, _keys: &[String]) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async {
+                Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+
+        fn scroll(&self, _x: i32, _y: i32, _clicks: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.scrolls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    impl ShellExecutor for RecordingBackend {
+        fn exec_shell(&self, _command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async {
+                Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_seq_rejects_stale_click_and_scroll() {
+        let backend = Arc::new(RecordingBackend::new([20, 20, 20, 255]));
+        let cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let f1 = cache.get_or_refresh().await.expect("frame 1");
+        assert_eq!(f1.seq, 1);
+
+        // Mutate region around (50, 50) while leaving (10, 10) unchanged.
+        {
+            let mut raw = backend.raw.lock().expect("raw lock");
+            for y in 46..54 {
+                for x in 46..54 {
+                    let idx = (y * 64 + x) * 4;
+                    raw.bytes[idx] = 240;
+                    raw.bytes[idx + 1] = 240;
+                    raw.bytes[idx + 2] = 240;
+                }
+            }
+        }
+        let f2 = cache.refresh_force().await.expect("frame 2");
+        assert_eq!(f2.seq, 2);
+
+        let provider = build_cu_provider_with_options(
+            Arc::clone(&backend),
+            &PluginRegistry::new(),
+            Some(Arc::clone(&cache)),
+            false,
+        )
+        .expect("provider");
+
+        let ctx = axp_core::InvocationContext {
+            workspace: None,
+            cwd: None,
+            effective_capabilities: axp_core::CapabilitySet::default(),
+            cancel_token: axp_core::CancellationToken::new(),
+            byte_cap: 1024 * 1024,
+            deadline: None,
+            emitter: None,
+            dry_run: false,
+        };
+        // Stale click at (50, 50) against frame_seq 1 must fail.
+        let click_err = provider
+            .invoke_in_process(
+                "ui_click",
+                &json!({ "x": 50, "y": 50, "frame_seq": 1 }),
+                ctx.clone(),
+            )
+            .await
+            .expect_err("stale click must fail");
+        assert!(click_err.to_string().contains("stale_target"));
+        assert_eq!(backend.clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Stale scroll at (50, 50) against frame_seq 1 must fail.
+        let scroll_err = provider
+            .invoke_in_process(
+                "ui_scroll",
+                &json!({ "x": 50, "y": 50, "clicks": 3, "frame_seq": 1 }),
+                ctx.clone(),
+            )
+            .await
+            .expect_err("stale scroll must fail");
+        assert!(scroll_err.to_string().contains("stale_target"));
+        assert_eq!(backend.scrolls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Unchanged region (10, 10) against frame_seq 1 succeeds.
+        provider
+            .invoke_in_process(
+                "ui_click",
+                &json!({ "x": 10, "y": 10, "frame_seq": 1 }),
+                ctx,
+            )
+            .await
+            .expect("unchanged click succeeds");
+        assert_eq!(backend.clicks.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dry_run_validates_skips_mutations_and_allows_read_only() {
+        let backend = Arc::new(RecordingBackend::new([30, 30, 30, 255]));
+        let cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let provider = build_cu_provider_with_options(
+            Arc::clone(&backend),
+            &PluginRegistry::new(),
+            Some(Arc::clone(&cache)),
+            true,
+        )
+        .expect("dry-run provider");
+
+        let ctx = axp_core::InvocationContext {
+            workspace: None,
+            cwd: None,
+            effective_capabilities: axp_core::CapabilitySet::default(),
+            cancel_token: axp_core::CancellationToken::new(),
+            byte_cap: 1024 * 1024,
+            deadline: None,
+            emitter: None,
+            dry_run: false,
+        };
+
+        // Invalid params still rejected in dry-run mode.
+        assert!(
+            provider
+                .invoke_in_process("ui_click", &json!({ "x": -5, "y": 10 }), ctx.clone())
+                .await
+                .is_err()
+        );
+
+        // Valid mutating call returns dry_run plan without calling backend.
+        let out = provider
+            .invoke_in_process("ui_click", &json!({ "x": 10, "y": 20 }), ctx.clone())
+            .await
+            .expect("dry-run click");
+        assert_eq!(backend.clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let parsed = out.result.expect("dry-run json result");
+        assert_eq!(parsed["dry_run"], json!(true));
+        assert_eq!(parsed["planned"]["capability"], json!("ui_click"));
+        assert_eq!(parsed["planned"]["params"], json!({ "x": 10, "y": 20 }));
+
+        // Read-only screen_capture still executes on backend.
+        let shot_out = provider
+            .invoke_in_process("screen_capture", &json!({}), ctx)
+            .await
+            .expect("read-only screen_capture");
+        assert_eq!(
+            backend.captures.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let shot_json = shot_out.result.expect("shot json result");
+        assert_eq!(shot_json["mime_type"], json!("image/png"));
     }
 }
