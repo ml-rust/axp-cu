@@ -1,6 +1,7 @@
 //! AXP computer-use bridge server for desktop and OSWorld environments.
 //!
 //! Exposes a configured computer-use backend over the AXP transport layer.
+mod a11y_cache;
 mod backend;
 mod coherence;
 mod media;
@@ -17,6 +18,7 @@ use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+use crate::a11y_cache::A11yCache;
 use crate::media::MediaCache;
 use crate::provider::{build_cu_provider_with_plugins_and_cache, build_plugin_registry};
 use crate::state::DesktopA11yProvider;
@@ -72,15 +74,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let plugin_registry = build_plugin_registry(&args.plugins)?;
     let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+    let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
     let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
     let cu_provider = Arc::new(build_cu_provider_with_plugins_and_cache(
         Arc::clone(&backend),
         &plugin_registry,
         Some(Arc::clone(&media_cache)),
+        Some(Arc::clone(&a11y_cache)),
     )?);
     runtime.register_provider(cu_provider)?;
 
-    let a11y_provider = Arc::new(DesktopA11yProvider::new(Arc::clone(&backend)));
+    let a11y_provider = Arc::new(DesktopA11yProvider::new(Arc::clone(&a11y_cache)));
     runtime.state().register_provider("desktop", a11y_provider);
 
     let policy = ServerPolicy {

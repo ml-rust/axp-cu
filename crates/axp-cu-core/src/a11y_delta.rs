@@ -1,0 +1,680 @@
+//! Compact accessibility tree snapshots, stable node IDs, and incremental deltas.
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::types::{A11yNode, A11ySnapshot};
+
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
+const COARSE_BUCKET_PX: i32 = 64;
+const DEFAULT_MAX_TEXT_LEN: usize = 80;
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Compact accessibility tree node with a deterministic short ID and bounding box.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactA11yNode {
+    /// Deterministic short node identifier unique within a snapshot and stable across frames.
+    pub id: String,
+    /// Accessibility role name (e.g. `push-button`, `text`, `AXButton`).
+    pub role: String,
+    /// Accessible label or name; omitted from JSON when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Visible or editable text content (truncated to `max_text_len`); omitted when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// Screen bounding rectangle `[x, y, width, height]`.
+    pub bounds: [i32; 4],
+}
+
+/// Filtering and compaction rules applied when converting an [`A11ySnapshot`]
+/// into a [`CompactA11ySnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct A11yFilter {
+    /// When `true`, retain only interactive control roles.
+    pub interactive_only: bool,
+    /// When `true`, drop nodes whose `name` and `text` are both empty or whitespace-only.
+    pub drop_empty_labels: bool,
+    /// Maximum number of Unicode scalar values (`char`s) kept in `text`.
+    pub max_text_len: usize,
+    /// Optional upper bound on retained nodes; marks the snapshot `truncated` when exceeded.
+    pub max_nodes: Option<usize>,
+}
+
+impl Default for A11yFilter {
+    fn default() -> Self {
+        Self {
+            interactive_only: true,
+            drop_empty_labels: true,
+            max_text_len: DEFAULT_MAX_TEXT_LEN,
+            max_nodes: None,
+        }
+    }
+}
+
+impl A11yFilter {
+    /// Returns a permissive filter that keeps all roles, empty labels, full text, and all nodes.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            interactive_only: false,
+            drop_empty_labels: false,
+            max_text_len: usize::MAX,
+            max_nodes: None,
+        }
+    }
+}
+
+/// Filtered, token-compact accessibility tree snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactA11ySnapshot {
+    /// Retained compact accessibility nodes.
+    pub nodes: Vec<CompactA11yNode>,
+    /// `true` when the raw tree or `max_nodes` filter truncated the node list.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// Total number of nodes in this compact snapshot (`nodes.len()`).
+    pub total_nodes: usize,
+}
+
+/// Incremental accessibility delta between a prior snapshot (`since_seq`) and `seq`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct A11yDelta {
+    /// Sequence number of the current snapshot.
+    pub seq: u64,
+    /// Sequence number requested by the caller, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_seq: Option<u64>,
+    /// `true` when no nodes were added, changed, or removed since `since_seq`.
+    pub unchanged: bool,
+    /// `true` when no baseline snapshot was available and `added` contains the full tree.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub full_reset: bool,
+    /// Nodes present in the current snapshot but absent from the baseline (or all nodes on `full_reset`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<CompactA11yNode>,
+    /// Nodes whose ID exists in both snapshots but whose role, name, text, or bounds changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<CompactA11yNode>,
+    /// IDs of nodes present in the baseline that are absent from the current snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+    /// Total number of nodes in the current compact snapshot.
+    pub total_nodes: usize,
+}
+
+fn fnv1a_update_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+fn fnv1a_update_u64(hash: u64, value: u64) -> u64 {
+    fnv1a_update_bytes(hash, &value.to_le_bytes())
+}
+
+fn fnv1a_update_str(hash: u64, s: &str) -> u64 {
+    let hash = fnv1a_update_u64(hash, s.len() as u64);
+    fnv1a_update_bytes(hash, s.as_bytes())
+}
+
+fn strip_role_prefix(trimmed: &str) -> &str {
+    if trimmed
+        .get(..12)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("controltype."))
+    {
+        return trimmed.get(12..).unwrap_or("");
+    }
+    if trimmed
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ax"))
+    {
+        return trimmed.get(2..).unwrap_or("");
+    }
+    trimmed
+}
+
+/// Returns `true` if `role` represents an interactive UI control across AT-SPI,
+/// macOS Accessibility (`AX*`), or Windows UI Automation (`ControlType.*`).
+#[must_use]
+pub fn is_interactive_role(role: &str) -> bool {
+    let trimmed = role.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() {
+        return false;
+    }
+    let stripped = strip_role_prefix(trimmed);
+    let bytes = stripped.as_bytes();
+    let mut buf = [0u8; 32];
+    if bytes.is_empty() || bytes.len() > buf.len() {
+        return false;
+    }
+    for (slot, &b) in buf.iter_mut().zip(bytes.iter()) {
+        *slot = match b {
+            b' ' | b'_' => b'-',
+            other => other.to_ascii_lowercase(),
+        };
+    }
+    let Some(normalized) = buf
+        .get(..bytes.len())
+        .and_then(|s| std::str::from_utf8(s).ok())
+    else {
+        return false;
+    };
+
+    matches!(
+        normalized,
+        "button"
+            | "push-button"
+            | "pushbutton"
+            | "toggle-button"
+            | "togglebutton"
+            | "popup-button"
+            | "popupbutton"
+            | "split-button"
+            | "splitbutton"
+            | "menu-button"
+            | "menubutton"
+            | "check-box"
+            | "checkbox"
+            | "radio-button"
+            | "radiobutton"
+            | "switch"
+            | "menu-item"
+            | "menuitem"
+            | "menu-bar-item"
+            | "menubaritem"
+            | "check-menu-item"
+            | "radio-menu-item"
+            | "text"
+            | "entry"
+            | "edit"
+            | "text-field"
+            | "textfield"
+            | "text-area"
+            | "textarea"
+            | "password-text"
+            | "passwordtext"
+            | "secure-text-field"
+            | "securetextfield"
+            | "search-field"
+            | "searchfield"
+            | "search-box"
+            | "searchbox"
+            | "combo-box"
+            | "combobox"
+            | "drop-down"
+            | "dropdown"
+            | "link"
+            | "hyperlink"
+            | "page-tab"
+            | "pagetab"
+            | "tab"
+            | "tab-item"
+            | "tabitem"
+            | "list-item"
+            | "listitem"
+            | "tree-item"
+            | "treeitem"
+            | "data-item"
+            | "dataitem"
+            | "row"
+            | "cell"
+            | "slider"
+            | "spin-button"
+            | "spinbutton"
+            | "spinner"
+            | "incrementor"
+            | "icon"
+    )
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 || s.is_empty() {
+        return String::new();
+    }
+    if s.len() <= max_chars {
+        return s.to_owned();
+    }
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => s.get(..idx).unwrap_or(s).to_owned(),
+        None => s.to_owned(),
+    }
+}
+
+fn base_node_hash(node: &A11yNode) -> u32 {
+    let mut hash = FNV1A_OFFSET_BASIS;
+    hash = fnv1a_update_str(hash, node.role.trim());
+    hash = fnv1a_update_str(hash, node.name.trim());
+    let bucket_x = node.x.div_euclid(COARSE_BUCKET_PX);
+    let bucket_y = node.y.div_euclid(COARSE_BUCKET_PX);
+    hash = fnv1a_update_bytes(hash, &bucket_x.to_le_bytes());
+    hash = fnv1a_update_bytes(hash, &bucket_y.to_le_bytes());
+    (hash ^ (hash >> 32)) as u32
+}
+
+/// Filters and compacts a raw [`A11ySnapshot`] according to `filter`, assigning
+/// deterministic short stable IDs with `-2`, `-3`, ... collision disambiguation.
+#[must_use]
+pub fn compact_a11y_snapshot(raw: &A11ySnapshot, filter: A11yFilter) -> CompactA11ySnapshot {
+    let mut nodes = Vec::new();
+    let mut id_counts: HashMap<u32, usize> = HashMap::new();
+    let mut truncated = raw.truncated;
+
+    for node in &raw.nodes {
+        if filter.interactive_only && !is_interactive_role(&node.role) {
+            continue;
+        }
+        if filter.drop_empty_labels && node.name.trim().is_empty() && node.text.trim().is_empty() {
+            continue;
+        }
+        if filter.max_nodes.is_some_and(|limit| nodes.len() >= limit) {
+            truncated = true;
+            break;
+        }
+
+        let base = base_node_hash(node);
+        let count = id_counts.entry(base).or_insert(0);
+        *count = count.saturating_add(1);
+        let id = if *count == 1 {
+            format!("{base:08x}")
+        } else {
+            format!("{base:08x}-{count}")
+        };
+
+        nodes.push(CompactA11yNode {
+            id,
+            role: node.role.clone(),
+            name: node.name.clone(),
+            text: truncate_chars(&node.text, filter.max_text_len),
+            bounds: [node.x, node.y, node.w, node.h],
+        });
+    }
+
+    let total_nodes = nodes.len();
+    CompactA11ySnapshot {
+        nodes,
+        truncated,
+        total_nodes,
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a content hash of a [`CompactA11ySnapshot`].
+#[must_use]
+pub fn hash_a11y_snapshot(snapshot: &CompactA11ySnapshot) -> u64 {
+    let mut hash = FNV1A_OFFSET_BASIS;
+    hash = fnv1a_update_u64(hash, u64::from(snapshot.truncated));
+    hash = fnv1a_update_u64(hash, snapshot.total_nodes as u64);
+    hash = fnv1a_update_u64(hash, snapshot.nodes.len() as u64);
+    for node in &snapshot.nodes {
+        hash = fnv1a_update_str(hash, &node.id);
+        hash = fnv1a_update_str(hash, &node.role);
+        hash = fnv1a_update_str(hash, &node.name);
+        hash = fnv1a_update_str(hash, &node.text);
+        for coord in node.bounds {
+            hash = fnv1a_update_bytes(hash, &coord.to_le_bytes());
+        }
+    }
+    hash
+}
+
+/// Computes an incremental [`A11yDelta`] from an optional baseline `prev` to `curr`.
+///
+/// When `prev` is `None`, returns a full reset (`full_reset = true`) with all current
+/// nodes in `added`.
+#[must_use]
+pub fn compute_a11y_delta(
+    prev: Option<&CompactA11ySnapshot>,
+    curr: &CompactA11ySnapshot,
+    seq: u64,
+    since_seq: Option<u64>,
+) -> A11yDelta {
+    let Some(prev) = prev else {
+        return A11yDelta {
+            seq,
+            since_seq,
+            unchanged: false,
+            full_reset: true,
+            added: curr.nodes.clone(),
+            changed: Vec::new(),
+            removed: Vec::new(),
+            total_nodes: curr.nodes.len(),
+        };
+    };
+
+    if std::ptr::eq(prev, curr) || prev == curr {
+        return A11yDelta {
+            seq,
+            since_seq,
+            unchanged: true,
+            full_reset: false,
+            added: Vec::new(),
+            changed: Vec::new(),
+            removed: Vec::new(),
+            total_nodes: curr.nodes.len(),
+        };
+    }
+
+    let mut prev_map: HashMap<&str, &CompactA11yNode> = HashMap::with_capacity(prev.nodes.len());
+    for node in &prev.nodes {
+        prev_map.insert(node.id.as_str(), node);
+    }
+
+    let mut curr_ids: HashSet<&str> = HashSet::with_capacity(curr.nodes.len());
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+
+    for node in &curr.nodes {
+        curr_ids.insert(node.id.as_str());
+        match prev_map.get(node.id.as_str()) {
+            None => added.push(node.clone()),
+            Some(&prev_node) => {
+                if prev_node != node {
+                    changed.push(node.clone());
+                }
+            }
+        }
+    }
+
+    let mut removed = Vec::new();
+    for node in &prev.nodes {
+        if !curr_ids.contains(node.id.as_str()) && prev_map.remove(node.id.as_str()).is_some() {
+            removed.push(node.id.clone());
+        }
+    }
+
+    let unchanged = added.is_empty() && changed.is_empty() && removed.is_empty();
+    A11yDelta {
+        seq,
+        since_seq,
+        unchanged,
+        full_reset: false,
+        added,
+        changed,
+        removed,
+        total_nodes: curr.nodes.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_node(role: &str, name: &str, text: &str, x: i32, y: i32, w: i32, h: i32) -> A11yNode {
+        A11yNode {
+            role: role.to_string(),
+            name: name.to_string(),
+            text: text.to_string(),
+            x,
+            y,
+            w,
+            h,
+        }
+    }
+
+    #[test]
+    fn interactive_filtering_keeps_cross_platform_controls_and_drops_passive_nodes() {
+        let raw = A11ySnapshot {
+            nodes: vec![
+                raw_node("push-button", "Save", "", 10, 20, 80, 30),
+                raw_node("AXButton", "Cancel", "", 100, 20, 80, 30),
+                raw_node(
+                    "ControlType.Edit",
+                    "Address",
+                    "https://example.com",
+                    10,
+                    70,
+                    300,
+                    24,
+                ),
+                raw_node("label", "Status", "Ready", 10, 120, 100, 20),
+                raw_node("AXStaticText", "Title", "Doc", 10, 150, 100, 20),
+                raw_node("ControlType.Pane", "Workspace", "", 0, 0, 1280, 720),
+                raw_node("frame", "Window", "", 0, 0, 1280, 720),
+            ],
+            truncated: false,
+        };
+
+        let compact = compact_a11y_snapshot(&raw, A11yFilter::default());
+        assert!(!compact.truncated);
+        assert_eq!(compact.total_nodes, 3);
+        assert_eq!(compact.nodes.len(), 3);
+        let roles: Vec<&str> = compact.nodes.iter().map(|n| n.role.as_str()).collect();
+        assert_eq!(roles, vec!["push-button", "AXButton", "ControlType.Edit"]);
+
+        let all = compact_a11y_snapshot(&raw, A11yFilter::all());
+        assert_eq!(all.total_nodes, 7);
+        assert_eq!(all.nodes.len(), 7);
+    }
+
+    #[test]
+    fn drop_empty_labels_filters_unlabeled_nodes_and_max_nodes_truncates() {
+        let raw = A11ySnapshot {
+            nodes: vec![
+                raw_node("push-button", "", "   ", 10, 10, 40, 20),
+                raw_node("push-button", "OK", "", 60, 10, 40, 20),
+                raw_node("entry", "", "typed", 120, 10, 100, 20),
+                raw_node("link", "Docs", "", 240, 10, 60, 20),
+            ],
+            truncated: false,
+        };
+
+        let compact = compact_a11y_snapshot(&raw, A11yFilter::default());
+        assert_eq!(compact.total_nodes, 3);
+        assert!(!compact.truncated);
+        assert_eq!(compact.nodes[0].name, "OK");
+        assert_eq!(compact.nodes[1].text, "typed");
+
+        let keep_empty = compact_a11y_snapshot(
+            &raw,
+            A11yFilter {
+                drop_empty_labels: false,
+                ..A11yFilter::default()
+            },
+        );
+        assert_eq!(keep_empty.total_nodes, 4);
+
+        let capped = compact_a11y_snapshot(
+            &raw,
+            A11yFilter {
+                max_nodes: Some(2),
+                ..A11yFilter::default()
+            },
+        );
+        assert!(capped.truncated);
+        assert_eq!(capped.total_nodes, 2);
+        assert_eq!(capped.nodes.len(), 2);
+    }
+
+    #[test]
+    fn utf8_safe_text_truncation_respects_char_boundaries() {
+        let emoji_text = "😀é中a".repeat(30); // 120 chars, multi-byte UTF-8
+        let raw = A11ySnapshot {
+            nodes: vec![raw_node("text", "Editor", &emoji_text, 10, 10, 400, 200)],
+            truncated: false,
+        };
+
+        let compact = compact_a11y_snapshot(
+            &raw,
+            A11yFilter {
+                max_text_len: 10,
+                ..A11yFilter::default()
+            },
+        );
+        assert_eq!(compact.nodes.len(), 1);
+        assert_eq!(compact.nodes[0].text.chars().count(), 10);
+        assert_eq!(compact.nodes[0].text, "😀é中a😀é中a😀é");
+
+        let zero_len = compact_a11y_snapshot(
+            &raw,
+            A11yFilter {
+                max_text_len: 0,
+                ..A11yFilter::default()
+            },
+        );
+        assert!(zero_len.nodes[0].text.is_empty());
+        // Empty text is omitted during JSON serialization.
+        let json = serde_json::to_value(&zero_len.nodes[0]).expect("serialize compact node");
+        assert!(json.get("text").is_none());
+        assert!(json.get("name").is_some());
+    }
+
+    #[test]
+    fn ids_are_deterministic_unique_on_collision_and_stable_across_frames() {
+        let frame1 = A11ySnapshot {
+            nodes: vec![
+                raw_node("push-button", "Delete", "", 10, 10, 40, 20),
+                raw_node("push-button", "Delete", "", 20, 10, 40, 20),
+                raw_node("push-button", "Delete", "", 30, 10, 40, 20),
+                raw_node("entry", "Search", "foo", 130, 200, 200, 24),
+            ],
+            truncated: false,
+        };
+        let frame2 = A11ySnapshot {
+            nodes: vec![
+                raw_node("push-button", "Delete", "", 12, 11, 40, 20),
+                raw_node("push-button", "Delete", "", 22, 11, 40, 20),
+                raw_node("push-button", "Delete", "", 32, 11, 40, 20),
+                raw_node("entry", "Search", "foobar", 135, 205, 200, 24),
+            ],
+            truncated: false,
+        };
+
+        let c1 = compact_a11y_snapshot(&frame1, A11yFilter::default());
+        let c2 = compact_a11y_snapshot(&frame2, A11yFilter::default());
+
+        assert_eq!(c1.nodes[0].id.len(), 8);
+        assert!(c1.nodes[0].id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(c1.nodes[1].id, format!("{}-2", c1.nodes[0].id));
+        assert_eq!(c1.nodes[2].id, format!("{}-3", c1.nodes[0].id));
+
+        let unique: HashSet<&str> = c1.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(unique.len(), 4);
+
+        let ids1: Vec<&str> = c1.nodes.iter().map(|n| n.id.as_str()).collect();
+        let ids2: Vec<&str> = c2.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids1, ids2);
+    }
+
+    #[test]
+    fn compute_delta_handles_full_reset_unchanged_and_incremental_diff() {
+        let s1 = compact_a11y_snapshot(
+            &A11ySnapshot {
+                nodes: vec![
+                    raw_node("push-button", "Save", "", 10, 10, 60, 24),
+                    raw_node("entry", "Input", "abc", 10, 100, 200, 24),
+                    raw_node("push-button", "Close", "", 300, 10, 60, 24),
+                ],
+                truncated: false,
+            },
+            A11yFilter::default(),
+        );
+
+        // Full reset when prev is None.
+        let reset = compute_a11y_delta(None, &s1, 1, None);
+        assert!(reset.full_reset);
+        assert!(!reset.unchanged);
+        assert_eq!(reset.seq, 1);
+        assert_eq!(reset.since_seq, None);
+        assert_eq!(reset.added.len(), 3);
+        assert!(reset.changed.is_empty());
+        assert!(reset.removed.is_empty());
+        assert_eq!(reset.total_nodes, 3);
+
+        // Unchanged when snapshots match.
+        let same = compute_a11y_delta(Some(&s1), &s1, 1, Some(1));
+        assert!(same.unchanged);
+        assert!(!same.full_reset);
+        assert_eq!(same.since_seq, Some(1));
+        assert!(same.added.is_empty());
+        assert!(same.changed.is_empty());
+        assert!(same.removed.is_empty());
+        assert_eq!(same.total_nodes, 3);
+        let same_json = serde_json::to_value(&same).expect("serialize unchanged delta");
+        assert!(same_json.get("added").is_none());
+        assert!(same_json.get("changed").is_none());
+        assert!(same_json.get("removed").is_none());
+        assert!(same_json.get("full_reset").is_none());
+
+        // Incremental diff: Save unchanged, Input text changed, Close removed, Open added.
+        let s2 = compact_a11y_snapshot(
+            &A11ySnapshot {
+                nodes: vec![
+                    raw_node("push-button", "Save", "", 10, 10, 60, 24),
+                    raw_node("entry", "Input", "abcdef", 10, 100, 200, 24),
+                    raw_node("push-button", "Open", "", 500, 10, 60, 24),
+                ],
+                truncated: false,
+            },
+            A11yFilter::default(),
+        );
+
+        assert_ne!(hash_a11y_snapshot(&s1), hash_a11y_snapshot(&s2));
+        let diff = compute_a11y_delta(Some(&s1), &s2, 2, Some(1));
+        assert!(!diff.unchanged);
+        assert!(!diff.full_reset);
+        assert_eq!(diff.seq, 2);
+        assert_eq!(diff.since_seq, Some(1));
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.added[0].name, "Open");
+        assert_eq!(diff.changed.len(), 1);
+        assert_eq!(diff.changed[0].name, "Input");
+        assert_eq!(diff.changed[0].text, "abcdef");
+        assert_eq!(diff.removed, vec![s1.nodes[2].id.clone()]);
+        assert_eq!(diff.total_nodes, 3);
+    }
+
+    #[test]
+    fn negative_coordinates_bucket_consistently_with_div_euclid() {
+        let raw = A11ySnapshot {
+            nodes: vec![
+                raw_node("push-button", "Btn", "", -64, -64, 40, 20),
+                raw_node("push-button", "Btn", "", -1, -1, 40, 20),
+                raw_node("push-button", "Btn", "", -65, -65, 40, 20),
+                raw_node("push-button", "Btn", "", 0, 0, 40, 20),
+                raw_node("push-button", "Min", "", i32::MIN, i32::MIN, 40, 20),
+            ],
+            truncated: false,
+        };
+
+        let compact = compact_a11y_snapshot(&raw, A11yFilter::default());
+        assert_eq!(compact.nodes.len(), 5);
+        // -64 and -1 fall in bucket -1, so the second collides with -2 suffix.
+        assert_eq!(compact.nodes[1].id, format!("{}-2", compact.nodes[0].id));
+        // -65 (bucket -2) and 0 (bucket 0) do not collide with bucket -1 or each other.
+        assert_ne!(compact.nodes[2].id, compact.nodes[0].id);
+        assert_ne!(compact.nodes[3].id, compact.nodes[0].id);
+        assert_ne!(compact.nodes[2].id, compact.nodes[3].id);
+    }
+
+    #[test]
+    fn compute_delta_deduplicates_removed_when_prev_has_duplicate_ids() {
+        let dup = CompactA11yNode {
+            id: "deadbeef".to_string(),
+            role: "push-button".to_string(),
+            name: "Dup".to_string(),
+            text: String::new(),
+            bounds: [0, 0, 10, 10],
+        };
+        let prev = CompactA11ySnapshot {
+            nodes: vec![dup.clone(), dup],
+            truncated: false,
+            total_nodes: 2,
+        };
+        let curr = CompactA11ySnapshot {
+            nodes: Vec::new(),
+            truncated: false,
+            total_nodes: 0,
+        };
+
+        let delta = compute_a11y_delta(Some(&prev), &curr, 2, Some(1));
+        assert_eq!(delta.removed, vec!["deadbeef".to_string()]);
+    }
+}

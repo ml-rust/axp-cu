@@ -9,10 +9,12 @@
 //!   [`ClickButton`], and [`ExecResult`].
 //! - [`coherence`]: Resource ownership and sync strategy helpers for
 //!   document-centric applications.
+//! - [`a11y_delta`]: Compact accessibility snapshots, stable node IDs, and incremental deltas.
 //! - [`frame_delta`]: Tile-based frame delta computation and FNV-1a hashing.
 //! - [`plugin`]: Layer-3 [`CuPlugin`] extension trait and [`PluginRegistry`].
 //! - [`error`]: [`CuError`] and [`CuResult`].
 
+pub mod a11y_delta;
 pub mod coherence;
 pub mod error;
 pub mod frame_delta;
@@ -20,6 +22,10 @@ pub mod plugin;
 pub mod traits;
 pub mod types;
 
+pub use a11y_delta::{
+    A11yDelta, A11yFilter, CompactA11yNode, CompactA11ySnapshot, compact_a11y_snapshot,
+    compute_a11y_delta, hash_a11y_snapshot, is_interactive_role,
+};
 pub use coherence::{
     CoherenceVerification, ResourceOwner, ResourceState, SyncStrategy, is_known_document_app,
     known_app_family, recommend_sync_strategy,

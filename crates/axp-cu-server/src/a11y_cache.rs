@@ -1,0 +1,399 @@
+//! Single-flight accessibility tree cache with bounded history and proactive invalidation.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+use axp_cu_core::{
+    A11yFilter, A11yReader, A11ySnapshot, CompactA11ySnapshot, CuResult, compact_a11y_snapshot,
+    hash_a11y_snapshot,
+};
+
+const MAX_HISTORY: usize = 16;
+
+/// Cached accessibility snapshot pair (raw and compact) with sequence number and content hash.
+#[derive(Debug, Clone)]
+pub struct CachedA11y {
+    /// Monotonically increasing sequence number for distinct accessibility tree contents.
+    pub seq: u64,
+    /// 64-bit FNV-1a hash of the compact snapshot.
+    pub hash: u64,
+    /// Raw accessibility snapshot returned by the backend.
+    pub raw: Arc<A11ySnapshot>,
+    /// Filtered, compact accessibility snapshot with stable node IDs.
+    pub compact: Arc<CompactA11ySnapshot>,
+}
+
+struct A11yCacheState {
+    next_seq: u64,
+    captured_gen: u64,
+    history: VecDeque<CachedA11y>,
+}
+
+/// Single-flight accessibility snapshot cache with bounded history and proactive invalidation.
+pub struct A11yCache<B> {
+    backend: Arc<B>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    state: RwLock<A11yCacheState>,
+    invalidation_gen: AtomicU64,
+    filter: A11yFilter,
+}
+
+impl<B> A11yCache<B> {
+    /// Creates a new empty accessibility cache backed by `backend` with [`A11yFilter::default`].
+    #[must_use]
+    pub fn new(backend: Arc<B>) -> Self {
+        Self::with_filter(backend, A11yFilter::default())
+    }
+
+    /// Creates a new empty accessibility cache backed by `backend` with a custom [`A11yFilter`].
+    #[must_use]
+    pub fn with_filter(backend: Arc<B>, filter: A11yFilter) -> Self {
+        Self {
+            backend,
+            refresh_lock: tokio::sync::Mutex::new(()),
+            state: RwLock::new(A11yCacheState {
+                next_seq: 1,
+                captured_gen: 0,
+                history: VecDeque::with_capacity(MAX_HISTORY),
+            }),
+            invalidation_gen: AtomicU64::new(1),
+            filter,
+        }
+    }
+
+    fn fresh_snapshot(&self, target_gen: u64) -> Option<CachedA11y> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        (state.captured_gen >= target_gen)
+            .then(|| state.history.back().cloned())
+            .flatten()
+    }
+
+    /// Synchronously returns the latest cached snapshot if it is fresh for the current generation.
+    #[must_use]
+    pub fn try_get_fresh(&self) -> Option<CachedA11y> {
+        let target_gen = self.invalidation_gen.load(Ordering::Acquire);
+        self.fresh_snapshot(target_gen)
+    }
+
+    /// Looks up a previously captured snapshot by sequence number in bounded history.
+    #[must_use]
+    pub fn snapshot_by_seq(&self, seq: u64) -> Option<CachedA11y> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state
+            .history
+            .iter()
+            .rfind(|entry| entry.seq == seq)
+            .cloned()
+    }
+
+    /// Returns the sequence number of the latest cached snapshot, or `0` if empty.
+    #[must_use]
+    pub fn latest_seq(&self) -> u64 {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state.history.back().map_or(0, |entry| entry.seq)
+    }
+}
+
+impl<B: A11yReader + Send + Sync + 'static> A11yCache<B> {
+    /// Returns the current cached snapshot or refreshes once if empty or dirty.
+    ///
+    /// Concurrent callers share a single-flight lock so at most one backend
+    /// `read_a11y()` executes for a dirty generation.
+    pub async fn get_or_refresh(&self) -> CuResult<CachedA11y> {
+        if let Some(entry) = self.try_get_fresh() {
+            return Ok(entry);
+        }
+        self.refresh_inner().await
+    }
+
+    /// Marks the cache dirty and spawns a background prefetch on the active Tokio runtime.
+    pub fn invalidate_and_prefetch(self: &Arc<Self>) {
+        self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let this = Arc::clone(self);
+            handle.spawn(async move {
+                let _ = this.get_or_refresh().await;
+            });
+        }
+    }
+
+    async fn refresh_inner(&self) -> CuResult<CachedA11y> {
+        let _guard = self.refresh_lock.lock().await;
+        // Snapshot generation before capturing: concurrent readers wait until
+        // captured_gen advances, and mid-capture invalidations bump invalidation_gen
+        // past capture_gen so they are never lost.
+        let capture_gen = self.invalidation_gen.load(Ordering::Acquire);
+        if let Some(entry) = self.fresh_snapshot(capture_gen) {
+            return Ok(entry);
+        }
+
+        let raw = self.backend.read_a11y().await?;
+        let compact = compact_a11y_snapshot(&raw, self.filter);
+        let hash = hash_a11y_snapshot(&compact);
+
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.captured_gen = state.captured_gen.max(capture_gen);
+        if let Some(prev) = state
+            .history
+            .back()
+            .filter(|p| p.hash == hash && *p.compact == compact && *p.raw == raw)
+        {
+            return Ok(prev.clone());
+        }
+
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.saturating_add(1);
+        let entry = CachedA11y {
+            seq,
+            hash,
+            raw: Arc::new(raw),
+            compact: Arc::new(compact),
+        };
+        if state.history.len() >= MAX_HISTORY {
+            state.history.pop_front();
+        }
+        state.history.push_back(entry.clone());
+        Ok(entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axp_cu_core::{A11yNode, A11yReader, A11ySnapshot, BoxFuture, CuResult};
+    use tokio::sync::Notify;
+
+    use super::{A11yCache, MAX_HISTORY};
+
+    struct MockA11y {
+        snapshot: Mutex<A11ySnapshot>,
+        reads: AtomicUsize,
+        delay: Duration,
+    }
+
+    impl MockA11y {
+        fn new(snapshot: A11ySnapshot) -> Self {
+            Self {
+                snapshot: Mutex::new(snapshot),
+                reads: AtomicUsize::new(0),
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn with_delay(snapshot: A11ySnapshot, delay: Duration) -> Self {
+            Self {
+                snapshot: Mutex::new(snapshot),
+                reads: AtomicUsize::new(0),
+                delay,
+            }
+        }
+
+        fn set_snapshot(&self, snapshot: A11ySnapshot) {
+            *self.snapshot.lock().expect("mock snapshot lock") = snapshot;
+        }
+
+        fn read_count(&self) -> usize {
+            self.reads.load(Ordering::SeqCst)
+        }
+    }
+
+    impl A11yReader for MockA11y {
+        fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
+            Box::pin(async move {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                Ok(self.snapshot.lock().expect("mock snapshot lock").clone())
+            })
+        }
+    }
+
+    fn snap_with_button(label: &str) -> A11ySnapshot {
+        A11ySnapshot {
+            nodes: vec![A11yNode {
+                role: "push-button".to_string(),
+                name: label.to_string(),
+                text: String::new(),
+                x: 10,
+                y: 20,
+                w: 80,
+                h: 30,
+            }],
+            truncated: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn warm_sync_fast_path_returns_fresh_without_backend_call() {
+        let backend = Arc::new(MockA11y::new(snap_with_button("Save")));
+        let cache = A11yCache::new(Arc::clone(&backend));
+
+        assert!(cache.try_get_fresh().is_none());
+        assert_eq!(cache.latest_seq(), 0);
+
+        let first = cache.get_or_refresh().await.expect("initial read");
+        assert_eq!(first.seq, 1);
+        assert_eq!(backend.read_count(), 1);
+
+        let warm = cache.try_get_fresh().expect("warm cache hit");
+        assert_eq!(warm.seq, 1);
+        assert_eq!(warm.compact.nodes.len(), 1);
+        assert_eq!(backend.read_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn single_flight_coalesces_eight_parallel_calls_into_one_read() {
+        let backend = Arc::new(MockA11y::with_delay(
+            snap_with_button("Run"),
+            Duration::from_millis(30),
+        ));
+        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&cache);
+            tasks.push(tokio::spawn(async move {
+                c.get_or_refresh().await.expect("coalesced read")
+            }));
+        }
+
+        for task in tasks {
+            let entry = task.await.expect("task join");
+            assert_eq!(entry.seq, 1);
+        }
+        assert_eq!(backend.read_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn seq_stays_stable_when_unchanged_and_bumps_when_changed() {
+        let backend = Arc::new(MockA11y::new(snap_with_button("Open")));
+        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+
+        let first = cache.get_or_refresh().await.expect("first read");
+        assert_eq!(first.seq, 1);
+
+        // Invalidate without changing content: backend is re-read, seq stays 1.
+        cache.invalidate_and_prefetch();
+        for _ in 0..50 {
+            if backend.read_count() >= 2 && cache.try_get_fresh().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let same = cache.get_or_refresh().await.expect("unchanged read");
+        assert_eq!(same.seq, 1);
+        assert!(backend.read_count() >= 2);
+
+        // Mutate content and invalidate: seq bumps to 2.
+        backend.set_snapshot(snap_with_button("Close"));
+        let reads_before = backend.read_count();
+        cache.invalidate_and_prefetch();
+        for _ in 0..50 {
+            if backend.read_count() > reads_before
+                && cache.try_get_fresh().is_some_and(|e| e.seq == 2)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let changed = cache.get_or_refresh().await.expect("changed read");
+        assert_eq!(changed.seq, 2);
+        assert_eq!(changed.compact.nodes[0].name, "Close");
+    }
+
+    struct GatedA11y {
+        reads: AtomicUsize,
+        first_entered: Arc<Notify>,
+        release_first: Arc<Notify>,
+    }
+
+    impl A11yReader for GatedA11y {
+        fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
+            Box::pin(async move {
+                let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    self.first_entered.notify_one();
+                    self.release_first.notified().await;
+                    Ok(snap_with_button("Stale"))
+                } else {
+                    Ok(snap_with_button("Fresh"))
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_capture_invalidation_is_not_lost() {
+        let first_entered = Arc::new(Notify::new());
+        let release_first = Arc::new(Notify::new());
+        let backend = Arc::new(GatedA11y {
+            reads: AtomicUsize::new(0),
+            first_entered: Arc::clone(&first_entered),
+            release_first: Arc::clone(&release_first),
+        });
+        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+
+        let c1 = Arc::clone(&cache);
+        let first_task = tokio::spawn(async move { c1.get_or_refresh().await });
+
+        // Wait until first capture is in-flight, then invalidate mid-capture.
+        first_entered.notified().await;
+        cache.invalidate_and_prefetch();
+        release_first.notify_one();
+
+        let first = first_task
+            .await
+            .expect("first task join")
+            .expect("first capture");
+        assert_eq!(first.compact.nodes[0].name, "Stale");
+
+        // Wait for the post-invalidation refresh to settle and verify Fresh wins.
+        for _ in 0..50 {
+            if cache
+                .try_get_fresh()
+                .is_some_and(|e| e.compact.nodes[0].name == "Fresh")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let latest = cache
+            .get_or_refresh()
+            .await
+            .expect("post-invalidation read");
+        assert_eq!(latest.seq, 2);
+        assert_eq!(latest.compact.nodes[0].name, "Fresh");
+    }
+
+    #[tokio::test]
+    async fn bounded_history_evicts_oldest_entries_beyond_max_history() {
+        let backend = Arc::new(MockA11y::new(snap_with_button("Btn-0")));
+        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+
+        let total = MAX_HISTORY + 4;
+        for i in 1..=total {
+            backend.set_snapshot(snap_with_button(&format!("Btn-{i}")));
+            cache.invalidation_gen.fetch_add(1, Ordering::AcqRel);
+            let entry = cache.get_or_refresh().await.expect("capture");
+            assert_eq!(entry.seq, i as u64);
+        }
+
+        // Oldest 4 entries were evicted.
+        for evicted in 1..=4u64 {
+            assert!(cache.snapshot_by_seq(evicted).is_none());
+        }
+        // Latest MAX_HISTORY entries remain accessible.
+        for kept in 5..=(total as u64) {
+            let entry = cache
+                .snapshot_by_seq(kept)
+                .expect("recent snapshot retained");
+            assert_eq!(entry.seq, kept);
+            assert_eq!(entry.compact.nodes[0].name, format!("Btn-{kept}"));
+        }
+    }
+}
