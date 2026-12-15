@@ -109,7 +109,7 @@ pub fn detect_grid_target_from_rgb(
                     let r = i32::from(px[0]);
                     let g = i32::from(px[1]);
                     let b = i32::from(px[2]);
-                    sum += i64::from(b - r.max(g));
+                    sum += i64::from(r.max(g).max(b) - r.min(g).min(b));
                 }
             }
 
@@ -203,7 +203,7 @@ mod tests {
 
         assert_eq!(detected.x, 11);
         assert_eq!(detected.y, 7);
-        assert_eq!(detected.score, 136);
+        assert_eq!(detected.score, 198);
     }
 
     #[test]
