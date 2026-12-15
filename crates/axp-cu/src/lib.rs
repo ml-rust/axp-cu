@@ -1,0 +1,52 @@
+//! Hybrid computer-use engine built on the Agent Execution Protocol (AXP).
+//!
+//! `axp-cu` is the umbrella crate for the AXP computer-use workspace. It
+//! re-exports [`axp_cu_core`] unconditionally and exposes optional vision
+//! helpers and platform backends behind Cargo feature flags.
+//!
+//! # Feature Flags
+//!
+//! - `reactive` *(default)*: Enables [`reactive`] (`axp-cu-reactive`) for
+//!   vision-based grid target detection.
+//! - `osworld` *(default)*: Enables [`osworld`] (`axp-cu-osworld`) for the
+//!   OSWorld guest VM HTTP backend.
+//! - `linux`: Enables [`linux`] (`axp-cu-linux`) for native X11/Wayland
+//!   desktop automation.
+//! - `macos`: Enables [`macos`] (`axp-cu-macos`) for native macOS desktop
+//!   automation.
+//! - `windows`: Enables [`windows`] (`axp-cu-windows`) for native Windows
+//!   desktop automation.
+//! - `all-backends`: Enables `osworld`, `linux`, `macos`, and `windows`.
+//!
+//! # Quick Example
+//!
+//! ```no_run
+//! use axp_cu::osworld::OsWorldBackend;
+//! use axp_cu::{ScreenCapture, ShellExecutor};
+//!
+//! # async fn run() -> axp_cu::CuResult<()> {
+//! let backend = OsWorldBackend::new("http://127.0.0.1:5000")?;
+//! let shot = backend.capture_screen().await?;
+//! let exec = backend.exec_shell("uname -a").await?;
+//! println!("{}, {} bytes, exit={}", shot.mime_type, shot.bytes.len(), exec.returncode);
+//! # Ok(())
+//! # }
+//! ```
+
+pub use axp_cu_core as core;
+pub use axp_cu_core::*;
+
+#[cfg(feature = "reactive")]
+pub use axp_cu_reactive as reactive;
+
+#[cfg(feature = "osworld")]
+pub use axp_cu_osworld as osworld;
+
+#[cfg(feature = "linux")]
+pub use axp_cu_linux as linux;
+
+#[cfg(feature = "macos")]
+pub use axp_cu_macos as macos;
+
+#[cfg(feature = "windows")]
+pub use axp_cu_windows as windows;

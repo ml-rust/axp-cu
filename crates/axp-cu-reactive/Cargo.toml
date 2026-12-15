@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Reactive vision and grid target detection for AXP computer-use"
 
 [dependencies]
 axp-cu-core = { workspace = true }

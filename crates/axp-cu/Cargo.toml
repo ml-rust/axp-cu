@@ -1,0 +1,32 @@
+[package]
+name = "axp-cu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Hybrid computer-use engine built on the Agent Execution Protocol (AXP)"
+
+[dependencies]
+axp-cu-core = { workspace = true }
+axp-cu-reactive = { workspace = true, optional = true }
+axp-cu-osworld = { workspace = true, optional = true }
+axp-cu-linux = { workspace = true, optional = true }
+axp-cu-macos = { workspace = true, optional = true }
+axp-cu-windows = { workspace = true, optional = true }
+
+[features]
+default = ["reactive", "osworld"]
+reactive = ["dep:axp-cu-reactive"]
+osworld = ["dep:axp-cu-osworld"]
+linux = ["dep:axp-cu-linux"]
+macos = ["dep:axp-cu-macos"]
+windows = ["dep:axp-cu-windows"]
+all-backends = ["osworld", "linux", "macos", "windows"]
+
+[lints]
+workspace = true

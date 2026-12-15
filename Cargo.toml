@@ -1,18 +1,17 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/*",
-    "crates/axp-cu-reactive",
-    "crates/axp-cu-linux",
-    "crates/axp-cu-macos",
-    "crates/axp-cu-windows",
-]
+members = ["crates/*"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
+repository = "https://github.com/ml-rust/axp-cu"
+readme = "README.md"
+authors = ["The AXP Authors"]
+keywords = ["agent", "computer-use", "axp", "automation", "gui"]
+categories = ["development-tools", "api-bindings"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -25,15 +24,16 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 
-axp-proto = { path = "../axp-perf/crates/axp-proto" }
-axp-core = { path = "../axp-perf/crates/axp-core" }
-axp-transport = { path = "../axp-perf/crates/axp-transport" }
+axp-proto = "0.9.0"
+axp-core = "0.9.0"
+axp-transport = "0.9.0"
 
-axp-cu-core = { path = "crates/axp-cu-core" }
-axp-cu-linux = { path = "crates/axp-cu-linux" }
-axp-cu-macos = { path = "crates/axp-cu-macos" }
-axp-cu-osworld = { path = "crates/axp-cu-osworld" }
-axp-cu-windows = { path = "crates/axp-cu-windows" }
+axp-cu-core = { version = "0.1.0", path = "crates/axp-cu-core" }
+axp-cu-reactive = { version = "0.1.0", path = "crates/axp-cu-reactive" }
+axp-cu-linux = { version = "0.1.0", path = "crates/axp-cu-linux" }
+axp-cu-macos = { version = "0.1.0", path = "crates/axp-cu-macos" }
+axp-cu-osworld = { version = "0.1.0", path = "crates/axp-cu-osworld" }
+axp-cu-windows = { version = "0.1.0", path = "crates/axp-cu-windows" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

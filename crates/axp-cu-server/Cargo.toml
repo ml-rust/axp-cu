@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "AXP computer-use bridge server for desktop and OSWorld environments"
 
 [[bin]]
 name = "axp-cu-server"

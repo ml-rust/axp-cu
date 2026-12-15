@@ -1,4 +1,7 @@
 //! Native Linux desktop computer-use backend (X11 and Wayland).
+//!
+//! Exposes [`LinuxBackend`], implementing screen capture, input injection,
+//! AT-SPI accessibility tree reading, and shell execution on Linux desktops.
 
 pub mod a11y;
 pub mod backend;

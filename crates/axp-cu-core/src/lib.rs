@@ -1,4 +1,15 @@
-//! Core types, errors, and backend traits for AXP computer-use.
+//! Core types, errors, coherence primitives, and backend traits for AXP computer-use.
+//!
+//! This crate defines the platform-agnostic abstractions shared across all
+//! `axp-cu` backends:
+//!
+//! - [`traits`]: Async traits for [`ScreenCapture`], [`InputInjector`],
+//!   [`A11yReader`], and [`ShellExecutor`].
+//! - [`types`]: [`Screenshot`], [`A11ySnapshot`], [`A11yNode`],
+//!   [`ClickButton`], and [`ExecResult`].
+//! - [`coherence`]: Resource ownership and sync strategy helpers for
+//!   document-centric applications.
+//! - [`error`]: [`CuError`] and [`CuResult`].
 
 pub mod coherence;
 pub mod error;

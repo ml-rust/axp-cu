@@ -137,6 +137,8 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 [[package]]
 name = "axp-codemode"
 version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2b66218735757c9363b94fea1da41d21233ec222605a672d6b1e9230354414d"
 dependencies = [
  "thiserror",
  "wasmtime",
@@ -145,6 +147,8 @@ dependencies = [
 [[package]]
 name = "axp-core"
 version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fce008418a552248586ff9111dd11fce700b40cf2fc22fcef2cb0ab00fd4aa5"
 dependencies = [
  "axp-codemode",
  "axp-proto",
@@ -156,10 +160,21 @@ dependencies = [
  "redb",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
  "tokio",
  "vt100",
+]
+
+[[package]]
+name = "axp-cu"
+version = "0.1.0"
+dependencies = [
+ "axp-cu-core",
+ "axp-cu-linux",
+ "axp-cu-macos",
+ "axp-cu-osworld",
+ "axp-cu-reactive",
+ "axp-cu-windows",
 ]
 
 [[package]]
@@ -245,6 +260,8 @@ dependencies = [
 [[package]]
 name = "axp-proto"
 version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8beecc9405e7d677681a0a0f5e55adf71aaf266b2516ea4efc3545cf080b6bfa"
 dependencies = [
  "serde",
  "serde_json",
@@ -253,6 +270,8 @@ dependencies = [
 [[package]]
 name = "axp-sandbox"
 version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "593f2d599e24f911416999c2cac4db91e7ddf8cc9fcfa7c1a57a2b13e0e7438a"
 dependencies = [
  "axp-proto",
  "crc32fast",
@@ -271,6 +290,8 @@ dependencies = [
 [[package]]
 name = "axp-transport"
 version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "388e785d2953fdc83d03f9f820d24289fe952bf03f0ed8dc525dbed713ab33ac"
 dependencies = [
  "async-stream",
  "axp-core",

@@ -1,3 +1,6 @@
+//! AXP computer-use bridge server for desktop and OSWorld environments.
+//!
+//! Exposes a configured computer-use backend over the AXP transport layer.
 mod backend;
 mod coherence;
 mod media;
