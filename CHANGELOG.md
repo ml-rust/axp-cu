@@ -6,6 +6,13 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-15
+
+### Fixed
+
+- **Browser settings navigation.** `browser_navigate` and `browser_tabs` now allow `chrome://settings` (including subpaths such as `chrome://settings/cookies`) and `about:blank` while continuing to block `chrome://extensions`, `chrome://flags`, `chrome-extension://`, `file://`, `javascript:`, and `data:` URLs.
+- **Browser tab identifier compatibility.** Browser plugin capabilities now accept `tab_id` as a fallback alias when `target_id` is omitted.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added
@@ -51,7 +58,8 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Desktop input.** The Windows, macOS, and Linux backends check input before passing it to platform tools.
 - **Protocol routes.** JPEG endpoints use `/media/*`. JSON-RPC commands use `/`.
 
-[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/ml-rust/axp-cu/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ml-rust/axp-cu/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ml-rust/axp-cu/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ml-rust/axp-cu/releases/tag/v0.1.0
