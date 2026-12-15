@@ -1,6 +1,6 @@
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuResult, ExecResult, InputInjector,
-    ScreenCapture, Screenshot, ShellExecutor,
+    A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, ExecResult, InputInjector,
+    RawFrame, ScreenCapture, Screenshot, ShellExecutor,
 };
 
 use crate::{a11y, capture, input, shell};
@@ -18,8 +18,33 @@ impl MacOsBackend {
 }
 
 impl ScreenCapture for MacOsBackend {
+    fn capture_raw(&self) -> BoxFuture<'_, CuResult<Option<RawFrame>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(Ok(raw)) = tokio::task::spawn_blocking(crate::native::capture_raw).await {
+                    return Ok(Some(raw));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
-        Box::pin(capture::capture_screen())
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(Ok(raw)) = tokio::task::spawn_blocking(crate::native::capture_raw).await {
+                    if let Ok(Ok(shot)) =
+                        tokio::task::spawn_blocking(move || capture::encode_raw_frame_png(&raw))
+                            .await
+                    {
+                        return Ok(shot);
+                    }
+                }
+            }
+            capture::capture_screen().await
+        })
     }
 }
 
@@ -31,21 +56,89 @@ impl InputInjector for MacOsBackend {
         button: ClickButton,
         double: bool,
     ) -> BoxFuture<'_, CuResult<ExecResult>> {
-        Box::pin(input::click(x, y, button, double))
+        Box::pin(async move {
+            input::validate_coords(x, y)?;
+            #[cfg(target_os = "macos")]
+            {
+                match tokio::task::spawn_blocking(move || {
+                    crate::native::click(x, y, button, double)
+                })
+                .await
+                {
+                    Ok(Ok(res)) => return Ok(res),
+                    Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                    _ => {}
+                }
+            }
+            input::click(x, y, button, double).await
+        })
     }
 
     fn type_text(&self, text: &str, press_enter: bool) -> BoxFuture<'_, CuResult<ExecResult>> {
         let text = text.to_string();
-        Box::pin(async move { input::type_text(&text, press_enter).await })
+        Box::pin(async move {
+            if text.contains('\0') {
+                return Err(CuError::InvalidInput(
+                    "text to type must not contain NUL bytes".to_string(),
+                ));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let text_for_native = text.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::native::type_text(&text_for_native, press_enter)
+                })
+                .await
+                {
+                    Ok(Ok(res)) => return Ok(res),
+                    Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                    _ => {}
+                }
+            }
+            input::type_text(&text, press_enter).await
+        })
     }
 
     fn hotkey(&self, keys: &[String]) -> BoxFuture<'_, CuResult<ExecResult>> {
         let keys = keys.to_vec();
-        Box::pin(async move { input::hotkey(&keys).await })
+        Box::pin(async move {
+            input::validate_hotkey(&keys)?;
+            #[cfg(target_os = "macos")]
+            {
+                let keys_for_native = keys.clone();
+                match tokio::task::spawn_blocking(move || crate::native::hotkey(&keys_for_native))
+                    .await
+                {
+                    Ok(Ok(res)) => return Ok(res),
+                    Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                    _ => {}
+                }
+            }
+            input::hotkey(&keys).await
+        })
     }
 
     fn scroll(&self, x: i32, y: i32, clicks: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
-        Box::pin(input::scroll(x, y, clicks))
+        Box::pin(async move {
+            input::validate_coords(x, y)?;
+            if clicks.unsigned_abs() > input::MAX_SCROLL_CLICKS {
+                return Err(CuError::InvalidInput(format!(
+                    "scroll clicks {clicks} out of range [-{}, {}]",
+                    input::MAX_SCROLL_CLICKS,
+                    input::MAX_SCROLL_CLICKS
+                )));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                match tokio::task::spawn_blocking(move || crate::native::scroll(x, y, clicks)).await
+                {
+                    Ok(Ok(res)) => return Ok(res),
+                    Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                    _ => {}
+                }
+            }
+            input::scroll(x, y, clicks).await
+        })
     }
 }
 
