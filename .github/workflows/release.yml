@@ -1,0 +1,199 @@
+name: Release
+run-name: Release ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, e.g. v0.1.0"
+        required: true
+        type: string
+      publish_crate:
+        description: "Publish axp-cu crates to crates.io"
+        type: boolean
+        default: true
+      github_release:
+        description: "Create the GitHub Release"
+        type: boolean
+        default: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate-version:
+    uses: ./.github/workflows/release-validate.yml
+    with:
+      ref: ${{ inputs.tag }}
+
+  publish-crate:
+    name: Publish to crates.io
+    needs: validate-version
+    if: inputs.publish_crate
+    runs-on: ubuntu-latest
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Set version from tag
+        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}"
+
+      - name: Publish crates in topological order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.validate-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          CRATES=(axp-cu-core axp-cu-reactive axp-cu-osworld axp-cu-linux axp-cu-macos axp-cu-windows axp-cu axp-cu-server)
+
+          index_has_version() {
+            local crate="$1"
+            local ver="$2"
+            local lower="${crate,,}"
+            local len="${#lower}"
+            local path
+            if (( len == 1 )); then
+              path="1/${lower}"
+            elif (( len == 2 )); then
+              path="2/${lower}"
+            elif (( len == 3 )); then
+              path="3/${lower:0:1}/${lower}"
+            else
+              path="${lower:0:2}/${lower:2:2}/${lower}"
+            fi
+            curl -fsSL "https://index.crates.io/${path}" 2>/dev/null \
+              | jq -e --arg v "$ver" 'select(.vers == $v)' >/dev/null 2>&1
+          }
+
+          for crate in "${CRATES[@]}"; do
+            if index_has_version "$crate" "$VERSION"; then
+              echo "$crate $VERSION already indexed — skipping."
+              continue
+            fi
+
+            echo "Publishing $crate $VERSION..."
+            attempt=0
+            while true; do
+              attempt=$((attempt + 1))
+              set +e
+              OUT=$(cargo publish -p "$crate" --locked --allow-dirty 2>&1)
+              RC=$?
+              set -e
+              echo "$OUT"
+              if (( RC == 0 )); then
+                break
+              fi
+              if grep -qiE '429|too many requests|rate limit' <<< "$OUT" && (( attempt < 6 )); then
+                sleep_secs=$((attempt * 30))
+                echo "Rate-limited (attempt $attempt); sleeping ${sleep_secs}s..."
+                sleep "$sleep_secs"
+                continue
+              fi
+              exit "$RC"
+            done
+
+            echo "Waiting for $crate $VERSION in crates.io sparse index..."
+            for _ in $(seq 1 30); do
+              if index_has_version "$crate" "$VERSION"; then
+                echo "$crate $VERSION indexed."
+                break
+              fi
+              sleep 5
+            done
+          done
+
+  build-binaries:
+    name: Build Binary (${{ matrix.target }})
+    needs: validate-version
+    if: inputs.github_release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Set version from tag
+        shell: bash
+        run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}"
+
+      - name: Build axp-cu-server
+        run: cargo build --release --locked -p axp-cu-server --target ${{ matrix.target }}
+
+      - name: Package binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          NAME="axp-cu-server-${{ needs.validate-version.outputs.version }}-${{ matrix.target }}"
+          mkdir -p dist
+          BIN="target/${{ matrix.target }}/release/axp-cu-server${{ matrix.ext }}"
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            7z a "dist/${NAME}.zip" "$BIN"
+          else
+            tar -czf "dist/${NAME}.tar.gz" -C "target/${{ matrix.target }}/release" "axp-cu-server${{ matrix.ext }}"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: dist/*
+
+  github-release:
+    name: Create GitHub Release
+    needs: [validate-version, build-binaries]
+    if: inputs.github_release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: dist
+          merge-multiple: true
+
+      - name: Extract changelog section
+        run: bash scripts/ci/changelog_section.sh "${{ needs.validate-version.outputs.base_version }}" > release-notes.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.tag }}
+          body_path: release-notes.md
+          prerelease: ${{ needs.validate-version.outputs.is_full_release != 'true' }}
+          files: dist/*
