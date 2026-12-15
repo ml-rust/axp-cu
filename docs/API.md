@@ -6,10 +6,23 @@
 
 | Flag | Default | Purpose |
 | :--- | :--- | :--- |
-| `--backend` | `auto` | Computer-use backend (`auto`, `osworld`, `linux`, `macos`, `windows`) |
-| `--vm-url` | `None` (uses `http://127.0.0.1:5000` for `osworld`) | OSWorld guest VM HTTP server URL |
+| `--backend` | `auto` | Computer-use backend (`auto`, `osworld`, `linux`, `macos`, `windows`); global across subcommands |
+| `--vm-url` | `None` (uses `http://127.0.0.1:5000` for `osworld`) | OSWorld guest VM HTTP server URL; global across subcommands |
 | `--listen` | `127.0.0.1:7878` | TCP address to listen on |
-| `--plugin <NAME>` | None (repeatable) | Enable a Layer-3 plugin (supported: `office`) |
+| `--plugin <NAME>` | None (repeatable) | Enable a Layer-3 plugin (supported: `office`, `browser`) |
+| `--dry-run` | `false` | Validate mutating actions and return `{ dry_run: true, planned }` without executing them on the backend |
+
+### Diagnostics (`axp-cu-server doctor`)
+
+Check host environment variables, compiled plugins, and live screen-capture readiness without starting the HTTP server:
+
+```sh
+axp-cu-server doctor
+axp-cu-server doctor --json
+axp-cu-server --backend osworld --vm-url http://127.0.0.1:5000 doctor --json
+```
+
+`doctor` probes raw capture first, falls back to PNG capture when raw capture is unavailable, reports capture latency, frame dimensions, and display geometry, prints platform-specific remediation hints on failure, and exits non-zero when unhealthy.
 
 ## Control plane (`POST /`)
 
@@ -100,10 +113,10 @@ curl -sS -X POST http://127.0.0.1:7878/ \
 
 | Capability | Arguments | Purpose |
 | :--- | :--- | :--- |
-| `ui_click` | `x`, `y`, `button?` (`left`\|`right`\|`middle`), `double?` | Click at screen coordinates |
+| `ui_click` | `x`, `y`, `button?` (`left`\|`right`\|`middle`), `double?`, `frame_seq?` | Click at screen coordinates; if `frame_seq` is provided and pixels around `(x, y)` changed since that frame, fails with invalid params (`stale_target`) |
 | `ui_type` | `text`, `press_enter?` | Type text into the focused element |
 | `ui_hotkey` | `keys: string[]` | Press a keyboard shortcut combination |
-| `ui_scroll` | `x`, `y`, `clicks` | Scroll at screen coordinates |
+| `ui_scroll` | `x`, `y`, `clicks`, `frame_seq?` | Scroll at screen coordinates; if `frame_seq` is provided and pixels around `(x, y)` changed since that frame, fails with invalid params (`stale_target`) |
 | `shell_exec` | `command` | Execute a shell command in the target environment |
 | `screen_capture` | `—` | Capture a PNG screenshot (`{ mime_type, base64 }`) |
 | `resource_inspect_state` | `path` | Inspect file locks, open handles, and sync strategy |
@@ -113,7 +126,7 @@ curl -sS -X POST http://127.0.0.1:7878/ \
 
 | Endpoint | Query parameters | Purpose |
 | :--- | :--- | :--- |
-| `GET /media/screen.jpg` | `q` (`1..=100`, default `75`), `max_w` (`64..=3840`, default `1280`) | Cached resized JPEG frame with `ETag: "<seq>"` and `Cache-Control: no-cache`; `If-None-Match` returns `304 Not Modified` with an empty body |
+| `GET /media/screen.jpg` | `q` (`1..=100`, default `75`), `max_w` (`64..=3840`, default `1280`) | Cached resized JPEG frame with `ETag: "<seq>"`, `Cache-Control: no-cache`, `X-Frame-Seq`, `X-Image-Width`, `X-Image-Height`, and (when reported by the backend) `X-Display-Width-Pt`, `X-Display-Height-Pt`, and `X-Display-Scale`; `If-None-Match` returns `304 Not Modified` with `ETag`, `Cache-Control`, and `X-Frame-Seq` |
 | `GET /media/delta` | `since` (optional `seq`), `q` (`1..=100`, default `75`), `max_w` (`64..=3840`, default `1280`) | JSON tile delta (`{ seq, unchanged, width, height, changed_ratio, dirty_rects, changed_tiles, total_tiles, jpeg_bytes_len }`) against cached `since` frame (falls back to full-frame if `since` is absent, evicted, or resized) |
 | `GET /media/stream` | `q` (`1..=100`), `max_w` (`64..=3840`), `fps` (`1..=30`, default `10`), `dedup` (`0`\|`1`, default `1`) | Continuous WebSocket stream of binary JPEG frames; skips duplicate unchanged frames when `dedup != 0` |
 

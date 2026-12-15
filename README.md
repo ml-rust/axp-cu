@@ -48,7 +48,13 @@ cargo add axp-cu
 
 ## Quick start
 
-1. Start the server:
+1. Check host permissions and screen-capture readiness:
+
+```sh
+axp-cu-server doctor
+```
+
+2. Start the server:
 
 ```sh
 axp-cu-server --backend auto --listen 127.0.0.1:7878
@@ -58,8 +64,8 @@ axp-cu-server --backend auto --listen 127.0.0.1:7878
 axp-cu-server listening on 127.0.0.1:7878 (backend: linux)
 ```
 
-2. Connect your agent over AXP (`POST /`) to open a session and invoke capabilities (`ui_click`, `ui_type`, `ui_hotkey`, `ui_scroll`, `shell_exec`, `screen_capture`, `resource_inspect_state`, `resource_coherent_exec`).
-3. Grab a live JPEG frame:
+3. Connect your agent over AXP (`POST /`) to open a session and invoke capabilities (`ui_click`, `ui_type`, `ui_hotkey`, `ui_scroll`, `shell_exec`, `screen_capture`, `resource_inspect_state`, `resource_coherent_exec`).
+4. Grab a live JPEG frame:
 
 ```sh
 curl -sS "http://127.0.0.1:7878/media/screen.jpg?q=75&max_w=1280" -o screen.jpg
@@ -76,7 +82,12 @@ See [docs/API.md](docs/API.md) for full JSON-RPC payloads, WebSocket streaming, 
 
 ## Plugins
 
-Application-specific capabilities live outside the core server in `plugins/` (such as `plugins/office` for `.xlsx` workbooks and `.docx` documents). You can also build and mount your own plugins — see [docs/PLUGINS.md](docs/PLUGINS.md).
+Application-specific capabilities live outside the core server in `plugins/`:
+
+- `plugins/office` — `.xlsx` workbook and `.docx` document inspection and editing (`--plugin office`)
+- `plugins/browser` — Chrome DevTools Protocol (CDP) browser automation (`--plugin browser`)
+
+You can also build and mount your own plugins — see [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Documentation
 

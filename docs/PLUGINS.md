@@ -9,6 +9,18 @@ Official plugins live under `plugins/` and are decoupled from `crates/axp-cu-ser
 - `plugins/office` (`axp-cu-plugin-office`) provides `OfficePlugin`, enabled via `--plugin office` on `axp-cu-server` (built with feature `plugin-office` by default), exposing 4 capabilities:
   - `office_inspect_sheet` and `office_edit_cells` for `.xlsx` workbooks
   - `office_inspect_doc` and `office_edit_doc` for `.docx` documents
+- `plugins/browser` (`axp-cu-plugin-browser`) provides `BrowserPlugin`, enabled via `--plugin browser` on `axp-cu-server` (built with feature `plugin-browser` by default), automating Chromium-based browsers over Chrome DevTools Protocol (CDP):
+  - **CDP endpoint**: defaults to `http://127.0.0.1:9222`, overridable via `AXP_CU_CDP_URL` or per-call `cdp_url`.
+  - **SSRF protection**: non-loopback CDP hosts are blocked by default; set `AXP_CU_CDP_ALLOW_REMOTE=1` only when intentionally connecting to a remote CDP endpoint.
+  - **Capabilities (8)**:
+    - `browser_tabs` — list, create, activate, or close tabs
+    - `browser_navigate` — navigate a tab to an `http`/`https` URL
+    - `browser_dom_snapshot` — capture a pruned accessibility DOM snapshot with ref IDs and password redaction
+    - `browser_click` — click by CSS selector or viewport coordinates
+    - `browser_type` — type text into a selector or focused element
+    - `browser_eval` — evaluate JavaScript with bounded output size
+    - `browser_screenshot` — capture a PNG or JPEG screenshot of a tab
+    - `browser_wait` — wait for a CSS selector or JavaScript condition
 
 ## Writing a custom plugin
 
