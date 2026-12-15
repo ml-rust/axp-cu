@@ -1,5 +1,8 @@
+use std::io::Write as _;
+
 use axp_cu_core::{CuError, CuResult, ShellExecutor};
 use base64::Engine as _;
+use flate2::{Compression, write::ZlibEncoder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -577,9 +580,16 @@ pub(crate) fn build_python_command(script: &str, payload: &Value) -> CuResult<St
     let payload_json = serde_json::to_vec(payload)
         .map_err(|e| CuError::InvalidInput(format!("failed to serialize payload: {e}")))?;
     let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload_json);
-    let script_b64 = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+    encoder
+        .write_all(script.as_bytes())
+        .map_err(|e| CuError::Backend(format!("failed to compress script: {e}")))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| CuError::Backend(format!("failed to finish script compression: {e}")))?;
+    let script_b64 = base64::engine::general_purpose::STANDARD.encode(compressed);
     Ok(format!(
-        "python3 -c \"import base64,sys; exec(base64.b64decode(sys.argv[1]).decode())\" \"{script_b64}\" \"{payload_b64}\""
+        "python3 -c \"import base64,sys,zlib; exec(zlib.decompress(base64.b64decode(sys.argv[1])).decode())\" \"{script_b64}\" \"{payload_b64}\""
     ))
 }
 
