@@ -1,0 +1,120 @@
+# `axp-cu-server` API & CLI Reference
+
+`axp-cu-server` exposes an [AXP](https://github.com/ml-rust/axp) JSON-RPC control plane on `POST /` and a binary JPEG media plane on `/media/screen.jpg` and `/media/stream`.
+
+## Server CLI flags
+
+| Flag | Default | Purpose |
+| :--- | :--- | :--- |
+| `--backend` | `auto` | Computer-use backend (`auto`, `osworld`, `linux`, `macos`, `windows`) |
+| `--vm-url` | `None` (uses `http://127.0.0.1:5000` for `osworld`) | OSWorld guest VM HTTP server URL |
+| `--listen` | `127.0.0.1:7878` | TCP address to listen on |
+
+## Control plane (`POST /`)
+
+### 1. Open a session (`session.open`)
+
+Returns `session_id` and `cap_token`.
+
+```sh
+curl -sS -X POST http://127.0.0.1:7878/ \
+  -H 'content-type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "session.open",
+    "params": {
+      "workspace": "/tmp",
+      "sandbox_tier": "dev-none",
+      "capabilities": [
+        "tool:ui_click",
+        "tool:ui_type",
+        "tool:ui_hotkey",
+        "tool:ui_scroll",
+        "tool:shell_exec",
+        "tool:screen_capture",
+        "tool:resource_inspect_state",
+        "tool:resource_coherent_exec"
+      ]
+    }
+  }'
+```
+
+### 2. Discover capabilities (`axp.index`)
+
+```sh
+curl -sS -X POST http://127.0.0.1:7878/ \
+  -H 'content-type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "axp.index",
+    "params": {
+      "session_id": "<SESSION_ID>",
+      "cap_token": "<CAP_TOKEN>"
+    }
+  }'
+```
+
+### 3. Invoke a capability (`job.start`)
+
+Set `kind` to `"capability"`. `wait_ms` waits for synchronous completion.
+
+```sh
+curl -sS -X POST http://127.0.0.1:7878/ \
+  -H 'content-type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "job.start",
+    "params": {
+      "session_id": "<SESSION_ID>",
+      "cap_token": "<CAP_TOKEN>",
+      "kind": "capability",
+      "name": "ui_click",
+      "params": { "x": 120, "y": 240, "button": "left" },
+      "wait_ms": 5000
+    }
+  }'
+```
+
+### 4. Read desktop accessibility state (`state.read`)
+
+```sh
+curl -sS -X POST http://127.0.0.1:7878/ \
+  -H 'content-type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 4,
+    "method": "state.read",
+    "params": {
+      "session_id": "<SESSION_ID>",
+      "cap_token": "<CAP_TOKEN>",
+      "uri": "desktop://a11y"
+    }
+  }'
+```
+
+## Core capabilities
+
+| Capability | Arguments | Purpose |
+| :--- | :--- | :--- |
+| `ui_click` | `x`, `y`, `button?` (`left`\|`right`\|`middle`), `double?` | Click at screen coordinates |
+| `ui_type` | `text`, `press_enter?` | Type text into the focused element |
+| `ui_hotkey` | `keys: string[]` | Press a keyboard shortcut combination |
+| `ui_scroll` | `x`, `y`, `clicks` | Scroll at screen coordinates |
+| `shell_exec` | `command` | Execute a shell command in the target environment |
+| `screen_capture` | `—` | Capture a PNG screenshot (`{ mime_type, base64 }`) |
+| `resource_inspect_state` | `path` | Inspect file locks, open handles, and sync strategy |
+| `resource_coherent_exec` | `path`, `command`, `reopen?` | Close owning app, run command, reopen cleanly |
+
+## Binary media plane
+
+| Endpoint | Query parameters | Purpose |
+| :--- | :--- | :--- |
+| `GET /media/screen.jpg` | `q` (`1..=100`, default `75`), `max_w` (`64..=3840`, default `1280`) | On-demand resized JPEG frame |
+| `GET /media/stream` | `q` (`1..=100`), `max_w` (`64..=3840`), `fps` (`1..=30`, default `10`) | Continuous WebSocket stream of binary JPEG frames |
+
+```sh
+curl -sS "http://127.0.0.1:7878/media/screen.jpg?q=75&max_w=1280" -o screen.jpg
+```
