@@ -1,31 +1,41 @@
+<div align="center">
+
 # axp-cu
 
-Computer-use provider, reactive vision helpers, and AXP bridge server for Linux, macOS, Windows, and OSWorld.
+<h3>Hybrid computer-use engine built on AXP.</h3>
 
-## How `axp` and `axp-cu` fit together
+<p>
+Structured accessibility, resource-coherent native operations, binary JPEG frame streaming, and GUI input — exposed over the <a href="https://github.com/ml-rust/axp">Agent Execution Protocol (AXP)</a> for Linux, macOS, Windows, and OSWorld.
+</p>
 
-- **[AXP](https://github.com/ml-rust/axp)** is the protocol and runtime (`axp-proto`, `axp-core`, `axp-transport`) for sessions, capability discovery, job execution, state providers, and policy enforcement.
-- **`axp-cu`** is the computer-use implementation that speaks AXP: it provides screen capture, input injection, accessibility tree reading, resource coherence, and native `.xlsx` inspection/editing as AXP capabilities and a standalone `axp-cu-server`.
+<p>
+  <a href="#install"><strong>Install</strong></a>
+  ·
+  <a href="#using-axp-cu-in-your-agent-or-harness"><strong>Integration</strong></a>
+  ·
+  <a href="#capabilities--endpoints"><strong>Capabilities</strong></a>
+  ·
+  <a href="#supported-backends"><strong>Backends</strong></a>
+  ·
+  <a href="CONTRIBUTING.md"><strong>Contributing</strong></a>
+  ·
+  <a href="https://discord.gg/jBhFk9kHPg"><strong>Discord</strong></a>
+</p>
 
-```text
-Agent / Harness
-   ├── Control Plane (JSON-RPC over HTTP POST /) ──► axp-transport / AxpRuntime
-   │     ├── session.open, axp.index, job.start (tool capabilities)
-   │     └── state.read (desktop://a11y)
-   └── Media Plane (Binary HTTP / WebSocket) ───────► /media/screen.jpg, /media/stream
-                                                           │
-                                                           ▼
-                                                      CuBackend
-                                        (linux | macos | windows | osworld)
-```
+<p>
+  <img src="docs/assets/axp-cu-overview.svg" alt="Agent harnesses connect to axp-cu over AXP's JSON-RPC control plane and binary JPEG media plane, reaching Linux, macOS, Windows, and OSWorld backends." width="620">
+</p>
+
+</div>
 
 ## What it does and what it lacks
 
 `axp-cu` exposes desktop automation over AXP's JSON-RPC control plane (`POST /`) and a separate binary JPEG media plane (`GET /media/screen.jpg` and `GET /media/stream`). It does not bundle display servers, accessibility daemons, or hidden fallback drivers: each platform backend requires its native OS tools and permissions.
 
 **Roadmap (not yet shipped):**
-- Native Wayland compositor input/capture without XWayland/`xdotool`.
+- Direct PipeWire / X11-SHM capture and `uinput` / XTest input without CLI subprocesses.
 - Additional native Office formats beyond `.xlsx` (e.g., `.docx`, `.pptx`).
+- Local neural UI grounding.
 
 ## Using `axp-cu` in your agent or harness
 
