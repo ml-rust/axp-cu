@@ -355,25 +355,33 @@ where
         let b = Arc::clone(&backend);
         builder = builder.capability(
             "office_edit_cells",
-            "Atomically edit cells/formulas in an .xlsx file, closing and optionally reopening LibreOffice",
-            "office_edit_cells(path: string, edits: array, sheet?: string, reopen?: boolean) -> object",
+            "Atomically edit cells/formulas in an .xlsx file, closing and optionally reopening LibreOffice (edits: [{\"cell\":\"B3\",\"value\":\"Primary\"}] or {\"B3\":\"Primary\"})",
+            "office_edit_cells(path: string, edits: array|object, sheet?: string, reopen?: boolean) -> object",
             json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "minLength": 1 },
                     "sheet": { "type": "string", "minLength": 1 },
                     "edits": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "cell": { "type": "string", "minLength": 2 },
-                                "value": { "type": ["string", "number", "boolean"] },
-                                "formula": { "type": "string", "minLength": 1 }
+                        "oneOf": [
+                            {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "cell": { "type": "string", "minLength": 2 },
+                                        "value": { "type": ["string", "number", "boolean"] },
+                                        "formula": { "type": "string", "minLength": 1 }
+                                    },
+                                    "required": ["cell"]
+                                }
                             },
-                            "required": ["cell"]
-                        }
+                            {
+                                "type": "object",
+                                "minProperties": 1
+                            }
+                        ]
                     },
                     "reopen": { "type": "boolean" }
                 },
@@ -388,9 +396,7 @@ where
                     let edits_val = args
                         .get("edits")
                         .ok_or_else(|| invalid_params("missing field `edits`"))?;
-                    let edits: Vec<crate::office::CellEdit> =
-                        serde_json::from_value(edits_val.clone())
-                            .map_err(|e| invalid_params(format!("invalid `edits` array: {e}")))?;
+                    let edits = crate::office::parse_cell_edits(edits_val).map_err(map_cu_err)?;
                     let res =
                         crate::office::edit_cells(b.as_ref(), path, sheet, &edits, reopen)
                             .await

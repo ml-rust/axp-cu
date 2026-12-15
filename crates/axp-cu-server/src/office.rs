@@ -429,6 +429,66 @@ pub struct CellEdit {
     pub formula: Option<String>,
 }
 
+/// Parses cell edits from either an array of [`CellEdit`] objects or a shorthand
+/// `{ "B3": "Primary", "C3": 42, "D3": { "formula": "=SUM(B1:B2)" } }` object.
+pub fn parse_cell_edits(val: &Value) -> CuResult<Vec<CellEdit>> {
+    match val {
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return Err(CuError::InvalidInput(
+                    "edits array must not be empty".to_string(),
+                ));
+            }
+            let mut edits = Vec::with_capacity(arr.len());
+            for item in arr {
+                let mut edit: CellEdit = serde_json::from_value(item.clone())
+                    .map_err(|e| CuError::InvalidInput(format!("invalid cell edit: {e}")))?;
+                edit.cell = validate_cell_ref(&edit.cell)?;
+                edits.push(edit);
+            }
+            Ok(edits)
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                return Err(CuError::InvalidInput(
+                    "edits object must not be empty".to_string(),
+                ));
+            }
+            let mut edits = Vec::with_capacity(map.len());
+            for (key, v) in map {
+                let cell = validate_cell_ref(key)?;
+                let (value, formula) = match v {
+                    Value::Object(obj)
+                        if obj.contains_key("value") || obj.contains_key("formula") =>
+                    {
+                        let value = obj.get("value").cloned();
+                        let formula = match obj.get("formula") {
+                            Some(Value::String(s)) => Some(s.clone()),
+                            Some(_) => {
+                                return Err(CuError::InvalidInput(format!(
+                                    "formula for cell {cell} must be a string"
+                                )));
+                            }
+                            None => None,
+                        };
+                        (value, formula)
+                    }
+                    _ => (Some(v.clone()), None),
+                };
+                edits.push(CellEdit {
+                    cell,
+                    value,
+                    formula,
+                });
+            }
+            Ok(edits)
+        }
+        _ => Err(CuError::InvalidInput(
+            "edits must be an array or object".to_string(),
+        )),
+    }
+}
+
 /// Validates and normalizes an Excel/Calc A1-style cell reference (e.g. `A1`, `BC42`).
 pub fn validate_cell_ref(cell: &str) -> CuResult<String> {
     if cell.is_empty() || !cell.is_ascii() {
@@ -558,7 +618,7 @@ mod tests {
     use base64::Engine as _;
     use serde_json::{Value, json};
 
-    use super::{build_inspect_payload, validate_cell_ref};
+    use super::{CellEdit, build_inspect_payload, parse_cell_edits, validate_cell_ref};
     use crate::coherence::build_python_command;
 
     #[test]
@@ -597,6 +657,67 @@ mod tests {
         assert_eq!(decoded["path"], dangerous_path);
         assert_eq!(decoded["sheet"], "Q1 'Revenue'");
         assert_eq!(decoded["edits"][0]["cell"], "BC42");
+    }
+
+    #[test]
+    fn parse_cell_edits_formats_and_validation() {
+        let arr = json!([
+            { "cell": "b3", "value": "Primary" },
+            { "cell": "D3", "formula": "=SUM(B1:B2)" }
+        ]);
+        let parsed = parse_cell_edits(&arr).expect("array edits");
+        assert_eq!(
+            parsed,
+            vec![
+                CellEdit {
+                    cell: "B3".to_string(),
+                    value: Some(json!("Primary")),
+                    formula: None,
+                },
+                CellEdit {
+                    cell: "D3".to_string(),
+                    value: None,
+                    formula: Some("=SUM(B1:B2)".to_string()),
+                },
+            ]
+        );
+
+        let obj = json!({
+            "B3": "Primary",
+            "C3": 42,
+            "D3": { "formula": "=SUM(B1:B2)" }
+        });
+        let parsed_obj = parse_cell_edits(&obj).expect("object shorthand edits");
+        assert_eq!(parsed_obj.len(), 3);
+        assert!(parsed_obj.contains(&CellEdit {
+            cell: "B3".to_string(),
+            value: Some(json!("Primary")),
+            formula: None,
+        }));
+        assert!(parsed_obj.contains(&CellEdit {
+            cell: "C3".to_string(),
+            value: Some(json!(42)),
+            formula: None,
+        }));
+        assert!(parsed_obj.contains(&CellEdit {
+            cell: "D3".to_string(),
+            value: None,
+            formula: Some("=SUM(B1:B2)".to_string()),
+        }));
+
+        for invalid in [
+            json!([]),
+            json!({}),
+            json!("B3"),
+            json!([{ "cell": "INVALID", "value": 1 }]),
+            json!({ "1A": "bad" }),
+            json!({ "A1": { "formula": 123 } }),
+        ] {
+            assert!(
+                parse_cell_edits(&invalid).is_err(),
+                "expected error for {invalid}"
+            );
+        }
     }
 
     #[test]
