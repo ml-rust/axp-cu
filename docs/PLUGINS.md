@@ -1,4 +1,4 @@
-# Layer-3 Plugins (`CuPlugin`)
+# Plugins (`CuPlugin`)
 
 `crates/axp-cu-server` exposes only the 8 app-agnostic core capabilities. Application-specific capabilities live in **Layer 3** as `axp_cu_core::CuPlugin` implementations.
 
