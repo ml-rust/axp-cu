@@ -1,6 +1,6 @@
 use axp_cu_core::{
-    CoherenceVerification, CuError, CuResult, ResourceOwner, ResourceState, ShellExecutor,
-    recommend_sync_strategy,
+    CoherenceVerification, CuError, CuResult, MAX_POSTCONDITION_OUTPUT_BYTES, PostconditionReport,
+    PostconditionSpec, ResourceOwner, ResourceState, ShellExecutor, recommend_sync_strategy,
 };
 use base64::Engine as _;
 use serde::Deserialize;
@@ -227,8 +227,43 @@ def pick_reopen_cmd(path, owners):
         return ["evince", path], False
     return ["xdg-open", path], False
 
+def trunc_utf8(val, limit):
+    if val is None:
+        return ""
+    raw = val.encode("utf-8", "replace") if isinstance(val, str) else bytes(val)
+    if len(raw) <= limit:
+        return raw.decode("utf-8", "replace")
+    return raw[:limit].decode("utf-8", "ignore")
+
+def run_probe(cmd, timeout_s):
+    popen_kwargs = {
+        "shell": True,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+        return proc.returncode, out, err, False
+    except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        out, err = proc.communicate()
+        return None, out, err, True
+
 tx = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
-path = os.path.abspath(tx["path"])
+raw_path = tx.get("path")
+path = os.path.abspath(raw_path) if raw_path is not None else None
 before_mtime_ns = int(tx.get("before_mtime_ns", 0))
 owners = tx.get("owners", [])
 lock_files = tx.get("lock_files", [])
@@ -237,9 +272,15 @@ edit_body = tx.get("edit_body")
 user_payload = tx.get("payload")
 reopen_opt = tx.get("reopen")
 recalc_save = bool(tx.get("recalc_save", False))
+post_spec = tx.get("postcondition") or {}
+max_out_bytes = int(tx.get("max_output_bytes", 4096))
 
 # Step 3: Close known owning desktop apps cleanly (SIGTERM + up to 5s wait for lock release).
-known_pids = sorted({int(o["pid"]) for o in owners if is_known_app(o.get("app", ""))})
+known_pids = (
+    sorted({int(o["pid"]) for o in owners if is_known_app(o.get("app", ""))})
+    if path is not None
+    else []
+)
 if known_pids:
     for pid in known_pids:
         try:
@@ -279,11 +320,20 @@ if known_pids:
                     sys.exit(1)
 
 # Step 4: Execute either a shell command or an atomic temp-file + os.replace edit.
-dirname = os.path.dirname(path) or "."
-os.makedirs(dirname, exist_ok=True)
+dirname = None
+if path is not None:
+    dirname = os.path.dirname(path) or "."
+    os.makedirs(dirname, exist_ok=True)
 
 if shell_command is not None:
-    res_cmd = subprocess.run(shell_command, shell=True, capture_output=True, text=True)
+    res_cmd = subprocess.run(
+        shell_command,
+        shell=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     if res_cmd.returncode != 0:
         detail = res_cmd.stderr.strip() or res_cmd.stdout.strip()
         sys.stderr.write(f"shell command failed (exit {res_cmd.returncode}): {detail}\n")
@@ -335,7 +385,7 @@ else:
     edit_result = edit_ns.get("result", {})
 
 # Step 5: Reopen app if requested/owned, and optionally send Ctrl+S for formula recalc.
-should_reopen = (len(owners) > 0) if reopen_opt is None else bool(reopen_opt)
+should_reopen = False if path is None else ((len(owners) > 0) if reopen_opt is None else bool(reopen_opt))
 reopened = False
 recalc_saved = False
 notes_parts = []
@@ -377,53 +427,148 @@ if should_reopen:
     elif recalc_save:
         notes_parts.append("xdotool unavailable for recalc ctrl+s")
 
-# Step 6: Post-action verification + fresh resource inspection.
-post_exists = os.path.isfile(path)
-after_size_bytes = 0
-after_mtime_ns = 0
-readable = False
-read_err = None
-
-if post_exists:
-    try:
-        st_post = os.stat(path)
-        after_size_bytes = int(st_post.st_size)
-        after_mtime_ns = int(st_post.st_mtime_ns)
-        with open(path, "rb") as f:
-            f.read(4096)
-        readable = True
-    except OSError as exc:
-        read_err = str(exc)
-
-if not post_exists:
-    notes_parts.insert(0, "file missing after edit")
-    verified = False
-elif not readable:
-    notes_parts.insert(0, f"file unreadable after edit: {read_err}")
-    verified = False
+# Step 6: Post-action persistence check + fresh resource inspection.
+if path is None:
+    persisted = True
+    verification_obj = None
+    post_raw = None
 else:
-    if after_mtime_ns > before_mtime_ns:
-        notes_parts.insert(0, "file readable; mtime updated")
-        verified = True
-    elif before_mtime_ns > 0 and after_mtime_ns >= before_mtime_ns:
-        notes_parts.insert(0, "file readable; mtime unchanged")
-        verified = True
-    else:
-        notes_parts.insert(0, "file readable; mtime regressed")
-        verified = False
+    post_exists = os.path.exists(path)
+    is_file = os.path.isfile(path)
+    after_size_bytes = 0
+    after_mtime_ns = 0
+    readable = False
+    read_err = None
 
-post_raw = inspect_resource_raw(path)
-print(json.dumps({
-    "result": edit_result,
-    "verification": {
-        "verified": verified,
+    if post_exists:
+        try:
+            st_post = os.stat(path)
+            after_size_bytes = int(st_post.st_size)
+            after_mtime_ns = int(st_post.st_mtime_ns)
+            if is_file:
+                with open(path, "rb") as f:
+                    f.read(4096)
+            readable = True
+        except OSError as exc:
+            read_err = str(exc)
+
+    if not post_exists:
+        notes_parts.insert(0, "file missing after edit")
+        disk_verified = False
+    elif not readable:
+        notes_parts.insert(0, f"file unreadable after edit: {read_err}")
+        disk_verified = False
+    else:
+        kind = "file" if is_file else "path"
+        if after_mtime_ns > before_mtime_ns:
+            notes_parts.insert(0, f"{kind} readable; mtime updated")
+            disk_verified = True
+        elif before_mtime_ns > 0 and after_mtime_ns >= before_mtime_ns:
+            notes_parts.insert(0, f"{kind} readable; mtime unchanged")
+            disk_verified = True
+        else:
+            notes_parts.insert(0, f"{kind} readable; mtime regressed")
+            disk_verified = False
+
+    persisted = disk_verified
+    verification_obj = {
+        "verified": disk_verified,
         "before_mtime_ns": before_mtime_ns,
         "after_mtime_ns": after_mtime_ns,
         "after_size_bytes": after_size_bytes,
         "reopened": reopened,
         "notes": "; ".join(notes_parts),
-    },
+    }
+    post_raw = inspect_resource_raw(path)
+
+# Step 7: App-agnostic postcondition polling under a single monotonic deadline.
+readiness_cmd = post_spec.get("readiness_command")
+verify_cmd = post_spec.get("verify_command")
+timeout_s = float(post_spec.get("timeout_ms", 5000)) / 1000.0
+poll_s = float(post_spec.get("poll_interval_ms", 200)) / 1000.0
+
+probe_start = time.monotonic()
+probe_deadline = probe_start + timeout_s
+attempts = 0
+verify_exit_code = None
+verify_stdout = ""
+verify_stderr = ""
+
+if readiness_cmd is not None:
+    effective = False
+    while True:
+        rem = probe_deadline - time.monotonic()
+        if attempts > 0 and rem <= 0:
+            break
+        attempts += 1
+        rc, _, _, timed_out = run_probe(readiness_cmd, max(0.001, rem))
+        if timed_out:
+            break
+        if rc == 0:
+            effective = True
+            break
+        rem = probe_deadline - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(poll_s, rem))
+else:
+    effective = (persisted and reopened) if should_reopen else persisted
+
+verified = False
+if verify_cmd is not None and effective:
+    while True:
+        rem = probe_deadline - time.monotonic()
+        if attempts > 0 and rem <= 0:
+            break
+        attempts += 1
+        rc, out_b, err_b, timed_out = run_probe(verify_cmd, max(0.001, rem))
+        if timed_out:
+            verify_exit_code = None
+            verify_stdout = trunc_utf8(out_b, max_out_bytes)
+            err_text = trunc_utf8(err_b, max_out_bytes)
+            verify_stderr = err_text if err_text else "verify command timed out"
+            break
+        verify_exit_code = int(rc)
+        verify_stdout = trunc_utf8(out_b, max_out_bytes)
+        verify_stderr = trunc_utf8(err_b, max_out_bytes)
+        if rc == 0:
+            verified = True
+            break
+        rem = probe_deadline - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(poll_s, rem))
+
+elapsed_ms = (
+    int((time.monotonic() - probe_start) * 1000)
+    if (readiness_cmd is not None or verify_cmd is not None)
+    else 0
+)
+if not persisted:
+    reached_stage = "applied"
+elif not effective:
+    reached_stage = "persisted"
+elif not verified:
+    reached_stage = "effective"
+else:
+    reached_stage = "verified"
+
+print(json.dumps({
+    "result": edit_result,
+    "verification": verification_obj,
     "raw_state": post_raw,
+    "postcondition": {
+        "reached_stage": reached_stage,
+        "applied": True,
+        "persisted": persisted,
+        "effective": effective,
+        "verified": verified,
+        "verify_exit_code": verify_exit_code,
+        "verify_stdout": verify_stdout,
+        "verify_stderr": verify_stderr,
+        "attempts": attempts,
+        "elapsed_ms": elapsed_ms,
+    },
 }))
 "#;
 
@@ -440,8 +585,10 @@ struct RawInspectOutput {
 #[derive(Debug, Deserialize)]
 struct TxScriptOutput {
     result: Value,
-    verification: CoherenceVerification,
-    raw_state: RawInspectOutput,
+    verification: Option<CoherenceVerification>,
+    raw_state: Option<RawInspectOutput>,
+    #[serde(default)]
+    postcondition: Option<PostconditionReport>,
 }
 
 impl RawInspectOutput {
@@ -562,13 +709,145 @@ pub async fn run_coherent_file_tx<B: ShellExecutor>(
     let val = run_python_json(backend, &tx_script, &tx_payload, "coherence tx").await?;
     let tx_out: TxScriptOutput = serde_json::from_value(val)
         .map_err(|e| CuError::Protocol(format!("invalid coherence tx output: {e}")))?;
-    let post_state = tx_out.raw_state.into_resource_state();
+    let post_state = tx_out
+        .raw_state
+        .map(RawInspectOutput::into_resource_state)
+        .ok_or_else(|| CuError::Protocol("missing raw_state in coherence tx output".to_string()))?;
+    let verification = tx_out.verification.ok_or_else(|| {
+        CuError::Protocol("missing verification in coherence tx output".to_string())
+    })?;
 
     Ok(json!({
         "ok": true,
         "result": tx_out.result,
+        "verification": verification,
+        "state": post_state,
+    }))
+}
+
+/// Coordinates a coherent shell mutation with optional resource lifecycle
+/// management and 4-stage postcondition verification
+/// (`applied` -> `persisted` -> `effective` -> `verified`).
+///
+/// When `path` is `Some`, inspects resource state, guards against unknown live
+/// owners, closes known apps, runs `command`, optionally reopens with preserved
+/// `cmdline`, and checks post-action disk persistence before running optional
+/// `postcondition` probes. When `path` is `None`, skips resource inspection and
+/// close/reopen lifecycle (`persisted = true`, `verification: null`, `state: null`).
+pub async fn execute_coherently<B: ShellExecutor>(
+    backend: &B,
+    path: Option<&str>,
+    command: &str,
+    reopen: Option<bool>,
+    postcondition: Option<&PostconditionSpec>,
+) -> CuResult<Value> {
+    if command.trim().is_empty() {
+        return Err(CuError::InvalidInput(
+            "`command` must not be empty".to_string(),
+        ));
+    }
+    if let Some(target_path) = path {
+        if target_path.trim().is_empty() {
+            return Err(CuError::InvalidInput(
+                "resource `path` must not be empty".to_string(),
+            ));
+        }
+    } else if reopen == Some(true) {
+        return Err(CuError::InvalidInput(
+            "`reopen: true` requires a resource `path`".to_string(),
+        ));
+    }
+    if let Some(spec) = postcondition {
+        spec.validate()?;
+    }
+
+    let (tx_path, before_mtime_ns, owners, lock_files) = if let Some(target_path) = path {
+        let pre_state = inspect_resource(backend, target_path).await?;
+        if pre_state.fallback_to_visual && reopen != Some(false) {
+            return Ok(json!({
+                "ok": false,
+                "fallback_to_visual": true,
+                "state": pre_state,
+            }));
+        }
+        (
+            Some(pre_state.path),
+            pre_state.mtime_ns,
+            pre_state.owners,
+            pre_state.lock_files,
+        )
+    } else {
+        (None, 0, Vec::new(), Vec::new())
+    };
+
+    let tx_script = format!("{PY_INSPECT_HELPER}\n{TX_SCRIPT_BODY}");
+    let tx_payload = json!({
+        "path": tx_path,
+        "before_mtime_ns": before_mtime_ns,
+        "owners": owners,
+        "lock_files": lock_files,
+        "shell_command": command,
+        "payload": Value::Null,
+        "reopen": reopen,
+        "recalc_save": false,
+        "postcondition": postcondition,
+        "max_output_bytes": MAX_POSTCONDITION_OUTPUT_BYTES,
+    });
+    let val = run_python_json(backend, &tx_script, &tx_payload, "coherence shell").await?;
+    let tx_out: TxScriptOutput = serde_json::from_value(val)
+        .map_err(|e| CuError::Protocol(format!("invalid coherence shell output: {e}")))?;
+    let post_state = tx_out.raw_state.map(RawInspectOutput::into_resource_state);
+
+    let readiness_requested = postcondition
+        .and_then(|spec| spec.readiness_command.as_ref())
+        .is_some();
+    let verify_requested = postcondition
+        .and_then(|spec| spec.verify_command.as_ref())
+        .is_some();
+
+    let report = match tx_out.postcondition {
+        Some(mut r) => {
+            r.reached_stage =
+                PostconditionReport::compute_reached_stage(r.persisted, r.effective, r.verified);
+            r
+        }
+        None => {
+            if readiness_requested || verify_requested {
+                return Err(CuError::Protocol(
+                    "missing postcondition report in coherence shell output".to_string(),
+                ));
+            }
+            let persisted = tx_out.verification.as_ref().is_none_or(|v| v.verified);
+            let effective = persisted
+                && tx_out
+                    .verification
+                    .as_ref()
+                    .is_none_or(|v| reopen != Some(true) || v.reopened);
+            PostconditionReport {
+                reached_stage: PostconditionReport::compute_reached_stage(
+                    persisted, effective, false,
+                ),
+                applied: true,
+                persisted,
+                effective,
+                verified: false,
+                verify_exit_code: None,
+                verify_stdout: String::new(),
+                verify_stderr: String::new(),
+                attempts: 0,
+                elapsed_ms: 0,
+            }
+        }
+    };
+
+    let ok = (!readiness_requested || report.effective) && (!verify_requested || report.verified);
+
+    Ok(json!({
+        "ok": ok,
+        "result": tx_out.result,
         "verification": tx_out.verification,
         "state": post_state,
+        "postcondition": report,
     }))
 }
 
@@ -576,66 +855,33 @@ pub async fn run_coherent_file_tx<B: ShellExecutor>(
 /// inspects state, guards against unknown live owners, closes known apps
 /// (recording their `cmdline`), runs `command` via `subprocess.run(command, shell=True)`,
 /// reopens with preserved `cmdline`, and verifies post-action disk state.
+#[cfg(test)]
 pub async fn run_coherent_shell<B: ShellExecutor>(
     backend: &B,
     path: &str,
     command: &str,
     reopen: Option<bool>,
 ) -> CuResult<Value> {
-    if path.trim().is_empty() {
-        return Err(CuError::InvalidInput(
-            "resource `path` must not be empty".to_string(),
-        ));
-    }
-    if command.trim().is_empty() {
-        return Err(CuError::InvalidInput(
-            "`command` must not be empty".to_string(),
-        ));
-    }
-
-    let pre_state = inspect_resource(backend, path).await?;
-    if pre_state.fallback_to_visual && reopen != Some(false) {
-        return Ok(json!({
-            "ok": false,
-            "fallback_to_visual": true,
-            "state": pre_state,
-        }));
-    }
-
-    let tx_script = format!("{PY_INSPECT_HELPER}\n{TX_SCRIPT_BODY}");
-    let tx_payload = json!({
-        "path": pre_state.path,
-        "before_mtime_ns": pre_state.mtime_ns,
-        "owners": pre_state.owners,
-        "lock_files": pre_state.lock_files,
-        "shell_command": command,
-        "payload": Value::Null,
-        "reopen": reopen,
-        "recalc_save": false,
-    });
-    let val = run_python_json(backend, &tx_script, &tx_payload, "coherence shell").await?;
-    let tx_out: TxScriptOutput = serde_json::from_value(val)
-        .map_err(|e| CuError::Protocol(format!("invalid coherence shell output: {e}")))?;
-    let post_state = tx_out.raw_state.into_resource_state();
-
-    Ok(json!({
-        "ok": true,
-        "result": tx_out.result,
-        "verification": tx_out.verification,
-        "state": post_state,
-    }))
+    execute_coherently(backend, Some(path), command, reopen, None).await
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::process::Command;
     use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    use axp_cu_core::{BoxFuture, CuError, CuResult, ExecResult, ShellExecutor, SyncStrategy};
+    use axp_cu_core::{
+        BoxFuture, CuError, CuResult, ExecResult, PostconditionSpec, ShellExecutor, SyncStrategy,
+    };
     use base64::Engine as _;
     use serde_json::{Value, json};
 
-    use super::{build_python_command, inspect_resource, run_coherent_file_tx, run_coherent_shell};
+    use super::{
+        build_python_command, execute_coherently, inspect_resource, run_coherent_file_tx,
+        run_coherent_shell,
+    };
 
     struct MockShell {
         commands: Mutex<Vec<String>>,
@@ -933,5 +1179,172 @@ mod tests {
         assert_eq!(res["ok"], false);
         assert_eq!(res["fallback_to_visual"], true);
         assert_eq!(mock_guard.recorded_commands().len(), 1);
+    }
+
+    fn find_python_executable() -> &'static str {
+        for candidate in ["python3", "python"] {
+            if Command::new(candidate)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                return candidate;
+            }
+        }
+        "python3"
+    }
+
+    struct LocalPythonShell {
+        python: &'static str,
+    }
+
+    impl LocalPythonShell {
+        fn new() -> Self {
+            Self {
+                python: find_python_executable(),
+            }
+        }
+    }
+
+    impl ShellExecutor for LocalPythonShell {
+        fn exec_shell(&self, command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+            let python = self.python;
+            let mut rev = command.split_whitespace().rev();
+            let payload_b64 = rev.next().unwrap_or_default().to_string();
+            let script_b64 = rev.next().unwrap_or_default().to_string();
+            Box::pin(async move {
+                let output = Command::new(python)
+                    .args([
+                        "-c",
+                        "import base64,sys; exec(base64.b64decode(sys.argv[1]).decode('utf-8'))",
+                        &script_b64,
+                        &payload_b64,
+                    ])
+                    .output()
+                    .map_err(|e| CuError::Backend(format!("spawn {python}: {e}")))?;
+                Ok(ExecResult {
+                    status: if output.status.success() {
+                        "success".to_string()
+                    } else {
+                        "error".to_string()
+                    },
+                    output: String::from_utf8_lossy(&output.stdout).into_owned(),
+                    error: String::from_utf8_lossy(&output.stderr).into_owned(),
+                    returncode: output.status.code().unwrap_or(1),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_coherently_path_none_with_passing_verify_reaches_verified() {
+        let shell = LocalPythonShell::new();
+        let py = shell.python;
+        let cmd = format!(r#"{py} -c "print('applied')""#);
+        let spec = PostconditionSpec {
+            verify_command: Some(format!(r#"{py} -c "print('verified ok')""#)),
+            ..PostconditionSpec::default()
+        };
+
+        let out = execute_coherently(&shell, None, &cmd, None, Some(&spec))
+            .await
+            .expect("execute_coherently succeeds");
+
+        assert_eq!(out["ok"], true);
+        assert!(out["verification"].is_null());
+        assert!(out["state"].is_null());
+        assert_eq!(out["postcondition"]["reached_stage"], "verified");
+        assert_eq!(out["postcondition"]["applied"], true);
+        assert_eq!(out["postcondition"]["persisted"], true);
+        assert_eq!(out["postcondition"]["effective"], true);
+        assert_eq!(out["postcondition"]["verified"], true);
+        assert_eq!(out["postcondition"]["verify_exit_code"], 0);
+        assert!(
+            out["postcondition"]["verify_stdout"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("verified ok")
+        );
+        assert_eq!(out["postcondition"]["attempts"], 1);
+    }
+
+    #[tokio::test]
+    async fn execute_coherently_readiness_succeeds_on_retry() {
+        let shell = LocalPythonShell::new();
+        let py = shell.python;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let counter_path = std::env::temp_dir().join(format!(
+            "axp_cu_p0b_retry_{}_{}.txt",
+            std::process::id(),
+            unique
+        ));
+        let _ = std::fs::remove_file(&counter_path);
+        let counter_str = counter_path.to_string_lossy().replace('\\', "/");
+
+        let cmd = format!(r#"{py} -c "print('mutated')""#);
+        let readiness = format!(
+            r#"{py} -c "import os,sys; p='{counter_str}'; n=int(open(p).read()) if os.path.exists(p) else 0; open(p,'w').write(str(n+1)); sys.exit(1 if n==0 else 0)""#
+        );
+        let spec = PostconditionSpec {
+            readiness_command: Some(readiness),
+            timeout_ms: 2_000,
+            poll_interval_ms: 50,
+            ..PostconditionSpec::default()
+        };
+
+        let out = execute_coherently(&shell, None, &cmd, None, Some(&spec))
+            .await
+            .expect("readiness retry succeeds");
+        let _ = std::fs::remove_file(&counter_path);
+
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["postcondition"]["effective"], true);
+        assert_eq!(out["postcondition"]["reached_stage"], "effective");
+        assert!(
+            out["postcondition"]["attempts"].as_u64().unwrap_or(0) >= 2,
+            "expected at least 2 readiness attempts, got {}",
+            out["postcondition"]["attempts"]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_coherently_failing_verify_returns_ok_false_at_effective() {
+        let shell = LocalPythonShell::new();
+        let py = shell.python;
+        let cmd = format!(r#"{py} -c "print('mutated')""#);
+        let spec = PostconditionSpec {
+            verify_command: Some(format!(
+                r#"{py} -c "import sys; sys.stderr.write('mismatch'); sys.exit(7)""#
+            )),
+            timeout_ms: 250,
+            poll_interval_ms: 50,
+            ..PostconditionSpec::default()
+        };
+
+        let out = execute_coherently(&shell, None, &cmd, None, Some(&spec))
+            .await
+            .expect("failing verify returns structured report");
+
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["postcondition"]["reached_stage"], "effective");
+        assert_eq!(out["postcondition"]["applied"], true);
+        assert_eq!(out["postcondition"]["persisted"], true);
+        assert_eq!(out["postcondition"]["effective"], true);
+        assert_eq!(out["postcondition"]["verified"], false);
+        assert_eq!(out["postcondition"]["verify_exit_code"], 7);
+        assert_eq!(out["postcondition"]["verify_stderr"], "mismatch");
+    }
+
+    #[tokio::test]
+    async fn execute_coherently_rejects_reopen_without_path() {
+        let mock = MockShell::new(vec![]);
+        let err = execute_coherently(&mock, None, "echo hi", Some(true), None)
+            .await
+            .expect_err("reopen without path must fail");
+        assert!(matches!(err, CuError::InvalidInput(_)));
+        assert!(mock.recorded_commands().is_empty());
     }
 }

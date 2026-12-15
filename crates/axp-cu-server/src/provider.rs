@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use axp_core::{Error as AxpError, InProcessOutput, InProcessProvider};
 use axp_cu_core::{
-    A11yReader, ClickButton, CuError, InputInjector, PluginRegistry, ScreenCapture, ShellExecutor,
+    A11yReader, ClickButton, CuError, DEFAULT_POSTCONDITION_POLL_MS,
+    DEFAULT_POSTCONDITION_TIMEOUT_MS, InputInjector, MAX_POSTCONDITION_POLL_MS,
+    MAX_POSTCONDITION_TIMEOUT_MS, MIN_POSTCONDITION_POLL_MS, PluginRegistry, PostconditionSpec,
+    ScreenCapture, ShellExecutor,
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -86,6 +89,15 @@ fn optional_bool(args: &Value, field: &str) -> Result<Option<bool>, AxpError> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
         Some(_) => Err(invalid_params(format!("field `{field}` must be a boolean"))),
+    }
+}
+
+fn optional_u64(args: &Value, field: &str) -> Result<Option<u64>, AxpError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val.as_u64().map(Some).ok_or_else(|| {
+            invalid_params(format!("field `{field}` must be a non-negative integer"))
+        }),
     }
 }
 
@@ -421,30 +433,67 @@ where
         let ac = a11y_cache.clone();
         builder = builder.capability(
             "resource_coherent_exec",
-            "Mutate a file coherently: close owning app, run shell command, reopen with original flags",
-            "resource_coherent_exec(path: string, command: string, reopen?: boolean) -> object",
+            "Mutate resource coherently: close owner, run command, reopen, and optionally verify postconditions",
+            "resource_coherent_exec(path?: string, command: string, reopen?: boolean, verify_command?: string, readiness_command?: string, verify_timeout_ms?: integer, verify_poll_interval_ms?: integer) -> object",
             json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "minLength": 1 },
                     "command": { "type": "string", "minLength": 1 },
-                    "reopen": { "type": "boolean" }
+                    "reopen": { "type": "boolean" },
+                    "verify_command": { "type": "string", "minLength": 1 },
+                    "readiness_command": { "type": "string", "minLength": 1 },
+                    "verify_timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_POSTCONDITION_TIMEOUT_MS
+                    },
+                    "verify_poll_interval_ms": {
+                        "type": "integer",
+                        "minimum": MIN_POSTCONDITION_POLL_MS,
+                        "maximum": MAX_POSTCONDITION_POLL_MS
+                    }
                 },
-                "required": ["path", "command"]
+                "required": ["command"]
             }),
             move |args, _ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
                 let ac = ac.clone();
                 Box::pin(async move {
-                    let path = require_non_empty_str(args, "path")?;
+                    let path = optional_str(args, "path")?;
                     let command = require_non_empty_str(args, "command")?;
                     let reopen = optional_bool(args, "reopen")?;
-                    let res = crate::coherence::run_coherent_shell(
+                    let verify_command = optional_str(args, "verify_command")?;
+                    let readiness_command = optional_str(args, "readiness_command")?;
+                    let verify_timeout_ms = optional_u64(args, "verify_timeout_ms")?;
+                    let verify_poll_interval_ms = optional_u64(args, "verify_poll_interval_ms")?;
+
+                    let postcondition = if verify_command.is_some()
+                        || readiness_command.is_some()
+                        || verify_timeout_ms.is_some()
+                        || verify_poll_interval_ms.is_some()
+                    {
+                        let spec = PostconditionSpec {
+                            verify_command: verify_command.map(str::to_owned),
+                            readiness_command: readiness_command.map(str::to_owned),
+                            timeout_ms: verify_timeout_ms
+                                .unwrap_or(DEFAULT_POSTCONDITION_TIMEOUT_MS),
+                            poll_interval_ms: verify_poll_interval_ms
+                                .unwrap_or(DEFAULT_POSTCONDITION_POLL_MS),
+                        };
+                        spec.validate().map_err(map_cu_err)?;
+                        Some(spec)
+                    } else {
+                        None
+                    };
+
+                    let res = crate::coherence::execute_coherently(
                         b.as_ref(),
                         path,
                         command,
                         reopen,
+                        postcondition.as_ref(),
                     )
                     .await
                     .map_err(map_cu_err)?;

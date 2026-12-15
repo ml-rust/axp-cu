@@ -7,8 +7,8 @@
 //!   [`A11yReader`], and [`ShellExecutor`].
 //! - [`types`]: [`Screenshot`], [`A11ySnapshot`], [`A11yNode`],
 //!   [`ClickButton`], and [`ExecResult`].
-//! - [`coherence`]: Resource ownership and sync strategy helpers for
-//!   document-centric applications.
+//! - [`coherence`]: Resource ownership, sync strategy, and 4-stage postcondition
+//!   verification primitives.
 //! - [`a11y_delta`]: Compact accessibility snapshots, stable node IDs, and incremental deltas.
 //! - [`frame_delta`]: Tile-based frame delta computation and FNV-1a hashing.
 //! - [`plugin`]: Layer-3 [`CuPlugin`] extension trait and [`PluginRegistry`].
@@ -27,7 +27,10 @@ pub use a11y_delta::{
     compute_a11y_delta, hash_a11y_snapshot, is_interactive_role,
 };
 pub use coherence::{
-    CoherenceVerification, ResourceOwner, ResourceState, SyncStrategy, is_known_document_app,
+    CoherenceVerification, CompletionStage, DEFAULT_POSTCONDITION_POLL_MS,
+    DEFAULT_POSTCONDITION_TIMEOUT_MS, MAX_POSTCONDITION_OUTPUT_BYTES, MAX_POSTCONDITION_POLL_MS,
+    MAX_POSTCONDITION_TIMEOUT_MS, MIN_POSTCONDITION_POLL_MS, PostconditionReport,
+    PostconditionSpec, ResourceOwner, ResourceState, SyncStrategy, is_known_document_app,
     known_app_family, recommend_sync_strategy,
 };
 pub use error::{CuError, CuResult};
