@@ -1,0 +1,703 @@
+use axp_cu_core::{
+    CoherenceVerification, CuError, CuResult, ResourceOwner, ResourceState, ShellExecutor,
+    recommend_sync_strategy,
+};
+use base64::Engine as _;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+const PY_INSPECT_HELPER: &str = r#"
+import base64, json, os, shutil, signal, subprocess, sys, tempfile, time
+
+def inspect_resource_raw(target_path):
+    abs_path = os.path.abspath(target_path)
+    real_path = os.path.realpath(abs_path)
+    dirname = os.path.dirname(abs_path) or "."
+    basename = os.path.basename(abs_path)
+
+    exists = os.path.exists(abs_path)
+    size_bytes = 0
+    mtime_ns = 0
+    if exists:
+        try:
+            st = os.stat(abs_path)
+            size_bytes = int(st.st_size)
+            mtime_ns = int(st.st_mtime_ns)
+        except OSError:
+            exists = False
+
+    lo_lock = os.path.join(dirname, f".~lock.{basename}#")
+    swp_lock = os.path.join(dirname, f".{basename}.swp")
+    dot_lock = os.path.join(dirname, f"{basename}.lock")
+    lock_candidates = [lo_lock, swp_lock, dot_lock]
+    lock_files = [p for p in lock_candidates if os.path.lexists(p)]
+    lock_set = set(lock_files)
+    lock_real_set = {os.path.realpath(p) for p in lock_files}
+
+    target_paths = {abs_path, real_path}
+    self_pid = os.getpid()
+    owners_map = {}
+
+    try:
+        proc_entries = os.listdir("/proc")
+    except OSError:
+        proc_entries = []
+
+    for entry in proc_entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == self_pid:
+            continue
+
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                raw_cmd = f.read()
+        except OSError:
+            continue
+
+        parts = [p.decode("utf-8", "replace") for p in raw_cmd.split(b"\x00") if p]
+        app = os.path.basename(parts[0]) if parts else ""
+        if not app:
+            try:
+                with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="replace") as f:
+                    app = f.read().strip()
+            except OSError:
+                app = ""
+        if not app:
+            continue
+
+        matched_file = False
+        matched_lock = None
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            fds = []
+
+        for fd_name in fds:
+            try:
+                link = os.readlink(os.path.join(fd_dir, fd_name))
+            except OSError:
+                continue
+            clean_link = link[:-10] if link.endswith(" (deleted)") else link
+            if clean_link in target_paths:
+                matched_file = True
+            elif clean_link in lock_set or clean_link in lock_real_set:
+                matched_file = True
+                matched_lock = clean_link
+
+        if not matched_file and app.lower() == "soffice.bin":
+            if lo_lock in lock_set:
+                matched_file = True
+                matched_lock = lo_lock
+            else:
+                for arg in parts[1:]:
+                    if arg.startswith("-"):
+                        continue
+                    if os.path.isabs(arg):
+                        cand = arg
+                    else:
+                        try:
+                            proc_cwd = os.readlink(f"/proc/{pid}/cwd")
+                            cand = os.path.join(proc_cwd, arg)
+                        except OSError:
+                            cand = arg
+                    if cand in target_paths or os.path.realpath(cand) in target_paths:
+                        matched_file = True
+                        break
+
+        if matched_file:
+            if matched_lock is None and app.lower() == "soffice.bin" and lo_lock in lock_set:
+                matched_lock = lo_lock
+            owners_map[pid] = {
+                "pid": pid,
+                "app": app,
+                "lock_file": matched_lock,
+            }
+
+    owners = [owners_map[p] for p in sorted(owners_map)]
+    return {
+        "path": abs_path,
+        "exists": exists,
+        "size_bytes": size_bytes,
+        "mtime_ns": mtime_ns,
+        "owners": owners,
+        "lock_files": lock_files,
+    }
+"#;
+
+const INSPECT_RESOURCE_BODY: &str = r#"
+payload = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
+print(json.dumps(inspect_resource_raw(payload["path"])))
+"#;
+
+const TX_SCRIPT_BODY: &str = r#"
+def is_known_app(app):
+    low = app.strip().lower()
+    return low in ("soffice.bin", "gimp", "code", "gedit", "evince") or low.startswith("gimp-")
+
+def is_pid_alive(pid):
+    stat_path = f"/proc/{pid}/stat"
+    if not os.path.exists(stat_path):
+        return False
+    try:
+        with open(stat_path, "r", encoding="utf-8", errors="replace") as f:
+            data = f.read()
+        rparen = data.rfind(")")
+        if rparen != -1 and len(data) > rparen + 2:
+            if data[rparen + 2] in ("Z", "X"):
+                return False
+        return True
+    except OSError:
+        return False
+
+def pick_reopen_cmd(path, owners):
+    for owner in owners:
+        low = owner["app"].strip().lower()
+        if low == "soffice.bin":
+            return ["libreoffice", "--norestore", path], True
+        if low == "gimp" or low.startswith("gimp-"):
+            return ["gimp", path], False
+        if low == "code":
+            return ["code", path], False
+        if low == "gedit":
+            return ["gedit", path], False
+        if low == "evince":
+            return ["evince", path], False
+
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".xlsx", ".xls", ".ods", ".docx", ".doc", ".odt", ".pptx", ".ppt", ".odp", ".csv"):
+        return ["libreoffice", "--norestore", path], True
+    if ext in (".xcf", ".png", ".jpg", ".jpeg", ".bmp", ".webp"):
+        return ["gimp", path], False
+    if ext == ".pdf":
+        return ["evince", path], False
+    return ["xdg-open", path], False
+
+tx = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
+path = os.path.abspath(tx["path"])
+before_mtime_ns = int(tx.get("before_mtime_ns", 0))
+owners = tx.get("owners", [])
+lock_files = tx.get("lock_files", [])
+edit_body = tx["edit_body"]
+user_payload = tx["payload"]
+reopen_opt = tx.get("reopen")
+recalc_save = bool(tx.get("recalc_save", False))
+
+# Step 3: Close known owning desktop apps cleanly (SIGTERM + up to 5s wait for lock release).
+known_pids = sorted({int(o["pid"]) for o in owners if is_known_app(o.get("app", ""))})
+if known_pids:
+    for pid in known_pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError as exc:
+            sys.stderr.write(f"permission denied closing pid {pid}: {exc}\n")
+            sys.exit(1)
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        alive_pids = [pid for pid in known_pids if is_pid_alive(pid)]
+        active_locks = [lf for lf in lock_files if os.path.lexists(lf)]
+        if not alive_pids and not active_locks:
+            break
+        if not alive_pids and active_locks:
+            for lf in active_locks:
+                try:
+                    os.remove(lf)
+                except OSError:
+                    pass
+            if not any(os.path.lexists(lf) for lf in lock_files):
+                break
+        time.sleep(0.1)
+    else:
+        still_alive = [pid for pid in known_pids if is_pid_alive(pid)]
+        if still_alive:
+            sys.stderr.write(f"timed out waiting for owning processes {still_alive} to exit\n")
+            sys.exit(1)
+        for lf in lock_files:
+            if os.path.lexists(lf):
+                try:
+                    os.remove(lf)
+                except OSError as exc:
+                    sys.stderr.write(f"timed out waiting for lock release {lf}: {exc}\n")
+                    sys.exit(1)
+
+# Step 4: Execute atomic edit transaction via temp file + os.replace.
+dirname = os.path.dirname(path) or "."
+os.makedirs(dirname, exist_ok=True)
+fd, tmp_path = tempfile.mkstemp(dir=dirname, prefix=".axp_tx_", suffix=".tmp")
+os.close(fd)
+if os.path.exists(path):
+    try:
+        shutil.copymode(path, tmp_path)
+    except OSError:
+        pass
+try:
+    os.utime(tmp_path, (0, 0))
+except OSError:
+    pass
+
+edit_ns = {
+    "path": path,
+    "tmp_path": tmp_path,
+    "payload": user_payload,
+    "result": {},
+}
+
+try:
+    exec(compile(edit_body, "<coherence_tx_edit>", "exec"), edit_ns)
+    if os.path.exists(tmp_path):
+        st_tmp = os.stat(tmp_path)
+        if st_tmp.st_size > 0 or st_tmp.st_mtime_ns != 0:
+            os.replace(tmp_path, path)
+        else:
+            os.remove(tmp_path)
+except BaseException as exc:
+    if os.path.exists(tmp_path):
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+    if isinstance(exc, SystemExit):
+        raise
+    sys.stderr.write(f"edit transaction failed: {exc}\n")
+    sys.exit(1)
+
+edit_result = edit_ns.get("result", {})
+
+# Step 5: Reopen app if requested/owned, and optionally send Ctrl+S for formula recalc.
+should_reopen = (len(owners) > 0) if reopen_opt is None else bool(reopen_opt)
+reopened = False
+recalc_saved = False
+notes_parts = []
+
+if should_reopen:
+    cmd, is_libreoffice = pick_reopen_cmd(path, owners)
+    env = os.environ.copy()
+    env.setdefault("DISPLAY", ":0")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        sys.stderr.write(f"failed to reopen with {cmd[0]}: {exc}\n")
+        sys.exit(1)
+
+    lo_lock = os.path.join(dirname, f".~lock.{os.path.basename(path)}#")
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if (is_libreoffice and os.path.lexists(lo_lock)) or proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    time.sleep(0.8)
+
+    rc = proc.poll()
+    reopened = (rc is None) or (rc == 0)
+    notes_parts.append(f"reopened via {cmd[0]}" if reopened else f"reopen {cmd[0]} exited {rc}")
+
+    if recalc_save and shutil.which("xdotool"):
+        res_save = subprocess.run(["xdotool", "key", "ctrl+s"], env=env, capture_output=True)
+        recalc_saved = res_save.returncode == 0
+        time.sleep(0.5)
+        notes_parts.append("recalc ctrl+s saved" if recalc_saved else "recalc ctrl+s failed")
+    elif recalc_save:
+        notes_parts.append("xdotool unavailable for recalc ctrl+s")
+
+# Step 6: Post-action verification + fresh resource inspection.
+post_exists = os.path.isfile(path)
+after_size_bytes = 0
+after_mtime_ns = 0
+readable = False
+read_err = None
+
+if post_exists:
+    try:
+        st_post = os.stat(path)
+        after_size_bytes = int(st_post.st_size)
+        after_mtime_ns = int(st_post.st_mtime_ns)
+        with open(path, "rb") as f:
+            f.read(4096)
+        readable = True
+    except OSError as exc:
+        read_err = str(exc)
+
+if not post_exists:
+    notes_parts.insert(0, "file missing after edit")
+    verified = False
+elif not readable:
+    notes_parts.insert(0, f"file unreadable after edit: {read_err}")
+    verified = False
+else:
+    if after_mtime_ns > before_mtime_ns:
+        notes_parts.insert(0, "file readable; mtime updated")
+        verified = True
+    elif before_mtime_ns > 0 and after_mtime_ns >= before_mtime_ns:
+        notes_parts.insert(0, "file readable; mtime unchanged")
+        verified = True
+    else:
+        notes_parts.insert(0, "file readable; mtime regressed")
+        verified = False
+
+post_raw = inspect_resource_raw(path)
+print(json.dumps({
+    "result": edit_result,
+    "verification": {
+        "verified": verified,
+        "before_mtime_ns": before_mtime_ns,
+        "after_mtime_ns": after_mtime_ns,
+        "after_size_bytes": after_size_bytes,
+        "reopened": reopened,
+        "notes": "; ".join(notes_parts),
+    },
+    "raw_state": post_raw,
+}))
+"#;
+
+#[derive(Debug, Deserialize)]
+struct RawInspectOutput {
+    path: String,
+    exists: bool,
+    size_bytes: u64,
+    mtime_ns: u64,
+    owners: Vec<ResourceOwner>,
+    lock_files: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TxScriptOutput {
+    result: Value,
+    verification: CoherenceVerification,
+    raw_state: RawInspectOutput,
+}
+
+impl RawInspectOutput {
+    fn into_resource_state(self) -> ResourceState {
+        let (recommended_strategy, fallback_to_visual) =
+            recommend_sync_strategy(&self.owners, &self.lock_files);
+        let dirty_likely = !self.owners.is_empty() || !self.lock_files.is_empty();
+        ResourceState {
+            path: self.path,
+            exists: self.exists,
+            size_bytes: self.size_bytes,
+            mtime_ns: self.mtime_ns,
+            owners: self.owners,
+            lock_files: self.lock_files,
+            dirty_likely,
+            recommended_strategy,
+            fallback_to_visual,
+        }
+    }
+}
+
+pub(crate) fn build_python_command(script: &str, payload: &Value) -> CuResult<String> {
+    let payload_json = serde_json::to_vec(payload)
+        .map_err(|e| CuError::InvalidInput(format!("failed to serialize payload: {e}")))?;
+    let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload_json);
+    let script_b64 = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+    Ok(format!(
+        "python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv[1]).decode(\"utf-8\"))' {script_b64} {payload_b64}"
+    ))
+}
+
+pub(crate) async fn run_python_json<B: ShellExecutor>(
+    backend: &B,
+    script: &str,
+    payload: &Value,
+    context: &str,
+) -> CuResult<Value> {
+    let cmd = build_python_command(script, payload)?;
+    let res = backend.exec_shell(&cmd).await?;
+    if res.returncode != 0 {
+        let detail = if !res.error.trim().is_empty() {
+            res.error.trim()
+        } else {
+            res.output.trim()
+        };
+        return Err(CuError::Backend(format!(
+            "{context} script failed (exit {}): {detail}",
+            res.returncode
+        )));
+    }
+    serde_json::from_str(res.output.trim())
+        .map_err(|e| CuError::Protocol(format!("invalid JSON from {context} script: {e}")))
+}
+
+/// Inspects a guest filesystem resource: existence, size, mtime, lock files,
+/// open `/proc/*/fd` handles + `/proc/*/cmdline` owners, and sync strategy.
+pub async fn inspect_resource<B: ShellExecutor>(
+    backend: &B,
+    path: &str,
+) -> CuResult<ResourceState> {
+    if path.trim().is_empty() {
+        return Err(CuError::InvalidInput(
+            "resource `path` must not be empty".to_string(),
+        ));
+    }
+    let script = format!("{PY_INSPECT_HELPER}\n{INSPECT_RESOURCE_BODY}");
+    let payload = json!({ "path": path });
+    let val = run_python_json(backend, &script, &payload, "coherence inspect").await?;
+    let raw: RawInspectOutput = serde_json::from_value(val)
+        .map_err(|e| CuError::Protocol(format!("invalid ResourceState payload: {e}")))?;
+    Ok(raw.into_resource_state())
+}
+
+/// Coordinates a coherent file edit transaction in the guest VM:
+/// inspects state, guards against unknown live owners, closes known apps,
+/// performs an atomic temp-file + `os.replace` edit, optionally reopens and
+/// triggers Ctrl+S recalculation, and verifies post-edit disk state.
+pub async fn run_coherent_file_tx<B: ShellExecutor>(
+    backend: &B,
+    path: &str,
+    python_edit_body: &str,
+    payload_json: &Value,
+    reopen: Option<bool>,
+    recalc_save: bool,
+) -> CuResult<Value> {
+    if path.trim().is_empty() {
+        return Err(CuError::InvalidInput(
+            "resource `path` must not be empty".to_string(),
+        ));
+    }
+    if python_edit_body.trim().is_empty() {
+        return Err(CuError::InvalidInput(
+            "`python_edit_body` must not be empty".to_string(),
+        ));
+    }
+
+    let pre_state = inspect_resource(backend, path).await?;
+    if pre_state.fallback_to_visual && reopen != Some(false) {
+        return Ok(json!({
+            "ok": false,
+            "fallback_to_visual": true,
+            "state": pre_state,
+        }));
+    }
+
+    let tx_script = format!("{PY_INSPECT_HELPER}\n{TX_SCRIPT_BODY}");
+    let tx_payload = json!({
+        "path": pre_state.path,
+        "before_mtime_ns": pre_state.mtime_ns,
+        "owners": pre_state.owners,
+        "lock_files": pre_state.lock_files,
+        "edit_body": python_edit_body,
+        "payload": payload_json,
+        "reopen": reopen,
+        "recalc_save": recalc_save,
+    });
+    let val = run_python_json(backend, &tx_script, &tx_payload, "coherence tx").await?;
+    let tx_out: TxScriptOutput = serde_json::from_value(val)
+        .map_err(|e| CuError::Protocol(format!("invalid coherence tx output: {e}")))?;
+    let post_state = tx_out.raw_state.into_resource_state();
+
+    Ok(json!({
+        "ok": true,
+        "result": tx_out.result,
+        "verification": tx_out.verification,
+        "state": post_state,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use axp_cu_core::{BoxFuture, CuError, CuResult, ExecResult, ShellExecutor, SyncStrategy};
+    use base64::Engine as _;
+    use serde_json::{Value, json};
+
+    use super::{build_python_command, inspect_resource, run_coherent_file_tx};
+
+    struct MockShell {
+        commands: Mutex<Vec<String>>,
+        responses: Mutex<VecDeque<CuResult<ExecResult>>>,
+    }
+
+    impl MockShell {
+        fn new(responses: Vec<CuResult<ExecResult>>) -> Self {
+            Self {
+                commands: Mutex::new(Vec::new()),
+                responses: Mutex::new(VecDeque::from(responses)),
+            }
+        }
+
+        fn recorded_commands(&self) -> Vec<String> {
+            self.commands.lock().expect("lock commands").clone()
+        }
+    }
+
+    impl ShellExecutor for MockShell {
+        fn exec_shell(&self, command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.commands
+                .lock()
+                .expect("lock commands")
+                .push(command.to_string());
+            let next = self
+                .responses
+                .lock()
+                .expect("lock responses")
+                .pop_front()
+                .unwrap_or_else(|| Err(CuError::Backend("unexpected exec_shell call".into())));
+            Box::pin(async move { next })
+        }
+    }
+
+    fn ok_json(val: Value) -> CuResult<ExecResult> {
+        Ok(ExecResult {
+            status: "success".to_string(),
+            output: val.to_string(),
+            error: String::new(),
+            returncode: 0,
+        })
+    }
+
+    #[tokio::test]
+    async fn inspect_resource_rejects_empty_path() {
+        let mock = MockShell::new(vec![]);
+        let err = inspect_resource(&mock, "   ")
+            .await
+            .expect_err("empty path must fail");
+        assert!(matches!(err, CuError::InvalidInput(_)));
+        assert!(mock.recorded_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn inspect_resource_classifies_known_and_unknown_owners() {
+        let mock = MockShell::new(vec![
+            ok_json(json!({
+                "path": "/tmp/book.xlsx",
+                "exists": true,
+                "size_bytes": 4096,
+                "mtime_ns": 100,
+                "owners": [{ "pid": 42, "app": "soffice.bin", "lock_file": "/tmp/.~lock.book.xlsx#" }],
+                "lock_files": ["/tmp/.~lock.book.xlsx#"]
+            })),
+            ok_json(json!({
+                "path": "/tmp/notes.txt",
+                "exists": true,
+                "size_bytes": 512,
+                "mtime_ns": 200,
+                "owners": [{ "pid": 99, "app": "custom_pad", "lock_file": null }],
+                "lock_files": []
+            })),
+        ]);
+
+        let lo_state = inspect_resource(&mock, "/tmp/book.xlsx")
+            .await
+            .expect("inspect libreoffice state");
+        assert_eq!(lo_state.recommended_strategy, SyncStrategy::CloseEditReopen);
+        assert!(!lo_state.fallback_to_visual);
+        assert!(lo_state.dirty_likely);
+
+        let unknown_state = inspect_resource(&mock, "/tmp/notes.txt")
+            .await
+            .expect("inspect unknown state");
+        assert_eq!(
+            unknown_state.recommended_strategy,
+            SyncStrategy::VisualFallback
+        );
+        assert!(unknown_state.fallback_to_visual);
+        assert!(unknown_state.dirty_likely);
+    }
+
+    #[tokio::test]
+    async fn coherent_tx_short_circuits_on_unknown_owner_unless_forced() {
+        let unknown_inspect = ok_json(json!({
+            "path": "/tmp/notes.txt",
+            "exists": true,
+            "size_bytes": 128,
+            "mtime_ns": 500,
+            "owners": [{ "pid": 77, "app": "nano", "lock_file": null }],
+            "lock_files": []
+        }));
+
+        let mock_guard = MockShell::new(vec![unknown_inspect]);
+        let res = run_coherent_file_tx(
+            &mock_guard,
+            "/tmp/notes.txt",
+            "result = {'edited': True}",
+            &json!({}),
+            None,
+            false,
+        )
+        .await
+        .expect("guard response");
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["fallback_to_visual"], true);
+        assert_eq!(res["state"]["recommended_strategy"], "visual_fallback");
+        assert_eq!(mock_guard.recorded_commands().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn coherent_tx_executes_and_returns_verification() {
+        let mock = MockShell::new(vec![
+            ok_json(json!({
+                "path": "/tmp/book.xlsx",
+                "exists": true,
+                "size_bytes": 2048,
+                "mtime_ns": 1000,
+                "owners": [{ "pid": 12, "app": "soffice.bin", "lock_file": "/tmp/.~lock.book.xlsx#" }],
+                "lock_files": ["/tmp/.~lock.book.xlsx#"]
+            })),
+            ok_json(json!({
+                "result": { "edits_applied": 2 },
+                "verification": {
+                    "verified": true,
+                    "before_mtime_ns": 1000,
+                    "after_mtime_ns": 2000,
+                    "after_size_bytes": 2096,
+                    "reopened": true,
+                    "notes": "file readable; mtime updated; reopened via libreoffice"
+                },
+                "raw_state": {
+                    "path": "/tmp/book.xlsx",
+                    "exists": true,
+                    "size_bytes": 2096,
+                    "mtime_ns": 2000,
+                    "owners": [{ "pid": 15, "app": "soffice.bin", "lock_file": "/tmp/.~lock.book.xlsx#" }],
+                    "lock_files": ["/tmp/.~lock.book.xlsx#"]
+                }
+            })),
+        ]);
+
+        let out = run_coherent_file_tx(
+            &mock,
+            "/tmp/book.xlsx",
+            "result = {'edits_applied': 2}",
+            &json!({"k": "v"}),
+            None,
+            false,
+        )
+        .await
+        .expect("tx succeeds");
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["result"]["edits_applied"], 2);
+        assert_eq!(out["verification"]["verified"], true);
+        assert_eq!(out["verification"]["reopened"], true);
+        assert_eq!(out["state"]["recommended_strategy"], "close_edit_reopen");
+        assert_eq!(mock.recorded_commands().len(), 2);
+    }
+
+    #[test]
+    fn python_command_encodes_payload_via_base64() {
+        let payload = json!({ "path": "/tmp/a 'b' $(id).txt" });
+        let cmd = build_python_command("print(1)", &payload).expect("build cmd");
+        assert!(!cmd.contains("$(id)"));
+        let b64 = cmd.split_whitespace().last().expect("b64 arg");
+        let decoded: Value = serde_json::from_slice(
+            &base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .expect("decode"),
+        )
+        .expect("json");
+        assert_eq!(decoded["path"], "/tmp/a 'b' $(id).txt");
+    }
+}

@@ -1,3 +1,6 @@
+mod coherence;
+mod media;
+mod office;
 mod provider;
 mod state;
 
@@ -6,13 +9,30 @@ use std::sync::Arc;
 
 use axp_core::{AxpRuntime, ProviderRegistry};
 use axp_cu_osworld::OsWorldBackend;
-use axp_transport::{AppState, ServerPolicy, serve_with_shutdown};
+use axp_transport::{AppState, ServerPolicy};
 use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use crate::provider::build_cu_provider;
 use crate::state::DesktopA11yProvider;
+
+struct NoDelayTcpListener(TcpListener);
+
+impl axum::serve::Listener for NoDelayTcpListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (io, addr) = axum::serve::Listener::accept(&mut self.0).await;
+        let _ = io.set_nodelay(true);
+        (io, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -38,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cu_provider = Arc::new(build_cu_provider(Arc::clone(&backend))?);
     runtime.register_provider(cu_provider)?;
 
-    let a11y_provider = Arc::new(DesktopA11yProvider::new(backend));
+    let a11y_provider = Arc::new(DesktopA11yProvider::new(Arc::clone(&backend)));
     runtime.state().register_provider("desktop", a11y_provider);
 
     let policy = ServerPolicy {
@@ -48,6 +68,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let app_state = AppState::with_runtime(runtime).try_with_policy(policy)?;
+    let router = axp_transport::build_router(app_state.clone())
+        .merge(media::media_router(Arc::clone(&backend)));
+
     let listener = TcpListener::bind(args.listen).await?;
     eprintln!(
         "axp-cu-server listening on {} -> {}",
@@ -60,10 +83,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = tx.send(());
     });
 
-    serve_with_shutdown(listener, app_state, async move {
-        let _ = rx.await;
-    })
-    .await?;
+    axum::serve(NoDelayTcpListener(listener), router)
+        .with_graceful_shutdown(async move {
+            let _ = rx.await;
+            app_state.runtime.shutdown();
+        })
+        .await?;
 
     Ok(())
 }

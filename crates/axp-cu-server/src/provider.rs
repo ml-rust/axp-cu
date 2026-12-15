@@ -73,6 +73,31 @@ fn optional_bool(args: &Value, field: &str) -> Result<Option<bool>, AxpError> {
     }
 }
 
+fn optional_usize_range(
+    args: &Value,
+    field: &str,
+    min: usize,
+    max: usize,
+    default: usize,
+) -> Result<usize, AxpError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(val) => {
+            let raw = val.as_u64().ok_or_else(|| {
+                invalid_params(format!("field `{field}` must be a positive integer"))
+            })?;
+            let n = usize::try_from(raw)
+                .map_err(|_| invalid_params(format!("`{field}` value {raw} out of range")))?;
+            if !(min..=max).contains(&n) {
+                return Err(invalid_params(format!(
+                    "`{field}` value {n} out of range [{min}, {max}]"
+                )));
+            }
+            Ok(n)
+        }
+    }
+}
+
 fn require_keys(args: &Value) -> Result<Vec<String>, AxpError> {
     let arr = args
         .get("keys")
@@ -257,6 +282,112 @@ where
                         "mime_type": shot.mime_type,
                         "base64": encoded
                     }))
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        builder = builder.capability(
+            "resource_inspect_state",
+            "Inspect file existence, size, mtime, lock files, open process handles, and recommended coherence sync strategy",
+            "resource_inspect_state(path: string) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "minLength": 1 }
+                },
+                "required": ["path"]
+            }),
+            move |args, _ctx| {
+                let b = Arc::clone(&b);
+                Box::pin(async move {
+                    let path = require_non_empty_str(args, "path")?;
+                    let state = crate::coherence::inspect_resource(b.as_ref(), path)
+                        .await
+                        .map_err(map_cu_err)?;
+                    InProcessOutput::json(&state)
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        builder = builder.capability(
+            "office_inspect_sheet",
+            "Inspect sheets, rows, cell values, formulas, and LibreOffice lock state of an .xlsx file",
+            "office_inspect_sheet(path: string, sheet?: string, max_rows?: integer) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "minLength": 1 },
+                    "sheet": { "type": "string", "minLength": 1 },
+                    "max_rows": { "type": "integer", "minimum": 1, "maximum": 10000 }
+                },
+                "required": ["path"]
+            }),
+            move |args, _ctx| {
+                let b = Arc::clone(&b);
+                Box::pin(async move {
+                    let path = require_non_empty_str(args, "path")?;
+                    let sheet = optional_str(args, "sheet")?.filter(|s| !s.trim().is_empty());
+                    let max_rows = optional_usize_range(args, "max_rows", 1, 10_000, 200)?;
+                    let res = crate::office::inspect_sheet(b.as_ref(), path, sheet, max_rows)
+                        .await
+                        .map_err(map_cu_err)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        builder = builder.capability(
+            "office_edit_cells",
+            "Atomically edit cells/formulas in an .xlsx file, closing and optionally reopening LibreOffice",
+            "office_edit_cells(path: string, edits: array, sheet?: string, reopen?: boolean) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "minLength": 1 },
+                    "sheet": { "type": "string", "minLength": 1 },
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "cell": { "type": "string", "minLength": 2 },
+                                "value": { "type": ["string", "number", "boolean"] },
+                                "formula": { "type": "string", "minLength": 1 }
+                            },
+                            "required": ["cell"]
+                        }
+                    },
+                    "reopen": { "type": "boolean" }
+                },
+                "required": ["path", "edits"]
+            }),
+            move |args, _ctx| {
+                let b = Arc::clone(&b);
+                Box::pin(async move {
+                    let path = require_non_empty_str(args, "path")?;
+                    let sheet = optional_str(args, "sheet")?.filter(|s| !s.trim().is_empty());
+                    let reopen = optional_bool(args, "reopen")?;
+                    let edits_val = args
+                        .get("edits")
+                        .ok_or_else(|| invalid_params("missing field `edits`"))?;
+                    let edits: Vec<crate::office::CellEdit> =
+                        serde_json::from_value(edits_val.clone())
+                            .map_err(|e| invalid_params(format!("invalid `edits` array: {e}")))?;
+                    let res =
+                        crate::office::edit_cells(b.as_ref(), path, sheet, &edits, reopen)
+                            .await
+                            .map_err(map_cu_err)?;
+                    InProcessOutput::json(&res)
                 })
             },
         );
