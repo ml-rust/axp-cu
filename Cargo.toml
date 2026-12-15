@@ -26,9 +26,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 tract-onnx = "0.21"
 
-axp-proto = "0.9"
-axp-core = "0.9"
-axp-transport = "0.9"
+axp-proto = "0.10"
+axp-core = "0.10"
+axp-transport = "0.10"
 
 axp-cu-core = { version = "0.3.1", path = "crates/axp-cu-core" }
 axp-cu-reactive = { version = "0.3.1", path = "crates/axp-cu-reactive" }
