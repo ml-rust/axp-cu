@@ -318,13 +318,14 @@ where
         builder = builder.capability(
             "office_inspect_sheet",
             "Inspect sheets, rows, cell values, formulas, and LibreOffice lock state of an .xlsx file",
-            "office_inspect_sheet(path: string, sheet?: string, max_rows?: integer) -> object",
+            "office_inspect_sheet(path: string, sheet?: string, start_row?: integer, max_rows?: integer) -> object",
             json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "minLength": 1 },
                     "sheet": { "type": "string", "minLength": 1 },
-                    "max_rows": { "type": "integer", "minimum": 1, "maximum": 10000 }
+                    "start_row": { "type": "integer", "minimum": 1 },
+                    "max_rows": { "type": "integer", "minimum": 1, "maximum": 200 }
                 },
                 "required": ["path"]
             }),
@@ -333,10 +334,17 @@ where
                 Box::pin(async move {
                     let path = require_non_empty_str(args, "path")?;
                     let sheet = optional_str(args, "sheet")?.filter(|s| !s.trim().is_empty());
-                    let max_rows = optional_usize_range(args, "max_rows", 1, 10_000, 200)?;
-                    let res = crate::office::inspect_sheet(b.as_ref(), path, sheet, max_rows)
-                        .await
-                        .map_err(map_cu_err)?;
+                    let start_row = optional_usize_range(args, "start_row", 1, usize::MAX, 1)?;
+                    let max_rows = optional_usize_range(args, "max_rows", 1, 200, 60)?;
+                    let res = crate::office::inspect_sheet(
+                        b.as_ref(),
+                        path,
+                        sheet,
+                        start_row,
+                        max_rows,
+                    )
+                    .await
+                    .map_err(map_cu_err)?;
                     InProcessOutput::json(&res)
                 })
             },

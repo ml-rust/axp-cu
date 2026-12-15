@@ -29,7 +29,8 @@ def parse_num(text):
 payload = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
 path = os.path.abspath(payload["path"])
 req_sheet = payload.get("sheet")
-max_rows = int(payload.get("max_rows", 200))
+start_row = max(1, int(payload.get("start_row", 1)))
+max_rows = max(1, min(200, int(payload.get("max_rows", 60))))
 
 if not os.path.isfile(path):
     sys.stderr.write(f"workbook not found: {path}\n")
@@ -100,8 +101,7 @@ with zipfile.ZipFile(path, "r") as zf:
 
     ws_root = ET.fromstring(zf.read(sheet_path))
     sheet_data = ws_root.find(f"{{{MAIN_NS}}}sheetData")
-    rows_out = []
-    truncated = False
+    non_empty_rows = []
 
     if sheet_data is not None:
         fallback_row = 0
@@ -109,9 +109,11 @@ with zipfile.ZipFile(path, "r") as zf:
             fallback_row += 1
             r_attr = row_el.get("r")
             row_num = int(r_attr) if (r_attr and r_attr.isdigit()) else fallback_row
-            cells_out = []
+            row_map = {"_r": row_num}
             for c_el in row_el.findall(f"{{{MAIN_NS}}}c"):
                 ref = c_el.get("r", "")
+                col_match = re.match(r"([A-Za-z]+)", ref)
+                col_key = col_match.group(1).upper() if col_match else ref
                 t_attr = c_el.get("t", "n")
                 f_el = c_el.find(f"{{{MAIN_NS}}}f")
                 v_el = c_el.find(f"{{{MAIN_NS}}}v")
@@ -136,24 +138,37 @@ with zipfile.ZipFile(path, "r") as zf:
                 elif v_el is not None and v_el.text is not None:
                     val = parse_num(v_el.text)
 
-                cell_obj = {"cell": ref, "value": val}
                 if f_el is not None:
-                    cell_obj["formula"] = f_el.text or ""
-                cells_out.append(cell_obj)
+                    f_text = f_el.text or ""
+                    f_str = f_text if f_text.startswith("=") else f"={f_text}"
+                    if val is not None:
+                        row_map[col_key] = {"v": val, "f": f_str}
+                    else:
+                        row_map[col_key] = f_str
+                else:
+                    row_map[col_key] = val
 
-            if cells_out:
-                if max_rows > 0 and len(rows_out) >= max_rows:
-                    truncated = True
-                    break
-                rows_out.append({"row": row_num, "cells": cells_out})
+            if len(row_map) > 1:
+                non_empty_rows.append(row_map)
+
+    total_rows = len(non_empty_rows)
+    start_idx = start_row - 1
+    page_rows = non_empty_rows[start_idx : start_idx + max_rows]
+    returned_rows = len(page_rows)
+    has_more = (start_idx + returned_rows) < total_rows
+    next_start_row = (start_row + returned_rows) if has_more else None
 
 print(json.dumps({
     "sheets": sheet_names,
     "active_sheet": active_sheet,
     "libreoffice_open": libreoffice_open,
-    "rows": rows_out,
-    "truncated": truncated,
-}))
+    "total_rows": total_rows,
+    "start_row": start_row,
+    "returned_rows": returned_rows,
+    "next_start_row": next_start_row,
+    "truncated": has_more,
+    "rows": page_rows,
+}, separators=(",", ":")))
 "#;
 
 const EDIT_BODY: &str = r#"
@@ -455,11 +470,26 @@ pub fn validate_cell_ref(cell: &str) -> CuResult<String> {
     Ok(format!("{}{}", col.to_ascii_uppercase(), row_str))
 }
 
+fn build_inspect_payload(
+    path: &str,
+    sheet: Option<&str>,
+    start_row: usize,
+    max_rows: usize,
+) -> Value {
+    json!({
+        "path": path,
+        "sheet": sheet,
+        "start_row": start_row.max(1),
+        "max_rows": max_rows.clamp(1, 200),
+    })
+}
+
 /// Inspects an `.xlsx` workbook inside the guest VM via pure-stdlib Python 3.
 pub async fn inspect_sheet<B: ShellExecutor>(
     backend: &B,
     path: &str,
     sheet: Option<&str>,
+    start_row: usize,
     max_rows: usize,
 ) -> CuResult<Value> {
     if path.trim().is_empty() {
@@ -467,11 +497,7 @@ pub async fn inspect_sheet<B: ShellExecutor>(
             "workbook `path` must not be empty".to_string(),
         ));
     }
-    let payload = json!({
-        "path": path,
-        "sheet": sheet,
-        "max_rows": max_rows,
-    });
+    let payload = build_inspect_payload(path, sheet, start_row, max_rows);
     crate::coherence::run_python_json(backend, INSPECT_SCRIPT, &payload, "office").await
 }
 
@@ -532,7 +558,7 @@ mod tests {
     use base64::Engine as _;
     use serde_json::{Value, json};
 
-    use super::validate_cell_ref;
+    use super::{build_inspect_payload, validate_cell_ref};
     use crate::coherence::build_python_command;
 
     #[test]
@@ -571,5 +597,21 @@ mod tests {
         assert_eq!(decoded["path"], dangerous_path);
         assert_eq!(decoded["sheet"], "Q1 'Revenue'");
         assert_eq!(decoded["edits"][0]["cell"], "BC42");
+    }
+
+    #[test]
+    fn inspect_sheet_pagination_payload_and_clamping() {
+        let p_low = build_inspect_payload("/tmp/a.xlsx", None, 0, 0);
+        assert_eq!(p_low["start_row"], 1);
+        assert_eq!(p_low["max_rows"], 1);
+
+        let p_high = build_inspect_payload("/tmp/a.xlsx", Some("Data"), 5, 500);
+        assert_eq!(p_high["sheet"], "Data");
+        assert_eq!(p_high["start_row"], 5);
+        assert_eq!(p_high["max_rows"], 200);
+
+        let p_mid = build_inspect_payload("/tmp/a.xlsx", None, 61, 60);
+        assert_eq!(p_mid["start_row"], 61);
+        assert_eq!(p_mid["max_rows"], 60);
     }
 }
