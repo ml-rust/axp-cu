@@ -15,6 +15,10 @@ description = "AXP computer-use bridge server for desktop and OSWorld environmen
 name = "axp-cu-server"
 path = "src/main.rs"
 
+[features]
+default = ["plugin-office"]
+plugin-office = ["dep:axp-cu-plugin-office"]
+
 [dependencies]
 axp-core = { workspace = true }
 axp-cu-core = { workspace = true }
@@ -22,6 +26,7 @@ axp-cu-linux = { workspace = true }
 axp-cu-macos = { workspace = true }
 axp-cu-osworld = { workspace = true }
 axp-cu-windows = { workspace = true }
+axp-cu-plugin-office = { workspace = true, optional = true }
 axp-proto = { workspace = true }
 axp-transport = { workspace = true }
 axum = { workspace = true }

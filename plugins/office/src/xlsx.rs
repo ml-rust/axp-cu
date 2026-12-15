@@ -1,7 +1,4 @@
-use async_trait::async_trait;
-use axp_cu_core::{
-    CuError, CuPlugin, CuResult, PluginCapabilitySpec, PluginMetadata, ShellExecutor,
-};
+use axp_cu_core::{CuError, CuResult, ShellExecutor};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -511,119 +508,7 @@ pub struct CellEdit {
     pub formula: Option<String>,
 }
 
-/// Optional Office (`.xlsx`) plugin implementing [`CuPlugin`].
-pub struct OfficePlugin;
-
-impl OfficePlugin {
-    /// Creates a new [`OfficePlugin`] instance.
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-impl Default for OfficePlugin {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl CuPlugin for OfficePlugin {
-    fn metadata(&self) -> PluginMetadata {
-        PluginMetadata {
-            name: "office".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            description: "Optional Office (.xlsx) spreadsheet inspection and coherent editing"
-                .to_string(),
-        }
-    }
-
-    fn capabilities(&self) -> Vec<PluginCapabilitySpec> {
-        vec![
-            PluginCapabilitySpec {
-                name: "office_inspect_sheet".to_string(),
-                description: "Inspect sheets, rows, cell values, formulas, and lock state of an .xlsx file".to_string(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "minLength": 1 },
-                        "sheet": { "type": "string", "minLength": 1 },
-                        "start_row": { "type": "integer", "minimum": 1 },
-                        "max_rows": { "type": "integer", "minimum": 1, "maximum": 200 }
-                    },
-                    "required": ["path"]
-                }),
-            },
-            PluginCapabilitySpec {
-                name: "office_edit_cells".to_string(),
-                description: "Edit cells in an .xlsx file coherently (edits: [{\"cell\":\"B3\",\"value\":\"x\"}] or {\"B3\":\"x\"})".to_string(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "minLength": 1 },
-                        "sheet": { "type": "string", "minLength": 1 },
-                        "edits": {
-                            "oneOf": [
-                                {
-                                    "type": "array",
-                                    "minItems": 1,
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "cell": { "type": "string", "minLength": 2 },
-                                            "value": { "type": ["string", "number", "boolean"] },
-                                            "formula": { "type": "string", "minLength": 1 }
-                                        },
-                                        "required": ["cell"]
-                                    }
-                                },
-                                {
-                                    "type": "object",
-                                    "minProperties": 1
-                                }
-                            ]
-                        },
-                        "reopen": { "type": "boolean" }
-                    },
-                    "required": ["path", "edits"]
-                }),
-            },
-        ]
-    }
-
-    async fn invoke(
-        &self,
-        capability: &str,
-        params: Value,
-        shell: &dyn ShellExecutor,
-    ) -> CuResult<Value> {
-        match capability {
-            "office_inspect_sheet" => {
-                let path = require_non_empty_str(&params, "path")?;
-                let sheet = optional_str(&params, "sheet")?.filter(|s| !s.trim().is_empty());
-                let start_row = optional_usize_range(&params, "start_row", 1, usize::MAX, 1)?;
-                let max_rows = optional_usize_range(&params, "max_rows", 1, 200, 60)?;
-                inspect_sheet(shell, path, sheet, start_row, max_rows).await
-            }
-            "office_edit_cells" => {
-                let path = require_non_empty_str(&params, "path")?;
-                let sheet = optional_str(&params, "sheet")?.filter(|s| !s.trim().is_empty());
-                let reopen = optional_bool(&params, "reopen")?;
-                let edits_val = params
-                    .get("edits")
-                    .ok_or_else(|| CuError::InvalidInput("missing field `edits`".to_string()))?;
-                let edits = parse_cell_edits(edits_val)?;
-                edit_cells(shell, path, sheet, &edits, reopen).await
-            }
-            _ => Err(CuError::InvalidInput(format!(
-                "unknown office plugin capability: {capability}"
-            ))),
-        }
-    }
-}
-
-fn require_non_empty_str<'a>(args: &'a Value, field: &str) -> CuResult<&'a str> {
+pub(crate) fn require_non_empty_str<'a>(args: &'a Value, field: &str) -> CuResult<&'a str> {
     let val = args
         .get(field)
         .and_then(Value::as_str)
@@ -636,7 +521,7 @@ fn require_non_empty_str<'a>(args: &'a Value, field: &str) -> CuResult<&'a str> 
     Ok(val)
 }
 
-fn optional_str<'a>(args: &'a Value, field: &str) -> CuResult<Option<&'a str>> {
+pub(crate) fn optional_str<'a>(args: &'a Value, field: &str) -> CuResult<Option<&'a str>> {
     match args.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
@@ -646,7 +531,7 @@ fn optional_str<'a>(args: &'a Value, field: &str) -> CuResult<Option<&'a str>> {
     }
 }
 
-fn optional_bool(args: &Value, field: &str) -> CuResult<Option<bool>> {
+pub(crate) fn optional_bool(args: &Value, field: &str) -> CuResult<Option<bool>> {
     match args.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
@@ -656,7 +541,7 @@ fn optional_bool(args: &Value, field: &str) -> CuResult<Option<bool>> {
     }
 }
 
-fn optional_usize_range(
+pub(crate) fn optional_usize_range(
     args: &Value,
     field: &str,
     min: usize,
@@ -692,7 +577,7 @@ pub(crate) fn build_python_command(script: &str, payload: &Value) -> CuResult<St
     ))
 }
 
-async fn run_python_json<B: ShellExecutor + ?Sized>(
+pub(crate) async fn run_python_json<B: ShellExecutor + ?Sized>(
     backend: &B,
     script: &str,
     payload: &Value,
@@ -902,29 +787,12 @@ pub async fn edit_cells<B: ShellExecutor + ?Sized>(
 
 #[cfg(test)]
 mod tests {
-    use axp_cu_core::{BoxFuture, CuError, CuPlugin, CuResult, ExecResult, ShellExecutor};
     use base64::Engine as _;
     use serde_json::{Value, json};
 
     use super::{
-        CellEdit, OfficePlugin, build_inspect_payload, build_python_command, parse_cell_edits,
-        validate_cell_ref,
+        CellEdit, build_inspect_payload, build_python_command, parse_cell_edits, validate_cell_ref,
     };
-
-    struct DummyShell;
-
-    impl ShellExecutor for DummyShell {
-        fn exec_shell(&self, _command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
-            Box::pin(async {
-                Ok(ExecResult {
-                    status: "ok".to_string(),
-                    returncode: 0,
-                    output: "{}".to_string(),
-                    error: String::new(),
-                })
-            })
-        }
-    }
 
     #[test]
     fn cell_ref_validation_and_payload_encoding() {
@@ -1039,23 +907,5 @@ mod tests {
         let p_mid = build_inspect_payload("/tmp/a.xlsx", None, 61, 60);
         assert_eq!(p_mid["start_row"], 61);
         assert_eq!(p_mid["max_rows"], 60);
-    }
-
-    #[tokio::test]
-    async fn office_plugin_metadata_capabilities_and_dispatch() {
-        let plugin = OfficePlugin::new();
-        let meta = plugin.metadata();
-        assert_eq!(meta.name, "office");
-
-        let caps = plugin.capabilities();
-        let cap_names: Vec<&str> = caps.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(cap_names, vec!["office_inspect_sheet", "office_edit_cells"]);
-
-        let shell = DummyShell;
-        let err = plugin
-            .invoke("nonexistent_cap", json!({}), &shell)
-            .await
-            .expect_err("unknown capability must fail");
-        assert!(matches!(err, CuError::InvalidInput(_)));
     }
 }

@@ -35,6 +35,7 @@ axp-cu-linux = { version = "0.1.0", path = "crates/axp-cu-linux" }
 axp-cu-macos = { version = "0.1.0", path = "crates/axp-cu-macos" }
 axp-cu-osworld = { version = "0.1.0", path = "crates/axp-cu-osworld" }
 axp-cu-windows = { version = "0.1.0", path = "crates/axp-cu-windows" }
+axp-cu-plugin-office = { version = "0.1.0", path = "plugins/office" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

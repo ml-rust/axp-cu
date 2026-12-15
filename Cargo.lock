@@ -260,6 +260,7 @@ dependencies = [
  "axp-cu-linux",
  "axp-cu-macos",
  "axp-cu-osworld",
+ "axp-cu-plugin-office",
  "axp-cu-windows",
  "axp-proto",
  "axp-transport",

@@ -17,7 +17,7 @@ use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-use crate::provider::build_cu_provider;
+use crate::provider::{build_cu_provider_with_plugins, build_plugin_registry};
 use crate::state::DesktopA11yProvider;
 
 struct NoDelayTcpListener(TcpListener);
@@ -54,6 +54,10 @@ struct Args {
     /// TCP address to listen on
     #[arg(long, default_value = "127.0.0.1:7878")]
     listen: SocketAddr,
+
+    /// Layer-3 plugins to enable (repeatable; supported: office)
+    #[arg(long = "plugin", value_name = "NAME")]
+    plugins: Vec<String>,
 }
 
 #[tokio::main]
@@ -65,8 +69,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::consts::OS,
     )?);
 
+    let plugin_registry = build_plugin_registry(&args.plugins)?;
     let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
-    let cu_provider = Arc::new(build_cu_provider(Arc::clone(&backend))?);
+    let cu_provider = Arc::new(build_cu_provider_with_plugins(
+        Arc::clone(&backend),
+        &plugin_registry,
+    )?);
     runtime.register_provider(cu_provider)?;
 
     let a11y_provider = Arc::new(DesktopA11yProvider::new(Arc::clone(&backend)));

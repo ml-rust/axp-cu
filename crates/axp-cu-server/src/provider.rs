@@ -107,6 +107,49 @@ fn require_keys(args: &Value) -> Result<Vec<String>, AxpError> {
     Ok(keys)
 }
 
+/// Builds a [`PluginRegistry`] from CLI plugin names, normalizing case and
+/// whitespace and deduplicating repeated entries.
+pub fn build_plugin_registry(names: &[String]) -> Result<PluginRegistry, String> {
+    #[cfg_attr(not(feature = "plugin-office"), allow(unused_mut))]
+    let mut registry = PluginRegistry::new();
+    let mut seen = HashSet::new();
+
+    for raw_name in names {
+        let name = raw_name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Err("plugin name must not be empty; supported plugins: office".to_string());
+        }
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        match name.as_str() {
+            "office" => {
+                #[cfg(feature = "plugin-office")]
+                {
+                    registry
+                        .register(Arc::new(axp_cu_plugin_office::OfficePlugin::new()))
+                        .map_err(|e| format!("failed to register plugin 'office': {e}"))?;
+                }
+                #[cfg(not(feature = "plugin-office"))]
+                {
+                    return Err(
+                        "plugin 'office' requested but axp-cu-server was built without feature 'plugin-office'"
+                            .to_string(),
+                    );
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unknown plugin '{other}'; supported plugins: office"
+                ));
+            }
+        }
+    }
+
+    Ok(registry)
+}
+
+#[cfg(test)]
 pub(crate) fn build_cu_provider<B>(backend: Arc<B>) -> axp_core::Result<InProcessProvider>
 where
     B: InputInjector + ScreenCapture + ShellExecutor + Send + Sync + 'static,
@@ -478,12 +521,16 @@ mod tests {
     #[test]
     fn build_cu_provider_registers_cleanly() {
         let provider = build_cu_provider(Arc::new(Dummy)).expect("core provider builds");
-        let mut caps: Vec<String> = provider
-            .index()
-            .expect("provider index")
-            .into_iter()
-            .map(|c| c.name)
-            .collect();
+        let entries = provider.index().expect("provider index");
+        for entry in &entries {
+            assert!(
+                !entry.desc.is_empty() && entry.desc.len() <= 120,
+                "description for {} out of bounds ({} chars)",
+                entry.name,
+                entry.desc.len()
+            );
+        }
+        let mut caps: Vec<String> = entries.into_iter().map(|c| c.name).collect();
         caps.sort();
         assert_eq!(
             caps,
@@ -498,6 +545,11 @@ mod tests {
                 "ui_type",
             ]
         );
+
+        let mut axp_registry = axp_core::ProviderRegistry::new();
+        axp_registry
+            .register(Arc::new(provider))
+            .expect("all core capabilities pass AXP DescriptionQuality");
     }
 
     #[test]
@@ -561,5 +613,80 @@ mod tests {
             Err(err) => err,
         };
         assert!(matches!(err, AxpError::InvalidParams { .. }));
+    }
+
+    #[test]
+    fn build_plugin_registry_empty_yields_zero_plugins_and_core_caps() {
+        let registry = build_plugin_registry(&[]).expect("empty plugin list");
+        assert!(registry.plugins().is_empty());
+
+        let provider = build_cu_provider_with_plugins(Arc::new(Dummy), &registry)
+            .expect("core provider builds");
+        let caps = provider.index().expect("provider index");
+        assert_eq!(caps.len(), 8);
+    }
+
+    #[cfg(feature = "plugin-office")]
+    #[test]
+    fn build_plugin_registry_office_mounts_and_passes_description_quality() {
+        let registry = build_plugin_registry(&["office".into(), "office".into()])
+            .expect("office plugin registry");
+        assert_eq!(registry.plugins().len(), 1);
+
+        let provider = build_cu_provider_with_plugins(Arc::new(Dummy), &registry)
+            .expect("provider with office plugin builds");
+        let caps: Vec<String> = provider
+            .index()
+            .expect("provider index")
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(caps.len(), 12);
+        for expected in [
+            "office_inspect_sheet",
+            "office_edit_cells",
+            "office_inspect_doc",
+            "office_edit_doc",
+        ] {
+            assert!(
+                caps.iter().any(|c| c == expected),
+                "missing expected capability {expected}"
+            );
+        }
+
+        let mut axp_registry = axp_core::ProviderRegistry::new();
+        axp_registry
+            .register(Arc::new(provider))
+            .expect("all 12 capabilities pass AXP DescriptionQuality");
+    }
+
+    #[cfg(feature = "plugin-office")]
+    #[test]
+    fn build_plugin_registry_normalizes_case_whitespace_and_dedups() {
+        let registry =
+            build_plugin_registry(&[" Office ".into(), "OFFICE".into(), "office".into()])
+                .expect("normalized office plugin registry");
+        assert_eq!(registry.plugins().len(), 1);
+    }
+
+    #[test]
+    fn build_plugin_registry_empty_name_returns_err() {
+        for bad in ["", "   ", "\t\n"] {
+            let err = match build_plugin_registry(&[bad.into()]) {
+                Ok(_) => panic!("empty plugin name must fail"),
+                Err(err) => err,
+            };
+            assert!(err.contains("empty"));
+        }
+    }
+
+    #[test]
+    fn build_plugin_registry_unknown_returns_err() {
+        let err = match build_plugin_registry(&["  Unknown ".into()]) {
+            Ok(_) => panic!("unknown plugin must fail"),
+            Err(err) => err,
+        };
+        assert!(err.contains("unknown"));
+        assert!(err.contains("office"));
     }
 }

@@ -6,7 +6,9 @@
 
 Official plugins live under `plugins/` and are decoupled from `crates/axp-cu-server`:
 
-- `plugins/office` (`axp-cu-plugin-office`) provides `OfficePlugin`, exposing `office_inspect_sheet` and `office_edit_cells` for `.xlsx` workbooks.
+- `plugins/office` (`axp-cu-plugin-office`) provides `OfficePlugin`, enabled via `--plugin office` on `axp-cu-server` (built with feature `plugin-office` by default), exposing 4 capabilities:
+  - `office_inspect_sheet` and `office_edit_cells` for `.xlsx` workbooks
+  - `office_inspect_doc` and `office_edit_doc` for `.docx` documents
 
 ## Writing a custom plugin
 
