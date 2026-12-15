@@ -12,7 +12,10 @@ path = "src/main.rs"
 [dependencies]
 axp-core = { workspace = true }
 axp-cu-core = { workspace = true }
+axp-cu-linux = { workspace = true }
+axp-cu-macos = { workspace = true }
 axp-cu-osworld = { workspace = true }
+axp-cu-windows = { workspace = true }
 axp-proto = { workspace = true }
 axp-transport = { workspace = true }
 axum = { workspace = true }

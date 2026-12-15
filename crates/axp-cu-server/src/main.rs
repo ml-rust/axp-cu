@@ -1,3 +1,4 @@
+mod backend;
 mod coherence;
 mod media;
 mod office;
@@ -7,8 +8,8 @@ mod state;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::backend::{BackendArg, CuBackend};
 use axp_core::{AxpRuntime, ProviderRegistry};
-use axp_cu_osworld::OsWorldBackend;
 use axp_transport::{AppState, ServerPolicy};
 use clap::Parser;
 use tokio::net::TcpListener;
@@ -40,9 +41,13 @@ impl axum::serve::Listener for NoDelayTcpListener {
     about = "AXP bridge server for OSWorld guest VM"
 )]
 struct Args {
+    /// Computer-use backend to use
+    #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+    backend: BackendArg,
+
     /// OSWorld guest VM HTTP server URL
-    #[arg(long, default_value = "http://127.0.0.1:5000")]
-    vm_url: String,
+    #[arg(long)]
+    vm_url: Option<String>,
 
     /// TCP address to listen on
     #[arg(long, default_value = "127.0.0.1:7878")]
@@ -52,7 +57,11 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let backend = Arc::new(OsWorldBackend::new(args.vm_url.clone())?);
+    let backend = Arc::new(CuBackend::resolve(
+        args.backend,
+        args.vm_url.as_deref(),
+        std::env::consts::OS,
+    )?);
 
     let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
     let cu_provider = Arc::new(build_cu_provider(Arc::clone(&backend))?);
@@ -73,8 +82,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = TcpListener::bind(args.listen).await?;
     eprintln!(
-        "axp-cu-server listening on {} -> {}",
-        args.listen, args.vm_url
+        "axp-cu-server listening on {} (backend: {})",
+        args.listen,
+        backend.label()
     );
 
     let (tx, rx) = oneshot::channel::<()>();
