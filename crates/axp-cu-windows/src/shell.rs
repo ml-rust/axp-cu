@@ -3,6 +3,7 @@ use axp_cu_core::{CuError, CuResult, ExecResult};
 /// PowerShell executable name on Windows.
 pub const POWERSHELL_BIN: &str = "powershell";
 
+#[cfg(not(target_os = "windows"))]
 pub(crate) const WINDOWS_ONLY_ERROR: &str = "axp-cu-windows requires Windows";
 
 #[cfg(target_os = "windows")]
