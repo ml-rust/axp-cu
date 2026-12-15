@@ -1,0 +1,434 @@
+use std::fmt::Write as _;
+
+use axp_cu_core::{ClickButton, CuError, CuResult, ExecResult};
+
+const MAX_SCREEN_COORD: i32 = 32_767;
+const MAX_SCROLL_CLICKS: u32 = 1_000;
+
+fn validate_coords(x: i32, y: i32) -> CuResult<()> {
+    if !(0..=MAX_SCREEN_COORD).contains(&x) || !(0..=MAX_SCREEN_COORD).contains(&y) {
+        return Err(CuError::InvalidInput(format!(
+            "coordinates ({x}, {y}) out of range [0, {MAX_SCREEN_COORD}]"
+        )));
+    }
+    Ok(())
+}
+
+fn escape_jxa_string(s: &str) -> String {
+    match serde_json::to_string(s) {
+        Ok(escaped) => escaped
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029"),
+        Err(_) => "\"\"".to_string(),
+    }
+}
+
+fn modifier_flag(key: &str) -> Option<&'static str> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "cmd" | "command" | "meta" | "super" | "win" => Some("$.kCGEventFlagMaskCommand"),
+        "shift" => Some("$.kCGEventFlagMaskShift"),
+        "alt" | "option" | "opt" => Some("$.kCGEventFlagMaskAlternate"),
+        "ctrl" | "control" => Some("$.kCGEventFlagMaskControl"),
+        _ => None,
+    }
+}
+
+fn map_macos_keycode(key: &str) -> Option<u16> {
+    if key == " " {
+        return Some(49);
+    }
+    match key.trim().to_ascii_lowercase().as_str() {
+        "a" => Some(0),
+        "s" => Some(1),
+        "d" => Some(2),
+        "f" => Some(3),
+        "h" => Some(4),
+        "g" => Some(5),
+        "z" => Some(6),
+        "x" => Some(7),
+        "c" => Some(8),
+        "v" => Some(9),
+        "b" => Some(11),
+        "q" => Some(12),
+        "w" => Some(13),
+        "e" => Some(14),
+        "r" => Some(15),
+        "y" => Some(16),
+        "t" => Some(17),
+        "1" => Some(18),
+        "2" => Some(19),
+        "3" => Some(20),
+        "4" => Some(21),
+        "6" => Some(22),
+        "5" => Some(23),
+        "=" | "equal" | "equals" => Some(24),
+        "9" => Some(25),
+        "7" => Some(26),
+        "-" | "minus" => Some(27),
+        "8" => Some(28),
+        "0" => Some(29),
+        "]" | "bracketright" => Some(30),
+        "o" => Some(31),
+        "u" => Some(32),
+        "[" | "bracketleft" => Some(33),
+        "i" => Some(34),
+        "p" => Some(35),
+        "return" | "enter" => Some(36),
+        "l" => Some(37),
+        "j" => Some(38),
+        "'" | "quote" => Some(39),
+        "k" => Some(40),
+        ";" | "semicolon" => Some(41),
+        "\\" | "backslash" => Some(42),
+        "," | "comma" => Some(43),
+        "/" | "slash" => Some(44),
+        "n" => Some(45),
+        "m" => Some(46),
+        "." | "period" => Some(47),
+        "tab" => Some(48),
+        "space" | " " => Some(49),
+        "`" | "grave" | "backquote" => Some(50),
+        "delete" | "backspace" => Some(51),
+        "esc" | "escape" => Some(53),
+        "f5" => Some(96),
+        "f6" => Some(97),
+        "f7" => Some(98),
+        "f3" => Some(99),
+        "f8" => Some(100),
+        "f9" => Some(101),
+        "f11" => Some(103),
+        "f10" => Some(109),
+        "f12" => Some(111),
+        "home" => Some(115),
+        "pageup" | "page_up" => Some(116),
+        "forwarddelete" | "del" => Some(117),
+        "f4" => Some(118),
+        "end" => Some(119),
+        "f2" => Some(120),
+        "pagedown" | "page_down" => Some(121),
+        "f1" => Some(122),
+        "left" => Some(123),
+        "right" => Some(124),
+        "down" => Some(125),
+        "up" => Some(126),
+        _ => None,
+    }
+}
+
+/// Builds a JXA (`osascript -l JavaScript`) script that clicks at `(x, y)`.
+#[must_use]
+pub fn build_click_jxa(x: i32, y: i32, button: ClickButton, double: bool) -> String {
+    let (down_ev, up_ev, cg_btn) = match button {
+        ClickButton::Left => (
+            "$.kCGEventLeftMouseDown",
+            "$.kCGEventLeftMouseUp",
+            "$.kCGMouseButtonLeft",
+        ),
+        ClickButton::Right => (
+            "$.kCGEventRightMouseDown",
+            "$.kCGEventRightMouseUp",
+            "$.kCGMouseButtonRight",
+        ),
+        ClickButton::Middle => (
+            "$.kCGEventOtherMouseDown",
+            "$.kCGEventOtherMouseUp",
+            "$.kCGMouseButtonCenter",
+        ),
+    };
+    let clicks = if double { 2 } else { 1 };
+    format!(
+        "ObjC.import('CoreGraphics');\n\
+         const pt = {{ x: {x}, y: {y} }};\n\
+         const moveEv = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, pt, $.kCGMouseButtonLeft);\n\
+         $.CGEventPost($.kCGHIDEventTap, moveEv);\n\
+         for (let i = 1; i <= {clicks}; i++) {{\n\
+           const downEv = $.CGEventCreateMouseEvent(null, {down_ev}, pt, {cg_btn});\n\
+           $.CGEventSetIntegerValueField(downEv, $.kCGMouseEventClickState, i);\n\
+           $.CGEventPost($.kCGHIDEventTap, downEv);\n\
+           const upEv = $.CGEventCreateMouseEvent(null, {up_ev}, pt, {cg_btn});\n\
+           $.CGEventSetIntegerValueField(upEv, $.kCGMouseEventClickState, i);\n\
+           $.CGEventPost($.kCGHIDEventTap, upEv);\n\
+         }}"
+    )
+}
+
+/// Builds a JXA (`osascript -l JavaScript`) script that types `text` and optionally presses Return.
+#[must_use]
+pub fn build_type_jxa(text: &str, press_enter: bool) -> String {
+    let escaped = escape_jxa_string(text);
+    let mut script = format!(
+        "ObjC.import('CoreGraphics');\n\
+         const text = {escaped};\n\
+         if (text.length > 0) {{\n\
+           Application('System Events').keystroke(text);\n\
+         }}"
+    );
+    if press_enter {
+        script.push_str(
+            "\nconst retDown = $.CGEventCreateKeyboardEvent(null, 36, true);\n\
+             $.CGEventPost($.kCGHIDEventTap, retDown);\n\
+             const retUp = $.CGEventCreateKeyboardEvent(null, 36, false);\n\
+             $.CGEventPost($.kCGHIDEventTap, retUp);",
+        );
+    }
+    script
+}
+
+/// Builds a JXA (`osascript -l JavaScript`) script for a keyboard shortcut combination.
+pub fn build_hotkey_jxa(keys: &[String]) -> CuResult<String> {
+    if keys.is_empty() {
+        return Err(CuError::InvalidInput(
+            "hotkey requires at least one key".to_string(),
+        ));
+    }
+
+    let mut flags: Vec<&'static str> = Vec::new();
+    let mut keycodes: Vec<u16> = Vec::new();
+
+    for key in keys {
+        if let Some(flag) = modifier_flag(key) {
+            if !flags.contains(&flag) {
+                flags.push(flag);
+            }
+        } else if let Some(code) = map_macos_keycode(key) {
+            keycodes.push(code);
+        } else {
+            return Err(CuError::InvalidInput(format!(
+                "unsupported macOS key: {key:?}"
+            )));
+        }
+    }
+
+    if keycodes.is_empty() {
+        return Err(CuError::InvalidInput(
+            "hotkey requires at least one non-modifier key".to_string(),
+        ));
+    }
+
+    let flags_expr = if flags.is_empty() {
+        "0".to_string()
+    } else {
+        flags.join(" | ")
+    };
+
+    let mut script = format!("ObjC.import('CoreGraphics');\nconst flags = {flags_expr};\n");
+    for (idx, code) in keycodes.iter().enumerate() {
+        let _ = writeln!(
+            script,
+            "const down_{idx} = $.CGEventCreateKeyboardEvent(null, {code}, true);\n\
+             $.CGEventSetFlags(down_{idx}, flags);\n\
+             $.CGEventPost($.kCGHIDEventTap, down_{idx});"
+        );
+    }
+    for (idx, code) in keycodes.iter().enumerate().rev() {
+        let _ = writeln!(
+            script,
+            "const up_{idx} = $.CGEventCreateKeyboardEvent(null, {code}, false);\n\
+             $.CGEventSetFlags(up_{idx}, flags);\n\
+             $.CGEventPost($.kCGHIDEventTap, up_{idx});"
+        );
+    }
+    Ok(script)
+}
+
+/// Builds a JXA (`osascript -l JavaScript`) script that moves to `(x, y)` and scrolls `clicks`.
+#[must_use]
+pub fn build_scroll_jxa(x: i32, y: i32, clicks: i32) -> String {
+    format!(
+        "ObjC.import('CoreGraphics');\n\
+         const pt = {{ x: {x}, y: {y} }};\n\
+         const moveEv = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, pt, $.kCGMouseButtonLeft);\n\
+         $.CGEventPost($.kCGHIDEventTap, moveEv);\n\
+         const scrollEv = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 1, {clicks});\n\
+         $.CGEventPost($.kCGHIDEventTap, scrollEv);"
+    )
+}
+
+pub async fn click(x: i32, y: i32, button: ClickButton, double: bool) -> CuResult<ExecResult> {
+    validate_coords(x, y)?;
+    let script = build_click_jxa(x, y, button, double);
+    run_jxa(&script).await
+}
+
+pub async fn type_text(text: &str, press_enter: bool) -> CuResult<ExecResult> {
+    if text.contains('\0') {
+        return Err(CuError::InvalidInput(
+            "text to type must not contain NUL bytes".to_string(),
+        ));
+    }
+    let script = build_type_jxa(text, press_enter);
+    run_jxa(&script).await
+}
+
+pub async fn hotkey(keys: &[String]) -> CuResult<ExecResult> {
+    let script = build_hotkey_jxa(keys)?;
+    run_jxa(&script).await
+}
+
+pub async fn scroll(x: i32, y: i32, clicks: i32) -> CuResult<ExecResult> {
+    validate_coords(x, y)?;
+    if clicks.unsigned_abs() > MAX_SCROLL_CLICKS {
+        return Err(CuError::InvalidInput(format!(
+            "scroll clicks {clicks} out of range [-{MAX_SCROLL_CLICKS}, {MAX_SCROLL_CLICKS}]"
+        )));
+    }
+    let script = build_scroll_jxa(x, y, clicks);
+    run_jxa(&script).await
+}
+
+async fn run_jxa(script: &str) -> CuResult<ExecResult> {
+    #[cfg(target_os = "macos")]
+    {
+        run_jxa_macos(script).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = script;
+        Err(CuError::Backend("axp-cu-macos requires macOS".into()))
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn run_jxa_macos(script: &str) -> CuResult<ExecResult> {
+    use std::time::Duration;
+    use tokio::process::Command;
+
+    let fut = Command::new("osascript")
+        .args(["-l", "JavaScript", "-e", script])
+        .kill_on_drop(true)
+        .output();
+
+    let output = tokio::time::timeout(Duration::from_secs(15), fut)
+        .await
+        .map_err(|_| CuError::Backend("osascript input timed out after 15s".into()))?
+        .map_err(|e| CuError::Backend(format!("failed to invoke osascript: {e}")))?;
+
+    let returncode = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        return Err(CuError::Backend(format!(
+            "osascript exited with {returncode}: {}",
+            stderr.trim()
+        )));
+    }
+
+    Ok(ExecResult {
+        status: "ok".to_string(),
+        output: stdout,
+        error: stderr,
+        returncode,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_click_jxa_for_buttons_and_double_click() {
+        let left = build_click_jxa(100, 200, ClickButton::Left, false);
+        assert!(left.contains("ObjC.import('CoreGraphics')"));
+        assert!(left.contains("{ x: 100, y: 200 }"));
+        assert!(left.contains("kCGEventLeftMouseDown"));
+        assert!(left.contains("kCGMouseButtonLeft"));
+        assert!(left.contains("i <= 1"));
+
+        let right_dbl = build_click_jxa(50, 75, ClickButton::Right, true);
+        assert!(right_dbl.contains("kCGEventRightMouseDown"));
+        assert!(right_dbl.contains("kCGMouseButtonRight"));
+        assert!(right_dbl.contains("i <= 2"));
+
+        let middle = build_click_jxa(10, 20, ClickButton::Middle, false);
+        assert!(middle.contains("kCGEventOtherMouseDown"));
+        assert!(middle.contains("kCGMouseButtonCenter"));
+    }
+
+    #[test]
+    fn builds_type_jxa_with_safe_quote_and_newline_escaping() {
+        let text = "say \"hi\", 'world' \\\nnext\tline";
+        let script = build_type_jxa(text, true);
+        assert!(script.contains("ObjC.import('CoreGraphics')"));
+        assert!(script.contains(r#"const text = "say \"hi\", 'world' \\\nnext\tline";"#));
+        assert!(script.contains("CGEventCreateKeyboardEvent(null, 36, true)"));
+
+        let no_enter = build_type_jxa("plain", false);
+        assert!(!no_enter.contains("CGEventCreateKeyboardEvent(null, 36"));
+    }
+
+    #[test]
+    fn builds_hotkey_jxa_with_modifiers_and_keycodes() {
+        let keys = vec![
+            "cmd".to_string(),
+            "shift".to_string(),
+            "alt".to_string(),
+            "ctrl".to_string(),
+            "c".to_string(),
+        ];
+        let script = build_hotkey_jxa(&keys).expect("valid hotkey");
+        assert!(script.contains("ObjC.import('CoreGraphics')"));
+        assert!(script.contains("kCGEventFlagMaskCommand"));
+        assert!(script.contains("kCGEventFlagMaskShift"));
+        assert!(script.contains("kCGEventFlagMaskAlternate"));
+        assert!(script.contains("kCGEventFlagMaskControl"));
+        assert!(script.contains("CGEventCreateKeyboardEvent(null, 8, true)"));
+        assert!(script.contains("CGEventCreateKeyboardEvent(null, 8, false)"));
+
+        let aliases = vec![
+            "Command".to_string(),
+            "Option".to_string(),
+            "Control".to_string(),
+            "enter".to_string(),
+        ];
+        let alias_script = build_hotkey_jxa(&aliases).expect("valid aliases");
+        assert!(alias_script.contains("kCGEventFlagMaskCommand"));
+        assert!(alias_script.contains("kCGEventFlagMaskAlternate"));
+        assert!(alias_script.contains("kCGEventFlagMaskControl"));
+        assert!(alias_script.contains("CGEventCreateKeyboardEvent(null, 36, true)"));
+
+        let meta_script =
+            build_hotkey_jxa(&["meta".to_string(), " ".to_string()]).expect("meta+space");
+        assert!(meta_script.contains("kCGEventFlagMaskCommand"));
+        assert!(meta_script.contains("CGEventCreateKeyboardEvent(null, 49, true)"));
+
+        let dup_script =
+            build_hotkey_jxa(&["a".to_string(), "a".to_string()]).expect("duplicate keys");
+        assert!(dup_script.contains("down_0"));
+        assert!(dup_script.contains("down_1"));
+        assert!(dup_script.contains("up_1"));
+        assert!(dup_script.contains("up_0"));
+    }
+
+    #[test]
+    fn rejects_invalid_hotkeys() {
+        assert!(matches!(
+            build_hotkey_jxa(&[]),
+            Err(CuError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            build_hotkey_jxa(&["cmd".to_string()]),
+            Err(CuError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            build_hotkey_jxa(&["cmd".to_string(), "nonexistent_key".to_string()]),
+            Err(CuError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn builds_scroll_jxa() {
+        let script = build_scroll_jxa(400, 300, -5);
+        assert!(script.contains("ObjC.import('CoreGraphics')"));
+        assert!(script.contains("{ x: 400, y: 300 }"));
+        assert!(script.contains("kCGScrollEventUnitLine, 1, -5"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn input_returns_backend_error_off_macos() {
+        let err = click(10, 10, ClickButton::Left, false)
+            .await
+            .expect_err("click should fail off macOS");
+        assert!(matches!(err, CuError::Backend(msg) if msg == "axp-cu-macos requires macOS"));
+    }
+}

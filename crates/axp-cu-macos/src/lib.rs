@@ -1,0 +1,9 @@
+//! Native macOS computer-use backend (`screencapture`, JXA CoreGraphics, AXUIElement, `sh`).
+
+pub mod a11y;
+pub mod backend;
+pub mod capture;
+pub mod input;
+pub mod shell;
+
+pub use backend::MacOsBackend;
