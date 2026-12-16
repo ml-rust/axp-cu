@@ -25,6 +25,7 @@ video-h264 = ["dep:h264r"]
 [dependencies]
 axp-core = { workspace = true }
 axp-cu-core = { workspace = true }
+axp-cu-reactive = { workspace = true }
 axp-cu-linux = { workspace = true }
 axp-cu-macos = { workspace = true }
 axp-cu-osworld = { workspace = true }

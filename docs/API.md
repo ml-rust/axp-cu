@@ -101,6 +101,7 @@ curl -sS -X POST http://127.0.0.1:7878/ \
 | `desktop://a11y` | Raw `A11ySnapshot` (`{ nodes, truncated }`) | Full backwards-compatible accessibility tree |
 | `desktop://a11y/compact` / `?format=lines` | `{ seq, nodes, total_nodes, truncated? }` (or line-delimited text) | Filtered interactive controls with deterministic short IDs, `[x, y, w, h]` bounds, and truncated text (empty `name`/`text` omitted); `?format=lines` returns compact line-delimited text |
 | `desktop://a11y/delta` / `desktop://a11y/delta?since=<seq>&format=lines` | `A11yDelta` (`{ seq, since_seq?, unchanged, full_reset?, added?, changed?, removed?, total_nodes }`) | Incremental diff against cached `since` sequence (`unchanged: true` when current, `full_reset: true` when `since` is omitted or evicted from history); `?format=lines` returns compact line-delimited text |
+| `desktop://scene` / `desktop://scene?format=lines\|json&ocr=auto\|on\|off` | `{ format, text, has_modal, regions, candidates }` (or full `UiScene` JSON) | Compartmented UI scene analysis (modal/primary/chrome/peripheral regions + saliency-weighted candidates); `ocr=auto` (default) runs local `qppocr` when `--ocr-models-dir` (or `AXP_CU_OCR_MODELS_DIR`, `--ocr-tier tiny\|small`) is set and a11y yields `< 3` candidates |
 
 ```sh
 curl -sS -X POST http://127.0.0.1:7878/ \

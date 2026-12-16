@@ -26,7 +26,7 @@ use tokio::net::TcpListener;
 use crate::a11y_cache::A11yCache;
 use crate::media::MediaCache;
 use crate::provider::{build_cu_provider_with_options, build_plugin_registry};
-use crate::state::DesktopA11yProvider;
+use crate::state::{DesktopA11yProvider, DesktopSceneProvider};
 
 struct NoDelayTcpListener(TcpListener);
 
@@ -84,6 +84,14 @@ struct Args {
     #[arg(long, default_value_t = false)]
     dry_run: bool,
 
+    /// Optional directory containing PP-OCRv6 model files for desktop://scene OCR fallback (or AXP_CU_OCR_MODELS_DIR env)
+    #[arg(long, value_name = "DIR")]
+    ocr_models_dir: Option<std::path::PathBuf>,
+
+    /// OCR model tier when --ocr-models-dir is set (tiny or small)
+    #[arg(long, default_value = "tiny", value_name = "TIER")]
+    ocr_tier: String,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -115,7 +123,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     runtime.register_provider(cu_provider)?;
 
-    let a11y_provider = Arc::new(DesktopA11yProvider::new(Arc::clone(&a11y_cache)));
+    let resolved_ocr_dir = args
+        .ocr_models_dir
+        .clone()
+        .or_else(|| std::env::var_os("AXP_CU_OCR_MODELS_DIR").map(std::path::PathBuf::from));
+    let ocr_engine: Option<Arc<dyn axp_cu_reactive::OcrEngine>> = if let Some(models_dir) =
+        resolved_ocr_dir.as_ref()
+    {
+        let tier = match args.ocr_tier.as_str() {
+            "tiny" => axp_cu_reactive::QppOcrTier::Tiny,
+            "small" => axp_cu_reactive::QppOcrTier::Small,
+            other => {
+                return Err(
+                    format!("invalid --ocr-tier '{other}': expected 'tiny' or 'small'").into(),
+                );
+            }
+        };
+        let engine = axp_cu_reactive::QppOcrEngine::new(axp_cu_reactive::QppOcrConfig {
+            models_dir: models_dir.clone(),
+            tier,
+            ..Default::default()
+        })
+        .map_err(|e| {
+            format!(
+                "failed to load OCR models from {}: {e}",
+                models_dir.display()
+            )
+        })?;
+        eprintln!(
+            "axp-cu-server loaded QppOcrEngine (tier={}, dir={})",
+            args.ocr_tier,
+            models_dir.display()
+        );
+        Some(Arc::new(engine))
+    } else {
+        None
+    };
+
+    let scene_provider = Arc::new(DesktopSceneProvider::new(
+        Arc::clone(&backend),
+        Arc::clone(&media_cache),
+        Arc::clone(&a11y_cache),
+        ocr_engine,
+    ));
+    let a11y_provider =
+        Arc::new(DesktopA11yProvider::new(Arc::clone(&a11y_cache)).with_scene(scene_provider));
     runtime.state().register_provider("desktop", a11y_provider);
 
     let policy = ServerPolicy {

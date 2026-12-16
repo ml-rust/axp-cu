@@ -555,6 +555,7 @@ dependencies = [
  "axp-cu-plugin-browser",
  "axp-cu-plugin-office",
  "axp-cu-plugin-voice",
+ "axp-cu-reactive",
  "axp-cu-windows",
  "axp-proto",
  "axp-transport",

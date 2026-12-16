@@ -2,14 +2,19 @@ use std::sync::Arc;
 
 use axp_core::StateProvider;
 use axp_cu_core::{
-    A11yReader, CompactA11ySnapshot, CuError, compute_a11y_delta, format_compact_lines,
-    format_delta_lines,
+    A11yReader, CompactA11ySnapshot, CuError, PixelFormat, RawFrame, ScreenCapture,
+    compute_a11y_delta, format_compact_lines, format_delta_lines,
+};
+use axp_cu_reactive::{
+    OcrEngine, SceneConfig, SceneInput, analyze_scene, candidates_from_a11y, candidates_from_ocr,
+    merge_candidates,
 };
 use axp_proto::{StateEntry, StateSummary};
 use serde::Serialize;
 use serde_json::json;
 
 use crate::a11y_cache::A11yCache;
+use crate::media::MediaCache;
 
 const A11Y_URI: &str = "desktop://a11y";
 const A11Y_COMPACT_URI: &str = "desktop://a11y/compact";
@@ -99,11 +104,17 @@ fn parse_a11y_uri(uri: &str) -> Option<A11yRoute> {
 
 pub(crate) struct DesktopA11yProvider<B: A11yReader + Send + Sync + 'static> {
     cache: Arc<A11yCache<B>>,
+    scene: Option<Arc<dyn StateProvider>>,
 }
 
 impl<B: A11yReader + Send + Sync + 'static> DesktopA11yProvider<B> {
     pub(crate) fn new(cache: Arc<A11yCache<B>>) -> Self {
-        Self { cache }
+        Self { cache, scene: None }
+    }
+
+    pub(crate) fn with_scene(mut self, scene: Arc<dyn StateProvider>) -> Self {
+        self.scene = Some(scene);
+        self
     }
 }
 
@@ -122,6 +133,10 @@ impl<B: A11yReader + Send + Sync + 'static> StateProvider for DesktopA11yProvide
     }
 
     fn read(&self, uri: &str) -> Option<StateEntry> {
+        if uri == SCENE_URI || uri.starts_with("desktop://scene?") {
+            return self.scene.as_ref()?.read(uri);
+        }
+
         let route = parse_a11y_uri(uri)?;
 
         let fetched = if let Some(cached) = self.cache.try_get_fresh() {
@@ -221,16 +236,258 @@ impl<B: A11yReader + Send + Sync + 'static> StateProvider for DesktopA11yProvide
     }
 }
 
+const SCENE_URI: &str = "desktop://scene";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SceneFormat {
+    Lines,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OcrMode {
+    Auto,
+    On,
+    Off,
+}
+
+fn parse_scene_uri(uri: &str) -> Option<(SceneFormat, OcrMode)> {
+    let (base, query) = match uri.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (uri, None),
+    };
+    if base != SCENE_URI {
+        return None;
+    }
+    let Some(q) = query else {
+        return Some((SceneFormat::Lines, OcrMode::Auto));
+    };
+    if q.is_empty() {
+        return Some((SceneFormat::Lines, OcrMode::Auto));
+    }
+    let mut format: Option<SceneFormat> = None;
+    let mut ocr: Option<OcrMode> = None;
+    for pair in q.split('&') {
+        let (key, val) = pair.split_once('=')?;
+        match key {
+            "format" => {
+                if format.is_some() {
+                    return None;
+                }
+                format = Some(match val {
+                    "lines" => SceneFormat::Lines,
+                    "json" => SceneFormat::Json,
+                    _ => return None,
+                });
+            }
+            "ocr" => {
+                if ocr.is_some() {
+                    return None;
+                }
+                ocr = Some(match val {
+                    "auto" => OcrMode::Auto,
+                    "on" => OcrMode::On,
+                    "off" => OcrMode::Off,
+                    _ => return None,
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some((
+        format.unwrap_or(SceneFormat::Lines),
+        ocr.unwrap_or(OcrMode::Auto),
+    ))
+}
+
+pub(crate) struct DesktopSceneProvider<B: A11yReader + ScreenCapture + Send + Sync + 'static> {
+    backend: Arc<B>,
+    media_cache: Arc<MediaCache<B>>,
+    a11y_cache: Arc<A11yCache<B>>,
+    ocr: Option<Arc<dyn OcrEngine>>,
+}
+
+impl<B: A11yReader + ScreenCapture + Send + Sync + 'static> DesktopSceneProvider<B> {
+    pub(crate) fn new(
+        backend: Arc<B>,
+        media_cache: Arc<MediaCache<B>>,
+        a11y_cache: Arc<A11yCache<B>>,
+        ocr: Option<Arc<dyn OcrEngine>>,
+    ) -> Self {
+        Self {
+            backend,
+            media_cache,
+            a11y_cache,
+            ocr,
+        }
+    }
+}
+
+impl<B: A11yReader + ScreenCapture + Send + Sync + 'static> StateProvider
+    for DesktopSceneProvider<B>
+{
+    fn list(&self, prefix: Option<&str>) -> Vec<StateSummary> {
+        if prefix.is_some_and(|p| !SCENE_URI.starts_with(p)) {
+            return Vec::new();
+        }
+        vec![StateSummary {
+            uri: SCENE_URI.to_string(),
+            content_type: "application/json".to_string(),
+            revision: self.a11y_cache.latest_seq(),
+        }]
+    }
+
+    fn read(&self, uri: &str) -> Option<StateEntry> {
+        let (format, ocr_mode) = parse_scene_uri(uri)?;
+
+        let backend = Arc::clone(&self.backend);
+        let media_cache = Arc::clone(&self.media_cache);
+        let a11y_cache = Arc::clone(&self.a11y_cache);
+        let ocr = self.ocr.clone();
+
+        let (frame_res, a11y_res, active_window, cursor) =
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle)
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                {
+                    tokio::task::block_in_place(|| {
+                        handle.block_on(async move {
+                            let (frame_res, a11y_res, active_window, cursor) = tokio::join!(
+                                media_cache.get_or_refresh(),
+                                a11y_cache.get_or_refresh(),
+                                backend.active_window(),
+                                backend.cursor_state(),
+                            );
+                            (
+                                frame_res,
+                                a11y_res,
+                                active_window.ok().flatten(),
+                                cursor.ok().flatten(),
+                            )
+                        })
+                    })
+                }
+                _ => {
+                    let handle_fut = async move {
+                        let (frame_res, a11y_res, active_window, cursor) = tokio::join!(
+                            media_cache.get_or_refresh(),
+                            a11y_cache.get_or_refresh(),
+                            backend.active_window(),
+                            backend.cursor_state(),
+                        );
+                        (
+                            frame_res,
+                            a11y_res,
+                            active_window.ok().flatten(),
+                            cursor.ok().flatten(),
+                        )
+                    };
+                    std::thread::spawn(move || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map(|rt| rt.block_on(handle_fut))
+                    })
+                    .join()
+                    .ok()
+                    .and_then(Result::ok)?
+                }
+            };
+
+        let raw_frame = frame_res.ok().map(|f| RawFrame {
+            width: f.width,
+            height: f.height,
+            format: PixelFormat::Rgb8,
+            bytes: (*f.rgb).clone(),
+            display: f.display,
+        });
+        let display = raw_frame.as_ref().and_then(|f| f.display.as_ref());
+
+        let a11y_cands = a11y_res
+            .as_ref()
+            .map(|a| candidates_from_a11y(a.compact.as_ref(), display))
+            .unwrap_or_default();
+
+        let should_ocr = ocr.is_some()
+            && raw_frame.is_some()
+            && match ocr_mode {
+                OcrMode::On => true,
+                OcrMode::Off => false,
+                OcrMode::Auto => a11y_cands.len() < 3,
+            };
+
+        let candidates = if should_ocr {
+            if let (Some(ocr_engine), Some(rf)) = (ocr, raw_frame.clone()) {
+                let boxes = std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .ok()
+                        .and_then(|rt| rt.block_on(ocr_engine.extract_boxes(&rf)).ok())
+                })
+                .join()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+                let ocr_cands = candidates_from_ocr(&boxes, display);
+                merge_candidates(a11y_cands, ocr_cands, 0.5)
+            } else {
+                a11y_cands
+            }
+        } else {
+            a11y_cands
+        };
+
+        let scene = analyze_scene(
+            &SceneInput {
+                frame: raw_frame.as_ref(),
+                dirty_rects: &[],
+                active_window: active_window.as_ref(),
+                cursor: cursor.as_ref(),
+            },
+            candidates,
+            &SceneConfig::default(),
+        );
+
+        let value = match format {
+            SceneFormat::Json => {
+                serde_json::to_value(&scene).unwrap_or_else(|e| json!({ "error": e.to_string() }))
+            }
+            SceneFormat::Lines => json!({
+                "format": "lines",
+                "text": scene.to_compact_lines(12),
+                "has_modal": scene.modal_detected,
+                "regions": scene.regions.len(),
+                "candidates": scene.candidates.len(),
+            }),
+        };
+
+        Some(StateEntry {
+            uri: uri.to_string(),
+            content_type: "application/json".to_string(),
+            revision: self.a11y_cache.latest_seq(),
+            value,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use axp_core::StateProvider;
-    use axp_cu_core::{A11yDelta, A11yNode, A11yReader, A11ySnapshot, BoxFuture, CuResult};
+    use axp_cu_core::{
+        A11yDelta, A11yNode, A11yReader, A11ySnapshot, BoxFuture, CuResult, PixelFormat, RawFrame,
+        ScreenCapture,
+    };
+    use axp_cu_reactive::OcrEngine;
 
-    use super::{A11Y_COMPACT_URI, A11Y_DELTA_URI, A11Y_URI, DesktopA11yProvider};
+    use super::{
+        A11Y_COMPACT_URI, A11Y_DELTA_URI, A11Y_URI, DesktopA11yProvider, DesktopSceneProvider,
+    };
     use crate::a11y_cache::A11yCache;
+    use crate::media::MediaCache;
 
     struct MockA11yBackend {
         snapshot: Mutex<A11ySnapshot>,
@@ -473,5 +730,178 @@ mod tests {
             .as_str()
             .expect("text string");
         assert!(delta_text.starts_with("#seq=20 base=19 unchanged=false"));
+    }
+
+    struct MockSceneBackend {
+        frame: RawFrame,
+        a11y: A11ySnapshot,
+    }
+
+    impl ScreenCapture for MockSceneBackend {
+        fn capture_screen(
+            &self,
+        ) -> axp_cu_core::BoxFuture<'_, axp_cu_core::CuResult<axp_cu_core::Screenshot>> {
+            let width = self.frame.width;
+            let height = self.frame.height;
+            Box::pin(async move {
+                Ok(axp_cu_core::Screenshot {
+                    mime_type: "image/png".to_string(),
+                    bytes: Vec::new(),
+                    width: Some(width),
+                    height: Some(height),
+                })
+            })
+        }
+
+        fn capture_raw(
+            &self,
+        ) -> axp_cu_core::BoxFuture<'_, axp_cu_core::CuResult<Option<RawFrame>>> {
+            let frame = self.frame.clone();
+            Box::pin(async move { Ok(Some(frame)) })
+        }
+
+        fn cursor_state(
+            &self,
+        ) -> axp_cu_core::BoxFuture<'_, axp_cu_core::CuResult<Option<axp_cu_core::CursorState>>>
+        {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn active_window(
+            &self,
+        ) -> axp_cu_core::BoxFuture<'_, axp_cu_core::CuResult<Option<axp_cu_core::WindowInfo>>>
+        {
+            Box::pin(async {
+                Ok(Some(axp_cu_core::WindowInfo {
+                    window_id: None,
+                    title: "Test App".to_string(),
+                    app_name: Some("test".to_string()),
+                    pid: None,
+                    bounds: Some(axp_cu_core::Rect {
+                        x: 0,
+                        y: 0,
+                        width: 320,
+                        height: 180,
+                    }),
+                    focused: true,
+                    coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
+                }))
+            })
+        }
+    }
+
+    impl A11yReader for MockSceneBackend {
+        fn read_a11y(&self) -> axp_cu_core::BoxFuture<'_, axp_cu_core::CuResult<A11ySnapshot>> {
+            let a11y = self.a11y.clone();
+            Box::pin(async move { Ok(a11y) })
+        }
+    }
+
+    struct MockOcrEngine {
+        boxes: Vec<axp_cu_reactive::OcrBox>,
+    }
+
+    impl OcrEngine for MockOcrEngine {
+        fn extract_boxes<'a>(
+            &'a self,
+            _frame: &'a RawFrame,
+        ) -> axp_cu_reactive::BoxFuture<
+            'a,
+            Result<Vec<axp_cu_reactive::OcrBox>, axp_cu_reactive::GroundingError>,
+        > {
+            let boxes = self.boxes.clone();
+            Box::pin(async move { Ok(boxes) })
+        }
+    }
+
+    fn make_modal_frame(width: u32, height: u32) -> RawFrame {
+        let mut bytes = vec![20u8; (width * height * 3) as usize];
+        // Bright centered modal card
+        for y in (height / 4)..(3 * height / 4) {
+            for x in (width / 4)..(3 * width / 4) {
+                let idx = ((y * width + x) * 3) as usize;
+                bytes[idx] = 240;
+                bytes[idx + 1] = 240;
+                bytes[idx + 2] = 240;
+            }
+        }
+        RawFrame {
+            width,
+            height,
+            format: PixelFormat::Rgb8,
+            bytes,
+            display: None,
+        }
+    }
+
+    #[test]
+    fn desktop_scene_provider_lines_json_modal_and_ocr() {
+        let backend = Arc::new(MockSceneBackend {
+            frame: make_modal_frame(320, 180),
+            a11y: A11ySnapshot {
+                nodes: vec![],
+                truncated: false,
+            },
+        });
+        let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let ocr: Arc<dyn OcrEngine> = Arc::new(MockOcrEngine {
+            boxes: vec![axp_cu_reactive::OcrBox {
+                text: "Accept".to_string(),
+                bbox: axp_cu_reactive::BoundingBox {
+                    x: 120.0,
+                    y: 100.0,
+                    width: 60.0,
+                    height: 24.0,
+                },
+                confidence: 0.95,
+            }],
+        });
+
+        let provider = DesktopSceneProvider::new(backend, media_cache, a11y_cache, Some(ocr));
+
+        let lines_entry = provider.read("desktop://scene").expect("lines");
+        assert_eq!(lines_entry.value["format"], "lines");
+        assert_eq!(lines_entry.value["has_modal"], true);
+        assert_eq!(lines_entry.value["candidates"], 1);
+
+        let json_entry = provider.read("desktop://scene?format=json").expect("json");
+        assert_eq!(json_entry.value["modal_detected"], true);
+        assert_eq!(
+            json_entry.value["candidates"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        let ocr_off_entry = provider.read("desktop://scene?ocr=off").expect("ocr=off");
+        assert_eq!(ocr_off_entry.value["candidates"], 0);
+    }
+
+    #[test]
+    fn desktop_a11y_provider_routes_scene_uri() {
+        let backend = Arc::new(MockSceneBackend {
+            frame: make_modal_frame(320, 180),
+            a11y: A11ySnapshot {
+                nodes: vec![],
+                truncated: false,
+            },
+        });
+        let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+
+        let without_scene = DesktopA11yProvider::new(Arc::clone(&a11y_cache));
+        assert!(without_scene.read("desktop://scene").is_none());
+
+        let scene_provider = Arc::new(DesktopSceneProvider::new(
+            backend,
+            media_cache,
+            Arc::clone(&a11y_cache),
+            None,
+        ));
+        let with_scene = DesktopA11yProvider::new(a11y_cache).with_scene(scene_provider);
+        let entry = with_scene
+            .read("desktop://scene")
+            .expect("scene routed through desktop provider");
+        assert_eq!(entry.value["format"], "lines");
+        assert_eq!(entry.value["has_modal"], true);
     }
 }
