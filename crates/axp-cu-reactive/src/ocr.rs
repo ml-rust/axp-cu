@@ -30,14 +30,15 @@ pub trait OcrEngine: Send + Sync {
 ///
 /// Filters out empty/whitespace-only text and boxes with non-finite coordinates
 /// or non-positive dimensions. When `display` is provided, offsets `(x, y)` by
-/// `(display.origin_x as f32, display.origin_y as f32)`.
+/// `(display.physical_origin_x as f32, display.physical_origin_y as f32)` so
+/// multi-monitor HiDPI coordinates align with [`crate::candidates_from_a11y`].
 #[must_use]
 pub fn candidates_from_ocr(
     boxes: &[OcrBox],
     display: Option<&DisplayGeometry>,
 ) -> Vec<ActionCandidate> {
     let (ox, oy) = display.map_or((0.0_f32, 0.0_f32), |d| {
-        (d.origin_x as f32, d.origin_y as f32)
+        (d.physical_origin_x as f32, d.physical_origin_y as f32)
     });
 
     let mut out = Vec::with_capacity(boxes.len());
@@ -83,6 +84,22 @@ pub fn candidates_from_ocr(
 
 /// Computes Intersection-over-Union (IoU) between two axis-aligned [`BoundingBox`]es.
 fn bbox_iou(a: BoundingBox, b: BoundingBox) -> f32 {
+    if !a.x.is_finite()
+        || !a.y.is_finite()
+        || !a.width.is_finite()
+        || !a.height.is_finite()
+        || !b.x.is_finite()
+        || !b.y.is_finite()
+        || !b.width.is_finite()
+        || !b.height.is_finite()
+        || a.width <= 0.0
+        || a.height <= 0.0
+        || b.width <= 0.0
+        || b.height <= 0.0
+    {
+        return 0.0;
+    }
+
     let x1 = a.x.max(b.x);
     let y1 = a.y.max(b.y);
     let x2 = (a.x + a.width).min(b.x + b.width);
@@ -117,15 +134,14 @@ pub fn merge_candidates(
         1.0
     };
 
+    let primary_boxes: Vec<BoundingBox> = primary.iter().filter_map(|p| p.bbox).collect();
     let mut out = primary;
-    let primary_len = out.len();
 
     for cand in fallback {
         let overlaps = match cand.bbox {
-            Some(fb_box) => out[..primary_len]
+            Some(fb_box) => primary_boxes
                 .iter()
-                .filter_map(|p| p.bbox)
-                .any(|p_box| bbox_iou(p_box, fb_box) >= threshold),
+                .any(|&p_box| bbox_iou(p_box, fb_box) >= threshold),
             None => false,
         };
         if !overlaps {
@@ -135,16 +151,26 @@ pub fn merge_candidates(
     out
 }
 
-/// Converts packed `BGRA8` pixels into packed `RGB8` pixels (dropping alpha and swapping R/B).
-#[cfg(any(feature = "ocr", test))]
-fn bgra_to_rgb(data: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity((data.len() / 4) * 3);
-    for px in data.as_chunks::<4>().0 {
-        rgb.push(px[2]); // R
-        rgb.push(px[1]); // G
-        rgb.push(px[0]); // B
-    }
-    rgb
+/// Runs `engine` on `frame` and converts the extracted [`OcrBox`]es into [`ActionCandidate`]s
+/// offset by `frame.display`.
+pub async fn candidates_from_frame_ocr<E: OcrEngine + ?Sized>(
+    engine: &E,
+    frame: &RawFrame,
+) -> Result<Vec<ActionCandidate>, GroundingError> {
+    let boxes = engine.extract_boxes(frame).await?;
+    Ok(candidates_from_ocr(&boxes, frame.display.as_ref()))
+}
+
+/// Runs `engine` on `frame`, converts the extracted [`OcrBox`]es into [`ActionCandidate`]s,
+/// and merges them with `primary` using [`merge_candidates`].
+pub async fn extract_and_merge_ocr<E: OcrEngine + ?Sized>(
+    engine: &E,
+    frame: &RawFrame,
+    primary: Vec<ActionCandidate>,
+    iou_threshold: f32,
+) -> Result<Vec<ActionCandidate>, GroundingError> {
+    let ocr_cands = candidates_from_frame_ocr(engine, frame).await?;
+    Ok(merge_candidates(primary, ocr_cands, iou_threshold))
 }
 
 #[cfg(feature = "ocr")]
@@ -152,7 +178,7 @@ mod qppocr_impl {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use axp_cu_core::PixelFormat;
+    use axp_cu_core::convert_to_rgb8;
 
     use super::*;
 
@@ -282,29 +308,21 @@ mod qppocr_impl {
                 let bytes = frame.bytes.clone();
 
                 tokio::task::spawn_blocking(move || {
-                    let rgb = match format {
-                        PixelFormat::Rgb8 => bytes,
-                        PixelFormat::Rgba8 => {
-                            let mut rgb = Vec::with_capacity((bytes.len() / 4) * 3);
-                            for px in bytes.as_chunks::<4>().0 {
-                                rgb.push(px[0]);
-                                rgb.push(px[1]);
-                                rgb.push(px[2]);
-                            }
-                            rgb
-                        }
-                        PixelFormat::Bgra8 => bgra_to_rgb(&bytes),
-                    };
+                    let rgb = convert_to_rgb8(&bytes, width, height, format)
+                        .map_err(|e| GroundingError::InvalidInput(e.to_string()))?;
 
                     let img = qppocr::rgb_from_bytes(width, height, rgb)
                         .map_err(|e| GroundingError::Encode(format!("qppocr image: {e}")))?;
 
                     let result = engine
                         .run(&img)
-                        .map_err(|e| GroundingError::InvalidInput(format!("qppocr run: {e}")))?;
+                        .map_err(|e| GroundingError::Inference(format!("qppocr run: {e}")))?;
 
                     let mut out = Vec::with_capacity(result.lines.len());
                     for line in result.lines {
+                        if line.pts.is_empty() {
+                            continue;
+                        }
                         let mut min_x = f32::INFINITY;
                         let mut min_y = f32::INFINITY;
                         let mut max_x = f32::NEG_INFINITY;
@@ -315,13 +333,26 @@ mod qppocr_impl {
                             max_x = max_x.max(px);
                             max_y = max_y.max(py);
                         }
+                        let w = max_x - min_x;
+                        let h = max_y - min_y;
+                        if !min_x.is_finite()
+                            || !min_y.is_finite()
+                            || !max_x.is_finite()
+                            || !max_y.is_finite()
+                            || !w.is_finite()
+                            || !h.is_finite()
+                            || w <= 0.0
+                            || h <= 0.0
+                        {
+                            continue;
+                        }
                         out.push(OcrBox {
                             text: line.text,
                             bbox: BoundingBox {
                                 x: min_x,
                                 y: min_y,
-                                width: max_x - min_x,
-                                height: max_y - min_y,
+                                width: w,
+                                height: h,
                             },
                             confidence: line.confidence,
                         });
@@ -330,7 +361,7 @@ mod qppocr_impl {
                     Ok(out)
                 })
                 .await
-                .map_err(|e| GroundingError::InvalidInput(format!("OCR task join error: {e}")))?
+                .map_err(|e| GroundingError::Inference(format!("OCR task join error: {e}")))?
             })
         }
     }
@@ -415,19 +446,106 @@ mod tests {
         assert_eq!(
             c.action,
             CandidateAction::Click {
-                x: 2060.0,
-                y: 225.0
+                x: 3980.0,
+                y: 235.0
             }
         );
         assert_eq!(
             c.bbox,
             Some(BoundingBox {
-                x: 2020.0,
-                y: 210.0,
+                x: 3940.0,
+                y: 220.0,
                 width: 80.0,
                 height: 30.0,
             })
         );
+    }
+
+    #[test]
+    fn merge_candidates_deduplicates_hidpi_multimonitor() {
+        use axp_cu_core::{CompactA11yNode, CompactA11ySnapshot};
+
+        let display = DisplayGeometry {
+            origin_x: 1920,
+            origin_y: 10,
+            width_pt: 1920,
+            height_pt: 1080,
+            scale_factor: 2.0,
+            physical_origin_x: 3840,
+            physical_origin_y: 20,
+            physical_width: 3840,
+            physical_height: 2160,
+            input_space: InputCoordSpace::PhysicalPixels,
+        };
+
+        let snapshot = CompactA11ySnapshot {
+            nodes: vec![CompactA11yNode {
+                id: "btn-1".to_owned(),
+                role: "button".to_owned(),
+                name: "Submit".to_owned(),
+                text: String::new(),
+                bounds: [1970, 110, 40, 15],
+            }],
+            truncated: false,
+            total_nodes: 1,
+        };
+
+        let a11y_cands = crate::candidates_from_a11y(&snapshot, Some(&display));
+        let ocr_cands = candidates_from_ocr(
+            &[
+                OcrBox {
+                    text: "Submit".to_owned(),
+                    bbox: BoundingBox {
+                        x: 100.0,
+                        y: 200.0,
+                        width: 80.0,
+                        height: 30.0,
+                    },
+                    confidence: 0.95,
+                },
+                OcrBox {
+                    text: "Help".to_owned(),
+                    bbox: BoundingBox {
+                        x: 500.0,
+                        y: 200.0,
+                        width: 60.0,
+                        height: 30.0,
+                    },
+                    confidence: 0.9,
+                },
+            ],
+            Some(&display),
+        );
+
+        let merged = merge_candidates(a11y_cands, ocr_cands, 0.5);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "a11y:btn-1");
+        assert_eq!(merged[1].id, "ocr:1");
+    }
+
+    #[test]
+    fn bbox_iou_handles_nan_and_non_positive() {
+        let valid = BoundingBox {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        };
+        let nan_box = BoundingBox {
+            x: f32::NAN,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        };
+        let zero_box = BoundingBox {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 10.0,
+        };
+        assert_eq!(bbox_iou(valid, nan_box), 0.0);
+        assert_eq!(bbox_iou(nan_box, valid), 0.0);
+        assert_eq!(bbox_iou(valid, zero_box), 0.0);
     }
 
     #[test]
@@ -484,13 +602,6 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].id, "a11y:1");
         assert_eq!(merged[1].id, "ocr:1");
-    }
-
-    #[test]
-    fn bgra_to_rgb_swaps_channels_and_drops_alpha() {
-        let bgra = [10_u8, 20, 30, 255, 40, 50, 60, 128];
-        let rgb = bgra_to_rgb(&bgra);
-        assert_eq!(rgb, vec![30, 20, 10, 60, 50, 40]);
     }
 
     #[test]

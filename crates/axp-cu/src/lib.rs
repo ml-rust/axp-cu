@@ -7,17 +7,26 @@
 //! # Feature Flags
 //!
 //! - `reactive` *(default)*: Enables [`reactive`] (`axp-cu-reactive`) for
-//!   vision-based grid target detection.
+//!   vision-based grid target detection, System-1 policies, and grounding.
+//! - `reactive-ocr` *(default)*: Enables local `qppocr` OCR support in
+//!   [`reactive::ocr`].
+//! - `reactive-remote`: Enables remote OpenAI-compatible VLM grounding in
+//!   [`reactive::remote`].
+//! - `reactive-onnx`: Enables local ONNX Runtime grounding in
+//!   [`reactive::onnx`].
 //! - `osworld` *(default)*: Enables [`osworld`] (`axp-cu-osworld`) for the
 //!   OSWorld guest VM HTTP backend.
+//! - `native` *(default)*: Enables `linux`, `macos`, and `windows` and exposes
+//!   [`HostBackend`] for zero-boilerplate native desktop automation.
 //! - `linux`: Enables [`linux`] (`axp-cu-linux`) for native X11/Wayland
 //!   desktop automation.
 //! - `macos`: Enables [`macos`] (`axp-cu-macos`) for native macOS desktop
 //!   automation.
 //! - `windows`: Enables [`windows`] (`axp-cu-windows`) for native Windows
 //!   desktop automation.
-//! - `native` *(default)*: Enables `linux`, `macos`, and `windows` and exposes
-//!   [`HostBackend`] for zero-boilerplate native desktop automation.
+//! - `office`: Enables Office document automation helpers (when enabled).
+//! - `browser`: Enables browser automation helpers (when enabled).
+//! - `voice`: Enables voice/audio automation helpers (when enabled).
 //! - `all-backends`: Enables `osworld`, `linux`, `macos`, and `windows`.
 //!
 //! # Quick Example

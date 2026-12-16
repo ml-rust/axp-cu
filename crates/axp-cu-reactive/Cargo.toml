@@ -24,7 +24,7 @@ tokio = { workspace = true, features = ["rt"], optional = true }
 qppocr = { workspace = true, optional = true }
 
 [features]
-default = []
+default = ["ocr"]
 remote = ["dep:reqwest", "dep:base64"]
 onnx = ["dep:tract-onnx", "dep:tokio"]
 ocr = ["dep:qppocr", "dep:tokio"]

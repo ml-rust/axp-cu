@@ -23,7 +23,10 @@ pub use grounder::{
     BoundingBox, BoxFuture, GridGrounder, Grounder, GroundingError, GroundingIntent,
     GroundingTarget,
 };
-pub use ocr::{OcrBox, OcrEngine, candidates_from_ocr, merge_candidates};
+pub use ocr::{
+    OcrBox, OcrEngine, candidates_from_frame_ocr, candidates_from_ocr, extract_and_merge_ocr,
+    merge_candidates,
+};
 #[cfg(feature = "ocr")]
 pub use ocr::{QppOcrConfig, QppOcrEngine, QppOcrPreset, QppOcrTier};
 #[cfg(feature = "onnx")]
