@@ -6,6 +6,19 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-16
+
+### Added
+
+- **Native Rust Linux accessibility.** `axp-cu-linux` now reads desktop accessibility trees directly over D-Bus AT-SPI2 using pure Rust (`zbus`) with active-application prioritization and per-app traversal budgets, removing the requirement for `python3-gi` / `pyatspi` (while retaining it as a fallback).
+- **Library-level JPEG capture, dimensions, and settle helpers.** `axp-cu-core` now exposes `Screenshot.width`/`height` and `Screenshot::dimensions()`, non-blocking `encode_resized_jpeg` / `capture_jpeg(backend, max_width, quality)`, and `wait_for_frame_settle` for in-process callers without going through `axp-cu-server`.
+- **Cross-platform detached launcher.** Added `open_target` in `axp-cu-core` (and OSWorld backend) to launch URLs and files without hanging on GUI apps such as Chrome, using safe encoded PowerShell invocation on Windows.
+
+### Fixed
+
+- **W3C key-name parity across all four backends.** Normalized `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Enter`, `Esc`, `Backspace`, `Space`, punctuation aliases, and `Cmd`/`Meta`/`Super` modifiers consistently across Linux, macOS, Windows, and OSWorld.
+- **Windows hotkey and SendKeys handling.** Fixed uppercase single-letter SendKeys tokens (`ctrl+C`), rejected mixed `keybd_event`/SendKeys hotkeys cleanly, and passed `KEYEVENTF_EXTENDEDKEY` for Windows/arrow/navigation keys.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added
@@ -92,7 +105,8 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Desktop input.** The Windows, macOS, and Linux backends check input before passing it to platform tools.
 - **Protocol routes.** JPEG endpoints use `/media/*`. JSON-RPC commands use `/`.
 
-[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/ml-rust/axp-cu/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/ml-rust/axp-cu/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ml-rust/axp-cu/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/ml-rust/axp-cu/compare/v0.3.0...v0.3.1
