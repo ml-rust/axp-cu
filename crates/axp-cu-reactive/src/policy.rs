@@ -107,7 +107,9 @@ impl ActionPolicy for LabelMatchPolicy {
                 });
             }
 
-            let mut single_match: Option<&ActionCandidate> = None;
+            const TIE_MARGIN: f32 = 0.05;
+
+            let mut scored_matches: Vec<(&ActionCandidate, f32)> = Vec::new();
             for c in candidates {
                 let label_match = c.label.as_deref().is_some_and(|l| {
                     let l_lower = l.trim().to_ascii_lowercase();
@@ -119,21 +121,37 @@ impl ActionPolicy for LabelMatchPolicy {
                     !r_lower.is_empty() && goal_lower == r_lower
                 });
                 if label_match || role_match {
-                    if single_match.is_some() {
-                        single_match = None;
-                        break;
-                    }
-                    single_match = Some(c);
+                    let prior = sanitize_prob(c.prior_confidence);
+                    let score = sanitize_prob(0.25 + 0.75 * prior);
+                    scored_matches.push((c, score));
                 }
             }
 
-            if let Some(matched) = single_match {
+            if scored_matches.is_empty() {
+                return Ok(PolicyDecision {
+                    ranked_actions: Vec::new(),
+                    goal_completed: 0.0,
+                    escalate_prob: 1.0,
+                    latency_ms: 0,
+                });
+            }
+
+            scored_matches.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+            let decisive = scored_matches.len() == 1
+                || (scored_matches[0].1 - scored_matches[1].1) >= TIE_MARGIN;
+
+            if decisive {
+                let ranked_actions = scored_matches
+                    .into_iter()
+                    .map(|(c, score)| ScoredAction {
+                        candidate_id: c.id.clone(),
+                        probability: score,
+                        predicted_success: Some(score),
+                    })
+                    .collect();
                 Ok(PolicyDecision {
-                    ranked_actions: vec![ScoredAction {
-                        candidate_id: matched.id.clone(),
-                        probability: 1.0,
-                        predicted_success: Some(1.0),
-                    }],
+                    ranked_actions,
                     goal_completed: 0.0,
                     escalate_prob: 0.0,
                     latency_ms: 0,
@@ -249,6 +267,43 @@ mod tests {
                 .expect("decide");
             assert_eq!(ambig_dec.escalate_prob, 1.0);
             assert!(ambig_dec.ranked_actions.is_empty());
+        });
+    }
+
+    #[test]
+    fn label_match_policy_breaks_ties_using_prior_confidence() {
+        tokio_or_block_on(async {
+            let policy = LabelMatchPolicy::new();
+            let mut dimmed = make_candidate("ocr:bg", None, Some("New Game"));
+            dimmed.prior_confidence = 0.25;
+            let mut modal = make_candidate("ocr:modal", None, Some("Start New Game"));
+            modal.prior_confidence = 0.95;
+
+            let state = PolicyState::new("Start New Game");
+            let dec = policy
+                .decide(&state, &[dimmed, modal])
+                .await
+                .expect("decide");
+            assert_eq!(dec.escalate_prob, 0.0);
+            assert_eq!(
+                dec.top_action().map(|a| a.candidate_id.as_str()),
+                Some("ocr:modal")
+            );
+            assert!(
+                dec.top_action().map(|a| a.probability).unwrap_or(0.0) > 0.9,
+                "expected high confidence for modal winner"
+            );
+
+            // Equal prior_confidence candidates still escalate as ambiguous.
+            let equal_a = make_candidate("a11y:1", Some("button"), Some("Save"));
+            let equal_b = make_candidate("a11y:2", Some("button"), Some("Save As"));
+            let tie_state = PolicyState::new("Save");
+            let tie_dec = policy
+                .decide(&tie_state, &[equal_a, equal_b])
+                .await
+                .expect("decide");
+            assert_eq!(tie_dec.escalate_prob, 1.0);
+            assert!(tie_dec.ranked_actions.is_empty());
         });
     }
 

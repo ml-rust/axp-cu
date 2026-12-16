@@ -12,6 +12,7 @@ pub mod onnx;
 pub mod policy;
 #[cfg(feature = "remote")]
 pub mod remote;
+pub mod scene;
 pub mod tiered;
 pub mod vision;
 
@@ -36,6 +37,7 @@ pub use onnx::{
 pub use policy::{ActionPolicy, LabelMatchPolicy, PolicyDecision, ScoredAction};
 #[cfg(feature = "remote")]
 pub use remote::{OpenAiCompatGrounder, RemoteGrounderConfig};
+pub use scene::{RegionKind, SceneConfig, SceneInput, UiRegion, UiScene, analyze_scene};
 pub use tiered::{EscalationReason, ExecutionTier, TieredConfig, TieredController, TieredOutcome};
 pub use vision::{
     DetectedTarget, GridSpec, detect_grid_target_from_bytes, detect_grid_target_from_rgb,
