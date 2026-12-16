@@ -6,6 +6,19 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-16
+
+### Added
+
+- **One-line host backend auto-selection.** `axp_cu::HostBackend::new()` automatically selects the native Linux, macOS, or Windows backend at compile time and implements all six core desktop traits without platform `#[cfg]` boilerplate.
+- **Cross-platform clipboard and window management.** Added `Clipboard` (`read_clipboard`, `write_clipboard`) and `WindowManager` (`list_windows`, `focus_window`, plus `match_window`) across Linux, macOS, Windows, OSWorld, `HostBackend`, and `axp-cu-server`.
+- **Library-level ROI cropping and coordinate ruler.** Moved `crop_frame`, `render_echo_crop`, and the 28 px coordinate ruler into `axp-cu-core` so in-process callers can crop raw frames without running `axp-cu-server`.
+- **Model-agnostic System-1 action policies and tiered execution.** `axp-cu-reactive` now provides `ActionCandidate`, `candidates_from_a11y`, `ActionPolicy`, `PolicyDecision`, `LabelMatchPolicy`, `TieredController` (Tier 0 rules → Tier 1 policy → Tier 2 escalation), and zero-pixel-blob `TrajectoryRecord` logging for offline training.
+
+### Fixed
+
+- **Strict subprocess error checking and cleanup.** Checked non-zero exit codes across OSWorld clipboard/window calls and Windows clipboard/focus calls, added `kill_on_drop(true)` on timed-out window-focus commands, and made `PolicyDecision::should_escalate` NaN-safe.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added
@@ -105,7 +118,8 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Desktop input.** The Windows, macOS, and Linux backends check input before passing it to platform tools.
 - **Protocol routes.** JPEG endpoints use `/media/*`. JSON-RPC commands use `/`.
 
-[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/ml-rust/axp-cu/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/ml-rust/axp-cu/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/ml-rust/axp-cu/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ml-rust/axp-cu/compare/v0.3.1...v0.4.0
