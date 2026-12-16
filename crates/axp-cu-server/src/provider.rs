@@ -2243,12 +2243,14 @@ mod tests {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        assert_eq!(caps.len(), CORE_CAPABILITIES.len() + 4);
+        assert_eq!(caps.len(), CORE_CAPABILITIES.len() + 6);
         for expected in [
             "office_inspect_sheet",
             "office_edit_cells",
             "office_inspect_doc",
             "office_edit_doc",
+            "office_inspect_slides",
+            "office_edit_slides",
         ] {
             assert!(
                 caps.iter().any(|c| c == expected),

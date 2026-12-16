@@ -31,6 +31,12 @@ const INTERACTIVE_ROLES: [&str; 15] = [
 
 const MAX_BOX_MODEL_ENRICHMENTS: usize = 32;
 
+/// Compact JavaScript DOM walker that recursively traverses normal child
+/// elements and open `el.shadowRoot` subtrees to extract interactive Shadow DOM
+/// elements (e.g. `chrome://settings` toggles, buttons, inputs, dialogs) with
+/// `getBoundingClientRect()` coordinates and accessible labels/text.
+pub const SHADOW_DOM_SNAPSHOT_JS: &str = r#"((maxN)=>{const R=new Set(["button","link","textbox","searchbox","combobox","checkbox","radio","switch","tab","menuitem","slider","spinbutton","option","dialog","alertdialog","heading"]);const T=new Set(["A","BUTTON","INPUT","SELECT","TEXTAREA","SUMMARY","DIALOG","OPTION","CR-TOGGLE","CR-BUTTON","CR-ICON-BUTTON","CR-INPUT","CR-CHECKBOX","CR-RADIO-BUTTON","CR-SLIDER","CR-DIALOG","SETTINGS-TOGGLE-BUTTON"]);const seen=new Set(),out=[];const txt=e=>{if(!e)return"";const a=e.getAttribute("aria-label")||e.getAttribute("label")||e.getAttribute("title")||e.getAttribute("placeholder")||e.getAttribute("alt");if(a&&a.trim())return a.trim().slice(0,120);const lb=e.getAttribute("aria-labelledby");if(lb){const root=e.getRootNode();const s=lb.split(/\s+/).map(id=>(root.getElementById?root.getElementById(id):document.getElementById(id))?.textContent?.trim()||"").filter(Boolean).join(" ");if(s)return s.slice(0,120);}return(e.innerText||e.textContent||"").replace(/\s+/g," ").trim().slice(0,120);};const roleOf=(e,tag)=>{const r=(e.getAttribute("role")||"").toLowerCase();if(r)return r;if(tag==="A")return"link";if(tag==="BUTTON"||tag==="CR-BUTTON"||tag==="CR-ICON-BUTTON"||tag==="SUMMARY")return"button";if(tag==="CR-TOGGLE"||tag==="SETTINGS-TOGGLE-BUTTON")return"switch";if(tag==="CR-CHECKBOX")return"checkbox";if(tag==="CR-RADIO-BUTTON")return"radio";if(tag==="CR-SLIDER")return"slider";if(tag==="CR-DIALOG"||tag==="DIALOG")return"dialog";if(tag==="SELECT")return"combobox";if(tag==="OPTION")return"option";if(tag==="TEXTAREA"||tag==="CR-INPUT")return"textbox";if(tag==="INPUT"){const tp=(e.type||"text").toLowerCase();if(tp==="checkbox")return"checkbox";if(tp==="radio")return"radio";if(tp==="range")return"slider";if(tp==="submit"||tp==="button"||tp==="reset")return"button";if(tp==="search")return"searchbox";return"textbox";}return"";};const walk=(node,inShadow)=>{if(!node||out.length>=maxN)return;if(node.nodeType===1){if(seen.has(node))return;seen.add(node);const tag=node.tagName;const role=roleOf(node,tag);const inter=inShadow&&(T.has(tag)||R.has(role)||(tag==="A"&&node.hasAttribute("href"))||node.isContentEditable||(node.tabIndex>=0&&role!==""));if(inter){const st=getComputedStyle(node);if(st.display!=="none"&&st.visibility!=="hidden"){const r=node.getBoundingClientRect();if(r.width>0&&r.height>0){const item={tag:tag.toLowerCase(),role:role||tag.toLowerCase(),name:txt(node),bbox:{x:Math.round(r.x*100)/100,y:Math.round(r.y*100)/100,width:Math.round(r.width*100)/100,height:Math.round(r.height*100)/100}};const tp=(node.type||"").toLowerCase();if(tp==="password")item.value="[REDACTED]";else if(node.checked!==undefined&&(role==="checkbox"||role==="radio"||role==="switch"))item.value=String(Boolean(node.checked));else if(node.hasAttribute("aria-checked"))item.value=node.getAttribute("aria-checked");else if(typeof node.value==="string"&&node.value.length>0)item.value=node.value.slice(0,120);out.push(item);}}}if(node.shadowRoot)walk(node.shadowRoot,true);}const kids=node.children;if(kids)for(let i=0;i<kids.length;i++)walk(kids[i],inShadow);};walk(document.documentElement,false);return out;})"#;
+
 struct ByteCounter(usize);
 
 impl Write for ByteCounter {
@@ -210,7 +216,7 @@ pub async fn capture_dom_snapshot(
         .call("Accessibility.getFullAXTree", json!({}), rem)
         .await?;
 
-    let (mut nodes, truncated) = prune_ax_tree(&ax_response, max_nodes, max_bytes);
+    let (mut nodes, mut truncated) = prune_ax_tree(&ax_response, max_nodes, max_bytes);
 
     let mut enriched = 0usize;
     for node in &mut nodes {
@@ -244,12 +250,134 @@ pub async fn capture_dom_snapshot(
         }
     }
 
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if !truncated && nodes.len() < max_nodes && !rem.is_zero() {
+        let remaining_nodes = max_nodes.saturating_sub(nodes.len());
+        let expr = format!("{SHADOW_DOM_SNAPSHOT_JS}({remaining_nodes})");
+        if let Ok(eval_resp) = session
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": expr, "returnByValue": true }),
+                rem,
+            )
+            .await
+            && let Some(shadow_nodes) = eval_resp
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(Value::as_array)
+        {
+            append_shadow_nodes(
+                &mut nodes,
+                shadow_nodes,
+                max_nodes,
+                max_bytes,
+                &mut truncated,
+            );
+        }
+    }
+
     let count = nodes.len();
     Ok(json!({
         "nodes": nodes,
         "count": count,
         "truncated": truncated,
     }))
+}
+
+fn append_shadow_nodes(
+    nodes: &mut Vec<Value>,
+    shadow_nodes: &[Value],
+    max_nodes: usize,
+    max_bytes: usize,
+    truncated: &mut bool,
+) {
+    let mut counter = ByteCounter(0);
+    let mut used_bytes = if serde_json::to_writer(&mut counter, nodes).is_ok() {
+        counter.0
+    } else {
+        2
+    };
+
+    for snode in shadow_nodes {
+        if nodes.len() >= max_nodes {
+            *truncated = true;
+            break;
+        }
+        let Some(obj) = snode.as_object() else {
+            continue;
+        };
+        let role = obj.get("role").and_then(Value::as_str).unwrap_or("generic");
+        let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+        let bbox = obj.get("bbox");
+
+        if is_duplicate_node(nodes, role, name, bbox) {
+            continue;
+        }
+
+        let mut entry = Map::new();
+        entry.insert(
+            "ref_id".into(),
+            Value::String(format!("#{}", nodes.len() + 1)),
+        );
+        entry.insert("role".into(), Value::String(role.to_string()));
+        entry.insert("name".into(), Value::String(name.to_string()));
+        if let Some(tag) = obj.get("tag").and_then(Value::as_str) {
+            entry.insert("tag".into(), Value::String(tag.to_string()));
+        }
+        if let Some(val) = obj.get("value").and_then(Value::as_str) {
+            entry.insert("value".into(), Value::String(val.to_string()));
+        }
+        if let Some(b) = bbox {
+            entry.insert("bbox".into(), b.clone());
+        }
+        entry.insert("shadow".into(), Value::Bool(true));
+
+        let entry_val = Value::Object(entry);
+        let mut entry_counter = ByteCounter(0);
+        let entry_bytes = if serde_json::to_writer(&mut entry_counter, &entry_val).is_ok() {
+            entry_counter.0
+        } else {
+            0
+        };
+        let added = if nodes.is_empty() {
+            entry_bytes
+        } else {
+            entry_bytes.saturating_add(1)
+        };
+
+        if used_bytes.saturating_add(added) > max_bytes {
+            *truncated = true;
+            break;
+        }
+
+        used_bytes = used_bytes.saturating_add(added);
+        nodes.push(entry_val);
+    }
+}
+
+fn is_duplicate_node(nodes: &[Value], role: &str, name: &str, bbox: Option<&Value>) -> bool {
+    let Some(b) = bbox else {
+        return false;
+    };
+    let (Some(x), Some(y)) = (
+        b.get("x").and_then(Value::as_f64),
+        b.get("y").and_then(Value::as_f64),
+    ) else {
+        return false;
+    };
+    nodes.iter().any(|existing| {
+        existing.get("role").and_then(Value::as_str) == Some(role)
+            && existing.get("name").and_then(Value::as_str) == Some(name)
+            && existing.get("bbox").is_some_and(|eb| {
+                eb.get("x")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|ex| (ex - x).abs() <= 2.0)
+                    && eb
+                        .get("y")
+                        .and_then(Value::as_f64)
+                        .is_some_and(|ey| (ey - y).abs() <= 2.0)
+            })
+    })
 }
 
 fn extract_role(node: &Value) -> &str {
@@ -463,5 +591,52 @@ mod tests {
         assert!(!serialized.contains("pin-secret-1"));
         assert!(!serialized.contains("tok-secret-2"));
         assert!(!serialized.contains("attr-secret-3"));
+    }
+
+    #[test]
+    fn shadow_dom_snapshot_js_traverses_shadow_root_and_stays_compact() {
+        assert!(SHADOW_DOM_SNAPSHOT_JS.contains("shadowRoot"));
+        assert!(SHADOW_DOM_SNAPSHOT_JS.contains("getBoundingClientRect"));
+        assert!(SHADOW_DOM_SNAPSHOT_JS.contains("aria-label"));
+        assert!(SHADOW_DOM_SNAPSHOT_JS.contains("CR-TOGGLE"));
+        assert!(SHADOW_DOM_SNAPSHOT_JS.contains("[REDACTED]"));
+        assert!(
+            SHADOW_DOM_SNAPSHOT_JS.len() < 4096,
+            "snapshot JS should stay compact, got {} bytes",
+            SHADOW_DOM_SNAPSHOT_JS.len()
+        );
+    }
+
+    #[test]
+    fn append_shadow_nodes_merges_dedups_and_respects_caps() {
+        let mut nodes = vec![json!({
+            "ref_id": "#1",
+            "role": "button",
+            "name": "Existing",
+            "bbox": { "x": 10.0, "y": 20.0, "width": 80.0, "height": 30.0 }
+        })];
+        let shadow_nodes = vec![
+            json!({
+                "tag": "cr-button",
+                "role": "button",
+                "name": "Existing",
+                "bbox": { "x": 10.5, "y": 20.0, "width": 80.0, "height": 30.0 }
+            }),
+            json!({
+                "tag": "cr-toggle",
+                "role": "switch",
+                "name": "Dark mode",
+                "value": "true",
+                "bbox": { "x": 40.0, "y": 90.0, "width": 34.0, "height": 18.0 }
+            }),
+        ];
+        let mut truncated = false;
+        append_shadow_nodes(&mut nodes, &shadow_nodes, 10, 16_384, &mut truncated);
+        assert!(!truncated);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[1]["ref_id"], "#2");
+        assert_eq!(nodes[1]["role"], "switch");
+        assert_eq!(nodes[1]["name"], "Dark mode");
+        assert_eq!(nodes[1]["shadow"], true);
     }
 }

@@ -188,8 +188,10 @@ fn normalize_pyautogui_key(key: &str) -> CuResult<String> {
         "alt_r" | "ralt" | "option_r" => "altright",
         "meta" | "super" | "super_l" | "meta_l" | "cmd" | "windows" => "win",
         "super_r" | "meta_r" => "winright",
-        "page_up" => "pageup",
-        "page_down" => "pagedown",
+        "return" => "enter",
+        "escape" => "esc",
+        "page_up" | "prior" => "pageup",
+        "page_down" | "next" => "pagedown",
         "caps_lock" => "capslock",
         "num_lock" => "numlock",
         "scroll_lock" => "scrolllock",
@@ -639,6 +641,13 @@ mod tests {
 
     #[test]
     fn normalizes_pyautogui_keys_and_builds_atomic_scripts() {
+        assert_eq!(normalize_pyautogui_key("Right").unwrap(), "right");
+        assert_eq!(normalize_pyautogui_key("Return").unwrap(), "enter");
+        assert_eq!(normalize_pyautogui_key("Escape").unwrap(), "esc");
+        assert_eq!(normalize_pyautogui_key("Page_Up").unwrap(), "pageup");
+        assert_eq!(normalize_pyautogui_key("Prior").unwrap(), "pageup");
+        assert_eq!(normalize_pyautogui_key("Next").unwrap(), "pagedown");
+        assert_eq!(normalize_pyautogui_key("Shift_L").unwrap(), "shift");
         assert_eq!(normalize_pyautogui_key("Control_L").unwrap(), "ctrl");
         assert_eq!(normalize_pyautogui_key("Shift_R").unwrap(), "shiftright");
         assert_eq!(normalize_pyautogui_key("Meta").unwrap(), "win");
