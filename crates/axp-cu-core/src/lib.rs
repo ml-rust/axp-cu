@@ -19,7 +19,10 @@ pub mod coherence;
 pub mod coords;
 pub mod error;
 pub mod frame_delta;
+pub mod launcher;
+pub mod media_encode;
 pub mod plugin;
+pub mod settle;
 pub mod traits;
 pub mod types;
 
@@ -42,10 +45,15 @@ pub use frame_delta::{
     LUMA_GRID_WIDTH, LumaGrid, PixelFormat, compute_frame_delta, convert_and_hash_rgb8,
     convert_to_rgb8, hash_frame,
 };
+pub use launcher::{open_target, validate_open_target};
+pub use media_encode::{
+    EncodedImage, capture_jpeg, encode_image_bytes_to_jpeg, encode_resized_jpeg,
+};
 pub use plugin::{CuPlugin, PluginCapabilitySpec, PluginMetadata, PluginRegistry};
+pub use settle::{SettleOptions, SettleOutcome, wait_for_frame_settle};
 pub use traits::{A11yReader, BoxFuture, InputInjector, ScreenCapture, ShellExecutor};
 pub use types::{
     A11yNode, A11ySnapshot, ClickButton, CoordSpace, CursorShape, CursorState, DisplayGeometry,
     ExecResult, InputCoordSpace, InputState, RawFrame, Rect, Screenshot, StaleMode, TypeMode,
-    VisualDiff, WindowInfo,
+    VisualDiff, WindowInfo, parse_image_dimensions,
 };

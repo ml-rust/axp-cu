@@ -1716,6 +1716,8 @@ mod tests {
                 Ok(Screenshot {
                     mime_type: "image/png".to_string(),
                     bytes,
+                    width: None,
+                    height: None,
                 })
             })
         }
@@ -2049,6 +2051,8 @@ mod tests {
                     Ok(Screenshot {
                         mime_type: "image/png".to_string(),
                         bytes,
+                        width: None,
+                        height: None,
                     })
                 })
             }

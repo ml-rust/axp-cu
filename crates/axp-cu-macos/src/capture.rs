@@ -80,9 +80,12 @@ async fn capture_screen_macos() -> CuResult<Screenshot> {
         ))
     })?;
 
+    let dims = axp_cu_core::parse_image_dimensions(&bytes);
     Ok(Screenshot {
         mime_type: "image/png".to_string(),
         bytes,
+        width: dims.map(|d| d.0),
+        height: dims.map(|d| d.1),
     })
 }
 
@@ -98,6 +101,8 @@ pub(crate) fn encode_raw_frame_png(frame: &RawFrame) -> CuResult<Screenshot> {
     Ok(Screenshot {
         mime_type: "image/png".to_string(),
         bytes: png_bytes,
+        width: Some(frame.width),
+        height: Some(frame.height),
     })
 }
 

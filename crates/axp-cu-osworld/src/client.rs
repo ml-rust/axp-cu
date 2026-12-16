@@ -384,9 +384,12 @@ impl ScreenCapture for OsWorldBackend {
     fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
         Box::pin(async move {
             let bytes = get_screenshot(&self.client, &self.vm_url).await?;
+            let dims = axp_cu_core::parse_image_dimensions(&bytes);
             Ok(Screenshot {
                 mime_type: "image/png".to_string(),
                 bytes,
+                width: dims.map(|d| d.0),
+                height: dims.map(|d| d.1),
             })
         })
     }
@@ -734,6 +737,17 @@ impl A11yReader for OsWorldBackend {
             let xml = get_accessibility(&self.client, &self.vm_url).await?;
             Ok(prune_a11y_xml(&xml, DEFAULT_MAX_A11Y_BYTES))
         })
+    }
+}
+
+impl OsWorldBackend {
+    /// Validates `target` and launches it detached inside the OSWorld guest VM
+    /// via `nohup xdg-open ... >/dev/null 2>&1 &`.
+    pub async fn open_target(&self, target: &str) -> CuResult<ExecResult> {
+        let validated = axp_cu_core::validate_open_target(target)?;
+        let escaped = validated.replace('\'', "'\\''");
+        let cmd = format!("nohup xdg-open '{escaped}' >/dev/null 2>&1 &");
+        self.exec_shell(&cmd).await
     }
 }
 

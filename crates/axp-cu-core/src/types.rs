@@ -171,6 +171,80 @@ impl InputState {
 pub struct Screenshot {
     pub mime_type: String,
     pub bytes: Vec<u8>,
+    /// Image width in pixels, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    /// Image height in pixels, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+impl Screenshot {
+    /// Returns `(width, height)` in pixels.
+    ///
+    /// Uses `self.width` and `self.height` when both are `Some`, otherwise
+    /// parses the PNG IHDR or JPEG SOF0/SOF1/SOF2 header directly from
+    /// `self.bytes` without allocating or decoding pixels.
+    #[must_use]
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        if let (Some(w), Some(h)) = (self.width, self.height) {
+            return Some((w, h));
+        }
+        parse_image_dimensions(&self.bytes)
+    }
+}
+
+/// Parses `(width, height)` from a PNG IHDR or JPEG SOF0/SOF1/SOF2 header
+/// without allocating or decoding pixels.
+#[must_use]
+pub fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + 4-byte chunk len + 4-byte "IHDR" + 4-byte width + 4-byte height
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() >= 24 && bytes.get(..8) == Some(PNG_MAGIC.as_slice()) {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+
+    // JPEG: SOI (0xFF 0xD8) followed by markers
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut pos = 2;
+        while pos < bytes.len() {
+            if bytes[pos] != 0xFF {
+                pos += 1;
+                continue;
+            }
+            while pos < bytes.len() && bytes[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+            let marker = bytes[pos];
+            pos += 1;
+            if marker == 0x00 || marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if matches!(marker, 0x01 | 0xD0..=0xD8) {
+                continue;
+            }
+            if pos + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            if seg_len < 2 || pos + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(marker, 0xC0..=0xC2) && seg_len >= 7 {
+                let h = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]) as u32;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            pos += seg_len;
+        }
+    }
+
+    None
 }
 
 /// Coordinate space expected by a backend's input injector.
@@ -657,5 +731,40 @@ mod tests {
         assert!(state.held_buttons().is_empty());
         assert!(state.held_keys().is_empty());
         assert!(!state.has_held_modifiers());
+    }
+
+    #[test]
+    fn screenshot_dimensions_from_fields_and_headers() {
+        let with_fields = Screenshot {
+            mime_type: "image/png".into(),
+            bytes: vec![],
+            width: Some(1280),
+            height: Some(720),
+        };
+        assert_eq!(with_fields.dimensions(), Some((1280, 720)));
+
+        // Minimal PNG header (24 bytes): 1920x1080
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        png.extend_from_slice(&1920u32.to_be_bytes());
+        png.extend_from_slice(&1080u32.to_be_bytes());
+        let from_png = Screenshot {
+            mime_type: "image/png".into(),
+            bytes: png,
+            width: None,
+            height: None,
+        };
+        assert_eq!(from_png.dimensions(), Some((1920, 1080)));
+
+        // Minimal JPEG SOF0 header: 640x480
+        let jpeg = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, // SOF0, len=11, precision=8
+            0x01, 0xE0, // height = 480
+            0x02, 0x80, // width = 640
+            0x03, 0x01, 0x11, 0x00,
+        ];
+        assert_eq!(parse_image_dimensions(&jpeg), Some((640, 480)));
+        assert_eq!(parse_image_dimensions(b"not-an-image"), None);
     }
 }

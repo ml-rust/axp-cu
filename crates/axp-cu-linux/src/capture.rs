@@ -129,9 +129,12 @@ pub async fn capture_screen(session: DisplayServer) -> CuResult<Screenshot> {
 
         match tokio::time::timeout(CAPTURE_TIMEOUT, fut).await {
             Ok(Ok(output)) if output.status.success() && !output.stdout.is_empty() => {
+                let dims = axp_cu_core::parse_image_dimensions(&output.stdout);
                 return Ok(Screenshot {
                     mime_type: "image/png".to_string(),
                     bytes: output.stdout,
+                    width: dims.map(|d| d.0),
+                    height: dims.map(|d| d.1),
                 });
             }
             Ok(Ok(output)) => {
@@ -174,6 +177,8 @@ pub(crate) fn encode_raw_frame_png(frame: &RawFrame) -> CuResult<Screenshot> {
     Ok(Screenshot {
         mime_type: "image/png".to_string(),
         bytes: png_bytes,
+        width: Some(frame.width),
+        height: Some(frame.height),
     })
 }
 

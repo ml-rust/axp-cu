@@ -362,6 +362,8 @@ mod tests {
                 Ok(Screenshot {
                     mime_type: "image/png".into(),
                     bytes,
+                    width: None,
+                    height: None,
                 })
             })
         }

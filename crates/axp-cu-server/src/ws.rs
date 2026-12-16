@@ -512,6 +512,8 @@ mod tests {
                 Ok(Screenshot {
                     mime_type: "image/png".to_string(),
                     bytes: b"png".to_vec(),
+                    width: None,
+                    height: None,
                 })
             })
         }
