@@ -6,6 +6,27 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
+### Added
+
+- **Precision zoom-crop and observation.** Use `/media/crop` or `screen_crop` to fetch a lossless region crop with an optional 28 px coordinate ruler, `/media/history` for recent frame metadata, and `screen_observe` for active window, cursor position, and display geometry in one call.
+- **Post-action visual verification.** Pass `verify_visual: true` and `echo_crop: true` to `ui_click`, `ui_drag`, `ui_type`, `ui_key_press`, or `ui_hotkey` to confirm screen changes with dirty rectangles and a post-click verification crop. `ui_click` also supports `hover_ms` and `stale_mode` (`structural`, `strict`, or `off`) so animations do not trigger false stale-target aborts.
+- **Full mouse, keyboard, Unicode, and game input.** Added `ui_mouse_move`, `ui_mouse_down`, `ui_mouse_up`, `ui_drag`, `ui_key_press`, `ui_key_down`, `ui_key_up`, `ui_release_all`, and `ui_mouse_move_rel`, plus clipboard-backed Unicode typing and automatic key/button release on server shutdown.
+- **Model-agnostic visual grounders.** `axp-cu-reactive` now provides a pluggable `Grounder` trait with opt-in `remote` (OpenAI-compatible endpoint) and `onnx` (local ONNX model via `tract-onnx`) adapters.
+- **PowerPoint presentations.** The Office plugin can now read slides with `office_inspect_slides` and update text or formatting with `office_edit_slides` (`.pptx`).
+- **Voice plugin and H.264 streaming.** Enable `--features plugin-voice --plugin voice` for audio inspection, resampling, speech-to-text, text-to-speech, and voice-activity detection backed by `voxr`. Enable `--features video-h264` for H.264 video streaming at `/media/stream?codec=h264`.
+
+### Changed
+
+- **Browser Shadow DOM support.** `browser_dom_snapshot` and `browser_click` now traverse open Shadow DOM roots natively while redacting password attributes on custom elements.
+- **HiDPI and multi-monitor coordinates.** Separated physical and logical display geometry, added a PerMonitorV2 Windows manifest, and enabled signed multi-monitor coordinates and `coord_space: "image"` mapping.
+- **Minimum supported Rust version.** Raised MSRV to Rust 1.95 and updated `axp` protocol dependencies to `0.10`.
+
+### Fixed
+
+- **Cross-platform key handling and cache invalidation.** Normalized arrow, space, and punctuation key aliases across Windows and OSWorld, invalidated screenshot and accessibility caches after held mouse/key actions, and prevented `office_edit_slides` from closing unrelated LibreOffice windows.
+
 ## [0.3.1] - 2026-12-15
 
 ### Fixed
@@ -58,7 +79,8 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Desktop input.** The Windows, macOS, and Linux backends check input before passing it to platform tools.
 - **Protocol routes.** JPEG endpoints use `/media/*`. JSON-RPC commands use `/`.
 
-[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/ml-rust/axp-cu/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/ml-rust/axp-cu/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ml-rust/axp-cu/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ml-rust/axp-cu/compare/v0.1.0...v0.2.0
