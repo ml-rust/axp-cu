@@ -1,0 +1,803 @@
+//! Pure-Rust D-Bus AT-SPI2 accessibility tree reader for Linux.
+//!
+//! Pure role, state, bounds, and pruning helpers compile on all targets so unit
+//! tests run everywhere; the `zbus` D-Bus transport is gated on `target_os = "linux"`.
+
+use std::time::Duration;
+
+use axp_cu_core::{A11yNode, A11ySnapshot};
+
+use crate::a11y::{DEFAULT_MAX_A11Y_BYTES, DEFAULT_MAX_A11Y_NODES};
+
+/// Maximum AT-SPI2 traversal depth from the registry root.
+pub const MAX_DBUS_DEPTH: usize = 12;
+/// Maximum number of D-Bus accessible nodes visited per snapshot.
+pub const MAX_DBUS_VISITED_NODES: usize = 256;
+/// Overall wall-clock budget for connecting to and traversing AT-SPI2 over D-Bus.
+pub const DBUS_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// AT-SPI state bit: `ATSPI_STATE_DEFUNCT` (destroyed backing widget).
+pub const ATSPI_STATE_DEFUNCT: u32 = 6;
+/// AT-SPI state bit: `ATSPI_STATE_ICONIFIED` (minimized window/frame).
+pub const ATSPI_STATE_ICONIFIED: u32 = 15;
+/// AT-SPI state bit: `ATSPI_STATE_SENSITIVE` (reacts to user interaction; NOT a password flag).
+pub const ATSPI_STATE_SENSITIVE: u32 = 24;
+/// AT-SPI role enum: `ATSPI_ROLE_PASSWORD_TEXT`.
+pub const ATSPI_ROLE_PASSWORD_TEXT: u32 = 40;
+
+const MAX_TEXT_CHARS: usize = 80;
+const APPROX_NODE_OVERHEAD_BYTES: usize = 48;
+
+#[cfg(target_os = "linux")]
+const DBUS_CALL_TIMEOUT: Duration = Duration::from_millis(250);
+#[cfg(target_os = "linux")]
+const ATSPI_REGISTRY_BUS: &str = "org.a11y.atspi.Registry";
+#[cfg(target_os = "linux")]
+const ATSPI_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
+
+fn strip_ax_prefix_ci(s: &str) -> &str {
+    match s.get(..2) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("ax") => s.get(2..).unwrap_or(s),
+        _ => s,
+    }
+}
+
+/// Normalizes an AT-SPI role name (e.g. `"Push Button"` -> `"push-button"`).
+#[must_use]
+pub fn normalize_atspi_role(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for word in raw.split_whitespace() {
+        if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        for ch in word.chars() {
+            let mapped = if ch == '_' || ch == ' ' {
+                '-'
+            } else {
+                ch.to_ascii_lowercase()
+            };
+            if mapped == '-' {
+                if !out.is_empty() && !prev_dash {
+                    out.push('-');
+                    prev_dash = true;
+                }
+            } else {
+                out.push(mapped);
+                prev_dash = false;
+            }
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Returns `true` if `role` represents a password or secure text field that must never be read.
+#[must_use]
+pub fn is_password_role(role: &str) -> bool {
+    let normalized = normalize_atspi_role(role);
+    let stripped = strip_ax_prefix_ci(&normalized);
+    stripped == "password-text" || stripped == "securetextfield"
+}
+
+/// Returns `true` if `normalized_role` is an interactive or semantic UI element worth emitting.
+#[must_use]
+pub fn is_interesting_atspi_role(normalized_role: &str) -> bool {
+    matches!(
+        normalized_role,
+        "push-button"
+            | "push-button-menu"
+            | "button"
+            | "toggle-button"
+            | "check-box"
+            | "radio-button"
+            | "switch"
+            | "menu-item"
+            | "check-menu-item"
+            | "radio-menu-item"
+            | "text"
+            | "entry"
+            | "combo-box"
+            | "link"
+            | "page-tab"
+            | "tab"
+            | "list-item"
+            | "tree-item"
+            | "slider"
+            | "spin-button"
+            | "icon"
+            | "label"
+            | "heading"
+            | "frame"
+            | "dialog"
+    )
+}
+
+/// Maps a numeric `AtspiRole` enum ID (`org.a11y.atspi.Accessible.GetRole`) to a canonical role name.
+#[must_use]
+pub fn atspi_role_name_from_id(role_id: u32) -> &'static str {
+    match role_id {
+        7 => "check-box",
+        8 => "check-menu-item",
+        11 => "combo-box",
+        16 => "dialog",
+        23 => "frame",
+        26 => "icon",
+        29 => "label",
+        32 => "list-item",
+        35 => "menu-item",
+        37 => "page-tab",
+        40 => "password-text",
+        43 => "push-button",
+        44 => "radio-button",
+        45 => "radio-menu-item",
+        51 => "slider",
+        52 => "spin-button",
+        61 => "text",
+        62 => "toggle-button",
+        79 => "entry",
+        83 => "heading",
+        88 => "link",
+        91 => "tree-item",
+        129 => "push-button-menu",
+        130 => "switch",
+        _ => "",
+    }
+}
+
+/// Checks whether `state_bit` is set in the `org.a11y.atspi.Accessible.GetState` `au` bitmask.
+#[must_use]
+pub fn has_atspi_state(state_words: &[u32], state_bit: u32) -> bool {
+    let word_idx = (state_bit / 32) as usize;
+    let bit_idx = state_bit % 32;
+    state_words
+        .get(word_idx)
+        .is_some_and(|word| (word & (1u32 << bit_idx)) != 0)
+}
+
+/// Returns `true` if the node state indicates a defunct or minimized subtree that should be skipped.
+///
+/// Note: `ATSPI_STATE_SENSITIVE` (bit 24) indicates an interactive control (not greyed out) and
+/// is intentionally NOT treated as a password/secret indicator; AT-SPI2 encodes password fields
+/// via `ATSPI_ROLE_PASSWORD_TEXT` (`"password text"` / `"password-text"`).
+#[must_use]
+pub fn should_skip_atspi_state(state_words: &[u32]) -> bool {
+    has_atspi_state(state_words, ATSPI_STATE_DEFUNCT)
+        || has_atspi_state(state_words, ATSPI_STATE_ICONIFIED)
+}
+
+/// Returns `true` if screen extents `(x, y, w, h)` represent a non-empty on-screen rectangle.
+#[must_use]
+pub const fn is_valid_bounds(x: i32, y: i32, w: i32, h: i32) -> bool {
+    let _ = (x, y);
+    w > 0 && h > 0
+}
+
+/// Formats an `org.a11y.atspi.Value.CurrentValue` float into compact human-readable text.
+#[must_use]
+pub fn format_atspi_value(val: f64) -> String {
+    if !val.is_finite() {
+        return String::new();
+    }
+    if val.abs() < 1e-9 {
+        return "0".to_string();
+    }
+    if (val - val.round()).abs() < 1e-6 && val.abs() <= 9_007_199_254_740_992.0 {
+        return format!("{val:.0}");
+    }
+    let formatted = format!("{val:.4}");
+    formatted
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
+}
+
+/// Sanitizes an AT-SPI D-Bus address string.
+#[must_use]
+pub fn sanitize_bus_address(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Returns `true` when `(bus_name, object_path)` is a non-null AT-SPI2 object reference.
+#[must_use]
+pub fn is_valid_atspi_ref(bus_name: &str, path: &str) -> bool {
+    !bus_name.trim().is_empty() && path.starts_with('/') && path != "/org/a11y/atspi/null"
+}
+
+/// Converts raw AT-SPI node attributes into an [`A11yNode`], dropping secure/password fields
+/// (matching `axp-cu-linux/src/a11y.rs` password redaction rules), empty labels, and zero-area bounds.
+#[must_use]
+pub fn build_atspi_node(
+    role: &str,
+    name: &str,
+    text: &str,
+    bounds: (i32, i32, i32, i32),
+) -> Option<A11yNode> {
+    let normalized_role = normalize_atspi_role(role);
+    if normalized_role.is_empty()
+        || is_password_role(&normalized_role)
+        || !is_interesting_atspi_role(&normalized_role)
+    {
+        return None;
+    }
+
+    let (x, y, w, h) = bounds;
+    if !is_valid_bounds(x, y, w, h) {
+        return None;
+    }
+
+    let trimmed_name = name.trim();
+    let trimmed_text = text.trim();
+    if trimmed_name.is_empty() && trimmed_text.is_empty() {
+        return None;
+    }
+
+    let clipped_name: String = trimmed_name.chars().take(MAX_TEXT_CHARS).collect();
+    let clipped_text: String = if !trimmed_text.is_empty() && trimmed_text != trimmed_name {
+        trimmed_text.chars().take(MAX_TEXT_CHARS).collect()
+    } else {
+        String::new()
+    };
+
+    Some(A11yNode {
+        role: normalized_role,
+        name: clipped_name,
+        text: clipped_text,
+        x,
+        y,
+        w,
+        h,
+    })
+}
+
+/// Bounded accumulator for building a pruned [`A11ySnapshot`].
+#[derive(Debug)]
+pub struct SnapshotBuilder {
+    nodes: Vec<A11yNode>,
+    total_bytes: usize,
+    truncated: bool,
+    max_nodes: usize,
+    max_bytes: usize,
+}
+
+impl SnapshotBuilder {
+    /// Creates a new builder bounded by `max_nodes` and `max_bytes`.
+    #[must_use]
+    pub fn new(max_nodes: usize, max_bytes: usize) -> Self {
+        Self {
+            nodes: Vec::with_capacity(max_nodes.min(MAX_DBUS_VISITED_NODES)),
+            total_bytes: 0,
+            truncated: false,
+            max_nodes,
+            max_bytes,
+        }
+    }
+
+    /// Attempts to append `node`. Returns `false` and marks `truncated = true` if limits are exceeded.
+    pub fn push(&mut self, node: A11yNode) -> bool {
+        let approx_bytes =
+            node.role.len() + node.name.len() + node.text.len() + APPROX_NODE_OVERHEAD_BYTES;
+        if self.nodes.len() >= self.max_nodes
+            || self.total_bytes.saturating_add(approx_bytes) > self.max_bytes
+        {
+            self.truncated = true;
+            return false;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.nodes.push(node);
+        true
+    }
+
+    /// Consumes the builder and returns the resulting [`A11ySnapshot`].
+    #[must_use]
+    pub fn finish(self) -> A11ySnapshot {
+        A11ySnapshot {
+            nodes: self.nodes,
+            truncated: self.truncated,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_dbus {
+    use std::collections::{HashSet, VecDeque};
+
+    use axp_cu_core::{A11ySnapshot, CuError, CuResult};
+    use zbus::Connection;
+    use zbus::connection::Builder;
+    use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type};
+
+    use super::{
+        ATSPI_REGISTRY_BUS, ATSPI_ROOT_PATH, DBUS_CALL_TIMEOUT, DBUS_TOTAL_TIMEOUT, MAX_DBUS_DEPTH,
+        MAX_DBUS_VISITED_NODES, SnapshotBuilder, atspi_role_name_from_id, build_atspi_node,
+        format_atspi_value, is_password_role, is_valid_atspi_ref, is_valid_bounds,
+        normalize_atspi_role, sanitize_bus_address, should_skip_atspi_state,
+    };
+
+    fn remaining_call_deadline(overall: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        if now >= overall {
+            return None;
+        }
+        Some((now + DBUS_CALL_TIMEOUT).min(overall))
+    }
+
+    async fn dbus_call<B, R>(
+        conn: &Connection,
+        dest: &str,
+        path: &str,
+        iface: &str,
+        method: &str,
+        body: &B,
+        deadline: tokio::time::Instant,
+    ) -> Option<R>
+    where
+        B: serde::Serialize + DynamicType,
+        R: serde::de::DeserializeOwned + Type,
+    {
+        let call_deadline = remaining_call_deadline(deadline)?;
+        let msg = tokio::time::timeout_at(
+            call_deadline,
+            conn.call_method(Some(dest), path, Some(iface), method, body),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        msg.body().deserialize::<R>().ok()
+    }
+
+    async fn connect_atspi_bus(deadline: tokio::time::Instant) -> CuResult<Connection> {
+        let addr = if let Some(env_addr) = std::env::var("AT_SPI_BUS_ADDRESS")
+            .ok()
+            .and_then(|s| sanitize_bus_address(&s))
+        {
+            env_addr
+        } else {
+            let session = tokio::time::timeout_at(deadline, Connection::session())
+                .await
+                .map_err(|_| CuError::Backend("D-Bus session connect timed out".to_string()))?
+                .map_err(|e| CuError::Backend(format!("D-Bus session connect failed: {e}")))?;
+
+            let reply = tokio::time::timeout_at(
+                deadline,
+                session.call_method(
+                    Some("org.a11y.Bus"),
+                    "/org/a11y/bus",
+                    Some("org.a11y.Bus"),
+                    "GetAddress",
+                    &(),
+                ),
+            )
+            .await
+            .map_err(|_| CuError::Backend("org.a11y.Bus.GetAddress timed out".to_string()))?
+            .map_err(|e| CuError::Backend(format!("org.a11y.Bus.GetAddress failed: {e}")))?;
+
+            let raw_addr: String = reply
+                .body()
+                .deserialize()
+                .map_err(|e| CuError::Protocol(format!("invalid AT-SPI bus address reply: {e}")))?;
+
+            sanitize_bus_address(&raw_addr).ok_or_else(|| {
+                CuError::Backend("org.a11y.Bus.GetAddress returned empty address".to_string())
+            })?
+        };
+
+        let builder = Builder::address(addr.as_str())
+            .map_err(|e| CuError::Backend(format!("invalid AT-SPI D-Bus address: {e}")))?
+            .method_timeout(DBUS_CALL_TIMEOUT);
+
+        tokio::time::timeout_at(deadline, builder.build())
+            .await
+            .map_err(|_| CuError::Backend("AT-SPI D-Bus connect timed out".to_string()))?
+            .map_err(|e| CuError::Backend(format!("AT-SPI D-Bus connect failed: {e}")))
+    }
+
+    async fn fetch_role_name(
+        conn: &Connection,
+        dest: &str,
+        path: &str,
+        deadline: tokio::time::Instant,
+    ) -> Option<String> {
+        if let Some(role) = dbus_call::<_, String>(
+            conn,
+            dest,
+            path,
+            "org.a11y.atspi.Accessible",
+            "GetRoleName",
+            &(),
+            deadline,
+        )
+        .await
+        {
+            let normalized = normalize_atspi_role(&role);
+            if !normalized.is_empty() {
+                return Some(normalized);
+            }
+        }
+
+        if let Some(role_id) = dbus_call::<_, u32>(
+            conn,
+            dest,
+            path,
+            "org.a11y.atspi.Accessible",
+            "GetRole",
+            &(),
+            deadline,
+        )
+        .await
+        {
+            let mapped = atspi_role_name_from_id(role_id);
+            if !mapped.is_empty() {
+                return Some(mapped.to_string());
+            }
+        }
+
+        None
+    }
+
+    async fn fetch_string_prop(
+        conn: &Connection,
+        dest: &str,
+        path: &str,
+        iface: &str,
+        prop: &str,
+        deadline: tokio::time::Instant,
+    ) -> String {
+        let Some(val) = dbus_call::<_, OwnedValue>(
+            conn,
+            dest,
+            path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            &(iface, prop),
+            deadline,
+        )
+        .await
+        else {
+            return String::new();
+        };
+        String::try_from(val).unwrap_or_default()
+    }
+
+    async fn fetch_value_text(
+        conn: &Connection,
+        dest: &str,
+        path: &str,
+        deadline: tokio::time::Instant,
+    ) -> String {
+        let Some(val) = dbus_call::<_, OwnedValue>(
+            conn,
+            dest,
+            path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            &("org.a11y.atspi.Value", "CurrentValue"),
+            deadline,
+        )
+        .await
+        else {
+            return String::new();
+        };
+        f64::try_from(val)
+            .map(format_atspi_value)
+            .unwrap_or_default()
+    }
+
+    pub async fn read_a11y_dbus_with_limits(
+        max_nodes: usize,
+        max_bytes: usize,
+    ) -> CuResult<A11ySnapshot> {
+        let deadline = tokio::time::Instant::now() + DBUS_TOTAL_TIMEOUT;
+        let conn = connect_atspi_bus(deadline).await?;
+
+        let root_children_msg = tokio::time::timeout_at(
+            deadline,
+            conn.call_method(
+                Some(ATSPI_REGISTRY_BUS),
+                ATSPI_ROOT_PATH,
+                Some("org.a11y.atspi.Accessible"),
+                "GetChildren",
+                &(),
+            ),
+        )
+        .await
+        .map_err(|_| CuError::Backend("AT-SPI2 registry GetChildren timed out".to_string()))?
+        .map_err(|e| CuError::Backend(format!("AT-SPI2 registry GetChildren failed: {e}")))?;
+
+        let root_children: Vec<(String, OwnedObjectPath)> = root_children_msg
+            .body()
+            .deserialize()
+            .map_err(|e| CuError::Protocol(format!("invalid AT-SPI2 root children: {e}")))?;
+
+        let mut queue: VecDeque<(String, String, usize)> = VecDeque::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+
+        for (bus, path) in root_children {
+            let path_str = path.as_str().to_string();
+            if is_valid_atspi_ref(&bus, &path_str) && seen.insert((bus.clone(), path_str.clone())) {
+                queue.push_back((bus, path_str, 0));
+            }
+        }
+
+        let mut builder = SnapshotBuilder::new(max_nodes, max_bytes);
+        let mut visited: usize = 0;
+
+        while let Some((dest, path, depth)) = queue.pop_front() {
+            if visited >= MAX_DBUS_VISITED_NODES || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            if depth > MAX_DBUS_DEPTH {
+                continue;
+            }
+            visited += 1;
+
+            // SECURITY: Inspect role first; immediately skip password/secure nodes before
+            // querying Name, Text, Value, Extents, or Children.
+            let role = fetch_role_name(&conn, &dest, &path, deadline)
+                .await
+                .unwrap_or_default();
+            if is_password_role(&role) {
+                continue;
+            }
+
+            if let Some(state) = dbus_call::<_, Vec<u32>>(
+                &conn,
+                &dest,
+                &path,
+                "org.a11y.atspi.Accessible",
+                "GetState",
+                &(),
+                deadline,
+            )
+            .await
+                && should_skip_atspi_state(&state)
+            {
+                continue;
+            }
+
+            if !role.is_empty() && super::is_interesting_atspi_role(&role) {
+                let name = fetch_string_prop(
+                    &conn,
+                    &dest,
+                    &path,
+                    "org.a11y.atspi.Accessible",
+                    "Name",
+                    deadline,
+                )
+                .await;
+
+                if let Some(bounds) = dbus_call::<_, (i32, i32, i32, i32)>(
+                    &conn,
+                    &dest,
+                    &path,
+                    "org.a11y.atspi.Component",
+                    "GetExtents",
+                    &0u32,
+                    deadline,
+                )
+                .await
+                    && is_valid_bounds(bounds.0, bounds.1, bounds.2, bounds.3)
+                {
+                    let mut text = if role != "frame" && role != "dialog" {
+                        dbus_call::<_, String>(
+                            &conn,
+                            &dest,
+                            &path,
+                            "org.a11y.atspi.Text",
+                            "GetText",
+                            &(0i32, 256i32),
+                            deadline,
+                        )
+                        .await
+                        .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+
+                    if text.trim().is_empty() && matches!(role.as_str(), "slider" | "spin-button") {
+                        text = fetch_value_text(&conn, &dest, &path, deadline).await;
+                    }
+
+                    if let Some(node) = build_atspi_node(&role, &name, &text, bounds)
+                        && !builder.push(node)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if depth < MAX_DBUS_DEPTH
+                && visited + queue.len() < MAX_DBUS_VISITED_NODES
+                && let Some(children) = dbus_call::<_, Vec<(String, OwnedObjectPath)>>(
+                    &conn,
+                    &dest,
+                    &path,
+                    "org.a11y.atspi.Accessible",
+                    "GetChildren",
+                    &(),
+                    deadline,
+                )
+                .await
+            {
+                for (child_bus, child_path) in children {
+                    if visited + queue.len() >= MAX_DBUS_VISITED_NODES {
+                        break;
+                    }
+                    let child_path_str = child_path.as_str().to_string();
+                    if is_valid_atspi_ref(&child_bus, &child_path_str)
+                        && seen.insert((child_bus.clone(), child_path_str.clone()))
+                    {
+                        queue.push_back((child_bus, child_path_str, depth + 1));
+                    }
+                }
+            }
+        }
+
+        Ok(builder.finish())
+    }
+}
+
+/// Reads the live AT-SPI2 accessibility tree directly over D-Bus without Python/GI dependencies.
+#[cfg(target_os = "linux")]
+pub async fn read_a11y_dbus() -> axp_cu_core::CuResult<A11ySnapshot> {
+    linux_dbus::read_a11y_dbus_with_limits(DEFAULT_MAX_A11Y_NODES, DEFAULT_MAX_A11Y_BYTES).await
+}
+
+/// Reads the live AT-SPI2 accessibility tree over D-Bus (unavailable off Linux).
+#[cfg(not(target_os = "linux"))]
+pub async fn read_a11y_dbus() -> axp_cu_core::CuResult<A11ySnapshot> {
+    let _ = (DEFAULT_MAX_A11Y_NODES, DEFAULT_MAX_A11Y_BYTES);
+    Err(axp_cu_core::CuError::Backend(
+        "AT-SPI2 D-Bus reader is only supported on Linux".to_string(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_roles_consistently() {
+        assert_eq!(normalize_atspi_role("push button"), "push-button");
+        assert_eq!(normalize_atspi_role("  Push   Button "), "push-button");
+        assert_eq!(normalize_atspi_role("password_text"), "password-text");
+        assert_eq!(normalize_atspi_role("Password Text"), "password-text");
+        assert_eq!(normalize_atspi_role("check menu item"), "check-menu-item");
+        assert_eq!(normalize_atspi_role(""), "");
+    }
+
+    #[test]
+    fn detects_password_roles_case_insensitively() {
+        assert!(is_password_role("password text"));
+        assert!(is_password_role("password-text"));
+        assert!(is_password_role("password_text"));
+        assert!(is_password_role("Password Text"));
+        assert!(is_password_role("  PASSWORD   TEXT \t "));
+        assert!(is_password_role("AXSecureTextField"));
+        assert!(is_password_role("securetextfield"));
+
+        assert!(!is_password_role("text"));
+        assert!(!is_password_role("entry"));
+        assert!(!is_password_role("push-button"));
+    }
+
+    #[test]
+    fn build_atspi_node_strips_password_fields_and_validates_bounds() {
+        assert!(
+            build_atspi_node("password text", "Password", "hunter2", (10, 20, 200, 30)).is_none()
+        );
+        assert!(build_atspi_node("password-text", "PIN", "1234", (10, 20, 200, 30)).is_none());
+        assert!(build_atspi_node("Password Text", "Secret", "abc", (10, 20, 200, 30)).is_none());
+
+        assert!(build_atspi_node("push button", "Hidden", "", (0, 0, 0, 20)).is_none());
+        assert!(build_atspi_node("push button", "Neg", "", (0, 0, -10, 20)).is_none());
+        assert!(build_atspi_node("push button", "   ", "", (10, 20, 80, 30)).is_none());
+        assert!(build_atspi_node("panel", "Container", "", (0, 0, 500, 500)).is_none());
+
+        let btn = build_atspi_node("Push Button", "Submit", "Submit", (-100, 50, 90, 32))
+            .expect("valid negative-monitor button");
+        assert_eq!(btn.role, "push-button");
+        assert_eq!(btn.name, "Submit");
+        assert_eq!(btn.text, "");
+        assert_eq!((btn.x, btn.y, btn.w, btn.h), (-100, 50, 90, 32));
+
+        let entry = build_atspi_node("entry", "Search", "rust dbus", (10, 60, 200, 28))
+            .expect("valid entry");
+        assert_eq!(entry.role, "entry");
+        assert_eq!(entry.text, "rust dbus");
+    }
+
+    #[test]
+    fn checks_atspi_state_bits_without_misclassifying_sensitive() {
+        // ATSPI_STATE_SENSITIVE (bit 24) is normal interactivity, NOT defunct/iconified/password.
+        let interactive_states = [1u32 << ATSPI_STATE_SENSITIVE];
+        assert!(has_atspi_state(&interactive_states, ATSPI_STATE_SENSITIVE));
+        assert!(!should_skip_atspi_state(&interactive_states));
+
+        let defunct_states = [1u32 << ATSPI_STATE_DEFUNCT];
+        assert!(should_skip_atspi_state(&defunct_states));
+
+        let iconified_states = [1u32 << ATSPI_STATE_ICONIFIED];
+        assert!(should_skip_atspi_state(&iconified_states));
+
+        // Bit >= 32 lives in word[1]
+        let high_bit_states = [0u32, 1u32 << (43 - 32)];
+        assert!(has_atspi_state(&high_bit_states, 43));
+        assert!(!has_atspi_state(&high_bit_states, 42));
+    }
+
+    #[test]
+    fn maps_atspi_role_ids_including_password() {
+        assert_eq!(
+            atspi_role_name_from_id(ATSPI_ROLE_PASSWORD_TEXT),
+            "password-text"
+        );
+        assert!(is_password_role(atspi_role_name_from_id(
+            ATSPI_ROLE_PASSWORD_TEXT
+        )));
+        assert_eq!(atspi_role_name_from_id(43), "push-button");
+        assert_eq!(atspi_role_name_from_id(79), "entry");
+        assert_eq!(atspi_role_name_from_id(9999), "");
+    }
+
+    #[test]
+    fn formats_value_and_clips_long_text() {
+        assert_eq!(format_atspi_value(42.0), "42");
+        assert_eq!(format_atspi_value(-0.0), "0");
+        assert_eq!(format_atspi_value(0.75), "0.75");
+        assert_eq!(format_atspi_value(f64::NAN), "");
+        assert_eq!(format_atspi_value(f64::INFINITY), "");
+
+        let long_text = "x".repeat(120);
+        let node = build_atspi_node("text", "Body", &long_text, (0, 0, 100, 40)).unwrap();
+        assert_eq!(node.text.chars().count(), MAX_TEXT_CHARS);
+    }
+
+    #[test]
+    fn snapshot_builder_enforces_node_and_byte_budgets() {
+        let mut by_nodes = SnapshotBuilder::new(2, 10_000);
+        for i in 0..3 {
+            let n = build_atspi_node("push-button", &format!("B{i}"), "", (0, 0, 40, 20)).unwrap();
+            if !by_nodes.push(n) {
+                break;
+            }
+        }
+        let snap = by_nodes.finish();
+        assert!(snap.truncated);
+        assert_eq!(snap.nodes.len(), 2);
+
+        let mut by_bytes = SnapshotBuilder::new(100, 70);
+        for i in 0..5 {
+            let n =
+                build_atspi_node("push-button", &format!("Button{i}"), "", (0, 0, 40, 20)).unwrap();
+            if !by_bytes.push(n) {
+                break;
+            }
+        }
+        let snap_bytes = by_bytes.finish();
+        assert!(snap_bytes.truncated);
+        assert_eq!(snap_bytes.nodes.len(), 1);
+    }
+
+    #[test]
+    fn validates_bus_address_and_atspi_refs() {
+        assert_eq!(
+            sanitize_bus_address("  unix:path=/run/user/1000/at-spi/bus_0  ").as_deref(),
+            Some("unix:path=/run/user/1000/at-spi/bus_0")
+        );
+        assert!(sanitize_bus_address("   ").is_none());
+        assert!(sanitize_bus_address("unix:path=/tmp/a\0b").is_none());
+
+        assert!(is_valid_atspi_ref(":1.42", "/org/a11y/atspi/accessible/1"));
+        assert!(!is_valid_atspi_ref("", "/org/a11y/atspi/accessible/1"));
+        assert!(!is_valid_atspi_ref(":1.42", "/org/a11y/atspi/null"));
+        assert!(!is_valid_atspi_ref(":1.42", "relative/path"));
+    }
+}

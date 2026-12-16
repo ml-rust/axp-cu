@@ -24,22 +24,29 @@ pub fn build_ax_probe_jxa(max_nodes: usize) -> String {
                let subrole = '';\n\
                try {{ subrole = String(el.subrole() || ''); }} catch (e) {{}}\n\
                if (role === 'AXSecureTextField' || subrole === 'AXSecureTextField' || isSecureRole(role) || isSecureRole(subrole)) return;\n\
-               const name = String(el.name() || el.title() || '');\n\
-               const val = el.value();\n\
-               const text = (val === null || val === undefined) ? '' : String(val);\n\
-               const pos = el.position();\n\
-               const sz = el.size();\n\
-               if (pos && sz && pos.length >= 2 && sz.length >= 2) {{\n\
-                 out.push({{\n\
-                   role: role,\n\
-                   name: name,\n\
-                   text: text,\n\
-                   x: Math.round(pos[0]),\n\
-                   y: Math.round(pos[1]),\n\
-                   w: Math.round(sz[0]),\n\
-                   h: Math.round(sz[1])\n\
-                 }});\n\
-               }}\n\
+               try {{\n\
+                 let name = '';\n\
+                 try {{ name = String(el.name() || ''); }} catch (e) {{}}\n\
+                 if (!name) {{ try {{ name = String(el.title() || ''); }} catch (e) {{}} }}\n\
+                 let text = '';\n\
+                 try {{\n\
+                   const val = el.value();\n\
+                   text = (val === null || val === undefined) ? '' : String(val);\n\
+                 }} catch (e) {{}}\n\
+                 const pos = el.position();\n\
+                 const sz = el.size();\n\
+                 if (pos && sz && pos.length >= 2 && sz.length >= 2) {{\n\
+                   out.push({{\n\
+                     role: role,\n\
+                     name: name,\n\
+                     text: text,\n\
+                     x: Math.round(pos[0]),\n\
+                     y: Math.round(pos[1]),\n\
+                     w: Math.round(sz[0]),\n\
+                     h: Math.round(sz[1])\n\
+                   }});\n\
+                 }}\n\
+               }} catch (e) {{}}\n\
                const children = el.uiElements();\n\
                for (let i = 0; i < children.length && out.length < {max_nodes}; i++) {{\n\
                  walk(children[i], depth + 1);\n\
@@ -377,6 +384,20 @@ mod tests {
         assert!(secure_guard_pos < name_pos);
         assert!(secure_guard_pos < value_pos);
         assert!(secure_guard_pos < children_pos);
+    }
+
+    #[test]
+    fn probe_script_isolates_attribute_errors_from_child_traversal() {
+        let script = build_ax_probe_jxa(120);
+        let value_pos = script.find("el.value()").expect("probe reads value");
+        let children_pos = script
+            .find("el.uiElements()")
+            .expect("probe reads children");
+        let between = &script[value_pos..children_pos];
+        assert!(
+            between.contains("catch"),
+            "attribute read errors must not abort child traversal"
+        );
     }
 
     #[test]

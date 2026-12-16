@@ -4,6 +4,7 @@
 //! AT-SPI accessibility tree reading, and shell execution on Linux desktops.
 
 pub mod a11y;
+pub mod a11y_dbus;
 pub mod backend;
 pub mod capture;
 pub mod input;
