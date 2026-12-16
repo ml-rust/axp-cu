@@ -6,6 +6,19 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-16
+
+### Added
+
+- **Bidirectional WebSocket session channel.** Connect to `GET /ws/session` with `Authorization: Bearer <token>` and `X-Axp-Session-Id` headers to stream live screen frames and accessibility deltas while sending capability calls over a single socket. Enforces same-origin/loopback CSWSH checks, rejects URL token parameters, caps per-socket concurrency, and releases held inputs automatically on disconnect.
+- **Compact line-formatted accessibility.** Append `?format=lines` to `desktop://a11y/compact` or `desktop://a11y/delta?since=<seq>` for compact, one-node-per-line output that cuts accessibility prompt tokens dramatically while keeping default JSON responses backwards-compatible.
+- **Window-relative coordinates and multi-waypoint drags.** Use `coord_space: "window_norm"` (`[0..1000]` relative to the active window) across pointer tools, draw polylines and strokes with `ui_drag_path`, and request `diff_crop: true` alongside `verify_visual: true` for a 1:1 lossless crop of the changed screen region.
+
+### Fixed
+
+- **Backend forwarding and cross-platform parity.** Forwarded all extended pointer, keyboard, cursor, and active-window methods through the unified server backend, preferred focused windows on macOS and Windows, added `active_window()` and single-RTT atomic `mouse_drag_path` to OSWorld, and replaced blocking sleep in default `mouse_drag_path` with async sleep.
+- **Non-zero monitor origin crops and escaping.** Fixed `diff_crop` on displays with non-zero physical origins and properly escaped backslashes and roles in line-formatted accessibility output.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added
@@ -79,7 +92,8 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Desktop input.** The Windows, macOS, and Linux backends check input before passing it to platform tools.
 - **Protocol routes.** JPEG endpoints use `/media/*`. JSON-RPC commands use `/`.
 
-[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/ml-rust/axp-cu/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ml-rust/axp-cu/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/ml-rust/axp-cu/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ml-rust/axp-cu/compare/v0.2.0...v0.3.0
