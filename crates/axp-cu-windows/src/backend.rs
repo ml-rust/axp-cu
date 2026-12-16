@@ -371,7 +371,8 @@ impl ScreenCapture for WindowsBackend {
             #[cfg(target_os = "windows")]
             {
                 let enigo_slot = Arc::clone(&self.enigo);
-                let sc_fut = tokio::task::spawn_blocking(xcap::Monitor::all);
+                let sc_fut =
+                    tokio::task::spawn_blocking(|| xcap::Monitor::all().map(|ms| ms.len()));
                 let a11y_fut = shell::run_powershell(
                     "Add-Type -AssemblyName UIAutomationClient; [void][System.Windows.Automation.AutomationElement]::RootElement",
                     2,
@@ -383,9 +384,8 @@ impl ScreenCapture for WindowsBackend {
                 let (sc_res, a11y_res, inp_res) = tokio::join!(sc_fut, a11y_fut, inp_fut);
 
                 let screen_capture = match sc_res {
-                    Ok(Ok(monitors)) if !monitors.is_empty() => PermissionCheck::granted(format!(
-                        "{} Windows display(s) available via xcap",
-                        monitors.len()
+                    Ok(Ok(count)) if count > 0 => PermissionCheck::granted(format!(
+                        "{count} Windows display(s) available via xcap"
                     )),
                     Ok(Ok(_)) => PermissionCheck::unavailable(
                         "no Windows monitors reported by xcap",
@@ -444,6 +444,26 @@ impl ScreenCapture for WindowsBackend {
                     input_injection,
                     ready,
                 })
+            }
+        })
+    }
+
+    fn is_escape_pressed(&self) -> BoxFuture<'_, CuResult<Option<bool>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "windows")]
+            {
+                let pressed = tokio::task::spawn_blocking(|| {
+                    use device_query::{DeviceQuery, DeviceState, Keycode};
+                    let state = DeviceState::new();
+                    state.get_keys().contains(&Keycode::Escape)
+                })
+                .await
+                .map_err(|err| CuError::Backend(format!("escape key probe task failed: {err}")))?;
+                Ok(Some(pressed))
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Ok(None)
             }
         })
     }

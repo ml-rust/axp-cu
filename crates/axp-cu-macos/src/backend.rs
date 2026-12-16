@@ -314,6 +314,9 @@ impl Drop for ProbeFileGuard {
 
 #[cfg(target_os = "macos")]
 async fn probe_macos_accessibility() -> PermissionCheck {
+    if macos_accessibility_client::accessibility::application_is_trusted() {
+        return PermissionCheck::granted("macOS Accessibility trusted (AXIsProcessTrusted)");
+    }
     let fut = tokio::process::Command::new("osascript")
         .args([
             "-e",
@@ -596,6 +599,26 @@ impl ScreenCapture for MacOsBackend {
                     input_injection,
                     ready,
                 })
+            }
+        })
+    }
+
+    fn is_escape_pressed(&self) -> BoxFuture<'_, CuResult<Option<bool>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                let pressed = tokio::task::spawn_blocking(|| {
+                    use device_query::{DeviceQuery, DeviceState, Keycode};
+                    let state = DeviceState::new();
+                    state.get_keys().contains(&Keycode::Escape)
+                })
+                .await
+                .map_err(|err| CuError::Backend(format!("escape key probe task failed: {err}")))?;
+                Ok(Some(pressed))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Ok(None)
             }
         })
     }

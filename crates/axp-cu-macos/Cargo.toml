@@ -20,7 +20,10 @@ tokio = { workspace = true, features = ["io-util", "process", "sync", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = { version = "0.24", features = ["highsierra"] }
+device_query = "4"
+macos-accessibility-client = "0.0.2"
 xcap = "0.8"
+
 
 [lints]
 workspace = true
