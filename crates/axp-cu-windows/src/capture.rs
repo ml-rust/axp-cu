@@ -15,6 +15,8 @@ const CAPTURE_TIMEOUT_SECS: u64 = 15;
 #[must_use]
 pub fn build_capture_ps() -> &'static str {
     concat!(
+        "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AxpDpi { [DllImport(\"user32.dll\")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value); }' -ErrorAction SilentlyContinue | Out-Null\n",
+        "try { [void][AxpDpi]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch {}\n",
         "Add-Type -AssemblyName System.Windows.Forms\n",
         "Add-Type -AssemblyName System.Drawing\n",
         "$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen\n",

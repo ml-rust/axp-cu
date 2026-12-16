@@ -44,5 +44,8 @@ tokio = { workspace = true }
 [dev-dependencies]
 async-trait = { workspace = true }
 
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
 [lints]
 workspace = true

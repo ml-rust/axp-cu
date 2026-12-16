@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use crate::shell::WINDOWS_ONLY_ERROR;
 
 const MAX_SCREEN_COORD: i32 = 32_767;
+const PS_DPI_PREAMBLE: &str = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class AxpDpi { [DllImport(\"user32.dll\")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value); }' -ErrorAction SilentlyContinue | Out-Null\ntry { [void][AxpDpi]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch {}\n";
 pub(crate) const MAX_SCROLL_CLICKS: u32 = 1_000;
 const WHEEL_DELTA: i32 = 120;
 
@@ -28,9 +29,9 @@ const USER32_MOUSE_PREAMBLE: &str = concat!(
 );
 
 pub(crate) fn validate_coords(x: i32, y: i32) -> CuResult<()> {
-    if !(0..=MAX_SCREEN_COORD).contains(&x) || !(0..=MAX_SCREEN_COORD).contains(&y) {
+    if !(-32_768..=MAX_SCREEN_COORD).contains(&x) || !(-32_768..=MAX_SCREEN_COORD).contains(&y) {
         return Err(CuError::InvalidInput(format!(
-            "coordinates ({x}, {y}) out of range [0, {MAX_SCREEN_COORD}]"
+            "coordinates ({x}, {y}) out of range [-32768, {MAX_SCREEN_COORD}]"
         )));
     }
     Ok(())
@@ -124,14 +125,15 @@ pub fn build_type_ps(text: &str, press_enter: bool) -> String {
     {
         let b64 = STANDARD.encode(payload.as_bytes());
         return format!(
-            "Add-Type -AssemblyName System.Windows.Forms\n\
+            "{PS_DPI_PREAMBLE}\
+             Add-Type -AssemblyName System.Windows.Forms\n\
              $payload = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'))\n\
              [System.Windows.Forms.SendKeys]::SendWait($payload)\n"
         );
     }
     let ps_literal = escape_ps_single_quoted(&payload);
     format!(
-        "Add-Type -AssemblyName System.Windows.Forms\n[System.Windows.Forms.SendKeys]::SendWait('{ps_literal}')\n"
+        "{PS_DPI_PREAMBLE}Add-Type -AssemblyName System.Windows.Forms\n[System.Windows.Forms.SendKeys]::SendWait('{ps_literal}')\n"
     )
 }
 
@@ -272,7 +274,7 @@ pub fn build_hotkey_ps(keys: &[String]) -> CuResult<String> {
 
     let ps_literal = escape_ps_single_quoted(&combo);
     Ok(format!(
-        "Add-Type -AssemblyName System.Windows.Forms\n[System.Windows.Forms.SendKeys]::SendWait('{ps_literal}')\n"
+        "{PS_DPI_PREAMBLE}Add-Type -AssemblyName System.Windows.Forms\n[System.Windows.Forms.SendKeys]::SendWait('{ps_literal}')\n"
     ))
 }
 

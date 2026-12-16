@@ -172,9 +172,9 @@ fn is_valid_pyautogui_key(key: &str) -> bool {
 }
 
 fn validate_coords(x: i32, y: i32) -> CuResult<()> {
-    if !(0..=MAX_SCREEN_COORD).contains(&x) || !(0..=MAX_SCREEN_COORD).contains(&y) {
+    if !(-32_768..=MAX_SCREEN_COORD).contains(&x) || !(-32_768..=MAX_SCREEN_COORD).contains(&y) {
         return Err(CuError::InvalidInput(format!(
-            "coordinates ({x}, {y}) out of range [0, {MAX_SCREEN_COORD}]"
+            "coordinates ({x}, {y}) out of range [-32768, {MAX_SCREEN_COORD}]"
         )));
     }
     Ok(())

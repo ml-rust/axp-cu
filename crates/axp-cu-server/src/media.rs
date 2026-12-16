@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axp_cu_core::{
-    CuError, CuResult, DEFAULT_LUMA_THRESHOLD, DirtyRect, DisplayGeometry, FrameDeltaConfig,
-    LumaGrid, PixelFormat, ScreenCapture, compute_frame_delta, convert_to_rgb8, hash_frame,
+    CoordSpace, CuError, CuResult, DEFAULT_LUMA_THRESHOLD, DirtyRect, DisplayGeometry,
+    FrameDeltaConfig, LumaGrid, PixelFormat, ScreenCapture, compute_frame_delta,
+    convert_and_hash_rgb8, hash_frame,
 };
 use axum::Json;
 use axum::Router;
@@ -14,10 +15,13 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use base64::Engine as _;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ExtendedColorType, ImageBuffer, ImageFormat, Rgb};
 use serde::{Deserialize, Serialize};
+
+use crate::crop::{CropError, CropFormat, CropRequest, crop_frame};
 
 const DEFAULT_JPEG_QUALITY: u8 = 75;
 const DEFAULT_MAX_WIDTH: u32 = 1280;
@@ -25,7 +29,13 @@ const MIN_WIDTH: u32 = 64;
 const MAX_WIDTH: u32 = 3840;
 const DEFAULT_STREAM_FPS: u8 = 10;
 const MAX_STREAM_FPS: u8 = 30;
-const MAX_HISTORY: usize = 16;
+const MAX_HISTORY_BYTES: usize = 128 * 1024 * 1024;
+const MIN_HISTORY_FRAMES: usize = 2;
+const MAX_FRAME_META: usize = 64;
+const MAX_DOWNSCALED_HISTORY: usize = 8;
+const DOWNSCALED_MAX_WIDTH: u32 = 960;
+const MAX_ENCODED_JPEG_CACHE: usize = 4;
+const MAX_PNG_BURST_FRAMES: usize = 3;
 
 #[derive(Debug, Deserialize)]
 struct ScreenQuery {
@@ -48,6 +58,30 @@ struct StreamQuery {
     dedup: Option<u8>,
 }
 
+#[derive(Debug, Deserialize)]
+struct CropQuery {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    coord_space: Option<String>,
+    image_width: Option<u32>,
+    image_height: Option<u32>,
+    seq: Option<u64>,
+    allow_recapture: Option<u8>,
+    grid: Option<u8>,
+    format: Option<String>,
+    q: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryQuery {
+    n: Option<usize>,
+    stride_ms: Option<u64>,
+    q: Option<u8>,
+    max_w: Option<u32>,
+}
+
 /// Cached decoded screen frame with sequence number and FNV-1a pixel hash.
 #[derive(Debug, Clone)]
 pub struct CachedFrame {
@@ -65,12 +99,45 @@ pub struct CachedFrame {
     pub luma: Arc<LumaGrid>,
     /// Optional logical display geometry associated with this capture.
     pub display: Option<DisplayGeometry>,
+    /// Monotonic capture timestamp.
+    #[allow(dead_code)] // Used by Phase B verify_visual pre-frame age check.
+    pub captured_at: Instant,
+    /// Wall-clock Unix epoch timestamp in milliseconds.
+    pub timestamp_ms: u64,
+    /// Cache invalidation generation satisfied by this capture.
+    pub captured_gen: u64,
+}
+
+/// Lightweight per-frame metadata retained in a 64-entry ring even after full-res eviction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameMeta {
+    pub seq: u64,
+    pub captured_at: Instant,
+    pub timestamp_ms: u64,
+    pub full_w: u32,
+    pub full_h: u32,
+    pub display: Option<DisplayGeometry>,
+    pub last_served_dims: Option<(u32, u32)>,
+}
+
+/// Downscaled `Rgb8` frame retained in the 8-slot history ring.
+#[derive(Debug, Clone)]
+pub struct DownscaledFrame {
+    pub seq: u64,
+    pub captured_at: Instant,
+    pub timestamp_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Arc<Vec<u8>>,
 }
 
 struct CacheState {
     next_seq: u64,
     captured_gen: u64,
     history: VecDeque<CachedFrame>,
+    history_bytes: usize,
+    frame_meta: VecDeque<FrameMeta>,
+    downscaled_history: VecDeque<DownscaledFrame>,
 }
 
 enum RawRefreshOutcome {
@@ -82,10 +149,30 @@ enum RawRefreshOutcome {
         hash: u64,
         luma: LumaGrid,
         display: Option<DisplayGeometry>,
+        downscaled: (u32, u32, Vec<u8>),
     },
 }
 
 type EncodedJpegEntry = ((u64, u8, u32), Arc<Vec<u8>>);
+
+fn now_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn downscale_rgb_nearest(rgb: &[u8], width: u32, height: u32, max_w: u32) -> (u32, u32, Vec<u8>) {
+    if max_w == 0 || width <= max_w || width == 0 || height == 0 {
+        return (width, height, rgb.to_vec());
+    }
+    let Some(view) = ImageBuffer::<Rgb<u8>, &[u8]>::from_raw(width, height, rgb) else {
+        return (width, height, rgb.to_vec());
+    };
+    let (new_w, new_h) = resized_dimensions(width, height, max_w);
+    let resized = image::imageops::resize(&view, new_w, new_h, FilterType::Nearest);
+    (new_w, new_h, resized.into_raw())
+}
 
 /// Single-flight screen cache with bounded history and proactive invalidation.
 pub struct MediaCache<B> {
@@ -93,7 +180,8 @@ pub struct MediaCache<B> {
     refresh_lock: tokio::sync::Mutex<()>,
     state: RwLock<CacheState>,
     invalidation_gen: AtomicU64,
-    encoded_jpeg: RwLock<Option<EncodedJpegEntry>>,
+    encoded_jpeg: Mutex<VecDeque<EncodedJpegEntry>>,
+    supports_raw: AtomicBool,
 }
 
 impl<B> MediaCache<B> {
@@ -106,15 +194,19 @@ impl<B> MediaCache<B> {
             state: RwLock::new(CacheState {
                 next_seq: 1,
                 captured_gen: 0,
-                history: VecDeque::with_capacity(MAX_HISTORY),
+                history: VecDeque::with_capacity(MIN_HISTORY_FRAMES),
+                history_bytes: 0,
+                frame_meta: VecDeque::with_capacity(MAX_FRAME_META),
+                downscaled_history: VecDeque::with_capacity(MAX_DOWNSCALED_HISTORY),
             }),
             invalidation_gen: AtomicU64::new(1),
-            encoded_jpeg: RwLock::new(None),
+            encoded_jpeg: Mutex::new(VecDeque::with_capacity(MAX_ENCODED_JPEG_CACHE)),
+            supports_raw: AtomicBool::new(true),
         }
     }
 
     /// Returns the JPEG-encoded bytes for `(frame.seq, q, max_w)`, reusing the
-    /// cached buffer on hit or encoding on a blocking worker thread on miss.
+    /// 4-entry LRU cache on hit or encoding on a blocking worker thread on miss.
     pub async fn get_encoded_jpeg(
         &self,
         frame: &CachedFrame,
@@ -123,11 +215,13 @@ impl<B> MediaCache<B> {
     ) -> Result<Arc<Vec<u8>>, String> {
         let key = (frame.seq, q, max_w);
         {
-            let guard = self.encoded_jpeg.read().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_key, bytes)) = guard.as_ref()
-                && *cached_key == key
+            let mut guard = self.encoded_jpeg.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.iter().position(|(cached_key, _)| *cached_key == key)
+                && let Some(entry) = guard.remove(pos)
             {
-                return Ok(Arc::clone(bytes));
+                let arc = Arc::clone(&entry.1);
+                guard.push_back(entry);
+                return Ok(arc);
             }
         }
 
@@ -142,10 +236,48 @@ impl<B> MediaCache<B> {
 
         let arc = Arc::new(encoded);
         {
-            let mut guard = self.encoded_jpeg.write().unwrap_or_else(|e| e.into_inner());
-            *guard = Some((key, Arc::clone(&arc)));
+            let mut guard = self.encoded_jpeg.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.iter().position(|(cached_key, _)| *cached_key == key) {
+                guard.remove(pos);
+            } else if guard.len() >= MAX_ENCODED_JPEG_CACHE {
+                guard.pop_front();
+            }
+            guard.push_back((key, Arc::clone(&arc)));
         }
         Ok(arc)
+    }
+
+    /// Records the last served image dimensions for `seq` (called only by `/media/screen.jpg`
+    /// and `screen_observe`, never `/media/stream`).
+    pub fn record_served_dims(&self, seq: u64, w: u32, h: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(meta) = state.frame_meta.iter_mut().rfind(|m| m.seq == seq) {
+            meta.last_served_dims = Some((w, h));
+        }
+    }
+
+    /// Looks up lightweight metadata for `seq` in the 64-entry ring.
+    #[must_use]
+    pub fn frame_meta_by_seq(&self, seq: u64) -> Option<FrameMeta> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state.frame_meta.iter().rfind(|m| m.seq == seq).cloned()
+    }
+
+    /// Returns up to `n` most recent downscaled history frames (oldest to newest).
+    #[must_use]
+    pub fn recent_downscaled(&self, n: usize) -> Vec<DownscaledFrame> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let len = state.downscaled_history.len();
+        let skip = len.saturating_sub(n);
+        state
+            .downscaled_history
+            .iter()
+            .skip(skip)
+            .cloned()
+            .collect()
     }
 
     /// Returns the most recently cached frame, if any.
@@ -174,9 +306,17 @@ impl<B> MediaCache<B> {
             .cloned()
     }
 
-    /// Returns `true` if the pixel region around `(x, y)` with radius `half_box`
+    /// Returns `true` if `frame` still satisfies the current cache invalidation generation.
+    #[allow(dead_code)] // Used by Phase B verify_visual pre-frame freshness guard.
+    #[must_use]
+    pub fn is_frame_fresh(&self, frame: &CachedFrame) -> bool {
+        frame.captured_gen >= self.invalidation_gen.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if the pixel region around logical `(x, y)` with radius `half_box`
     /// has changed since `frame_seq`, or if `frame_seq` is unavailable or `(x, y)`
     /// is out of bounds.
+    #[cfg(test)]
     #[must_use]
     pub fn is_region_stale(&self, frame_seq: u64, x: i32, y: i32, half_box: u32) -> bool {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
@@ -192,100 +332,151 @@ impl<B> MediaCache<B> {
         if reference.width != current.width || reference.height != current.height {
             return true;
         }
-        let (ux, uy, scaled_half_box) = match current.display {
-            Some(d) if d.width_pt > 0 && d.height_pt > 0 => {
-                let scale_x = f64::from(current.width) / f64::from(d.width_pt);
-                let scale_y = f64::from(current.height) / f64::from(d.height_pt);
-                let local_x = i64::from(x) - i64::from(d.origin_x);
-                let local_y = i64::from(y) - i64::from(d.origin_y);
-                if local_x < 0 || local_y < 0 {
-                    return true;
-                }
-                let px = ((local_x as f64) * scale_x).round();
-                let py = ((local_y as f64) * scale_y).round();
-                if !px.is_finite()
-                    || !py.is_finite()
-                    || px < 0.0
-                    || py < 0.0
-                    || px >= f64::from(current.width)
-                    || py >= f64::from(current.height)
-                {
-                    return true;
-                }
-                let box_scale = scale_x.max(scale_y).max(1.0).ceil();
-                let scaled_box =
-                    (f64::from(half_box) * box_scale).clamp(0.0, f64::from(u32::MAX)) as u32;
-                (px as u32, py as u32, scaled_box)
-            }
-            _ => {
-                if x < 0 || y < 0 {
-                    return true;
-                }
-                let ux = x as u32;
-                let uy = y as u32;
-                if ux >= current.width || uy >= current.height {
-                    return true;
-                }
-                (ux, uy, half_box)
-            }
+        let display = current
+            .display
+            .unwrap_or_else(|| DisplayGeometry::from_dimensions(current.width, current.height));
+        let Some((ux, uy)) = display.to_frame_pixel(
+            f64::from(x),
+            f64::from(y),
+            CoordSpace::Logical,
+            current.width,
+            current.height,
+            None,
+        ) else {
+            return true;
+        };
+        let scaled_half_box =
+            scaled_half_box_for_display(&display, current.width, current.height, half_box);
+        if reference.seq == current.seq {
+            return false;
+        }
+        region_differs(reference, current, ux, uy, scaled_half_box)
+    }
+
+    /// Resolves `(x, y)` in `space` directly to frame pixels via `DisplayGeometry::to_frame_pixel`.
+    /// Returns `false` when `(x, y)` lies outside the captured display bounds (e.g. on an
+    /// uncaptured secondary monitor) so multi-monitor targets do not false-fail `stale_target`.
+    #[must_use]
+    pub fn is_region_stale_in_space(
+        &self,
+        frame_seq: u64,
+        x: f64,
+        y: f64,
+        space: CoordSpace,
+        img_dims: Option<(u32, u32)>,
+        half_box: u32,
+    ) -> bool {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if state.captured_gen < self.invalidation_gen.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(current) = state.history.back() else {
+            return true;
+        };
+        let Some(reference) = state.history.iter().rfind(|frame| frame.seq == frame_seq) else {
+            return true;
+        };
+        if reference.width != current.width || reference.height != current.height {
+            return true;
+        }
+        let display = current
+            .display
+            .unwrap_or_else(|| DisplayGeometry::from_dimensions(current.width, current.height));
+        let Some((ux, uy)) =
+            display.to_frame_pixel(x, y, space, current.width, current.height, img_dims)
+        else {
+            return false;
         };
         if reference.seq == current.seq {
             return false;
         }
-
-        let x0 = ux.saturating_sub(scaled_half_box);
-        let y0 = uy.saturating_sub(scaled_half_box);
-        let x1 = ux
-            .saturating_add(scaled_half_box)
-            .min(current.width.saturating_sub(1));
-        let y1 = uy
-            .saturating_add(scaled_half_box)
-            .min(current.height.saturating_sub(1));
-        let Some(row_stride) = usize::try_from(current.width)
-            .ok()
-            .and_then(|w| w.checked_mul(3))
-        else {
-            return true;
-        };
-        let Some(col_start) = usize::try_from(x0).ok().and_then(|x| x.checked_mul(3)) else {
-            return true;
-        };
-        let Some(col_end) = usize::try_from(x1)
-            .ok()
-            .and_then(|x| x.checked_add(1))
-            .and_then(|x| x.checked_mul(3))
-        else {
-            return true;
-        };
-
-        for py in y0..=y1 {
-            let Some(row_offset) = usize::try_from(py)
-                .ok()
-                .and_then(|y| y.checked_mul(row_stride))
-            else {
-                return true;
-            };
-            let (Some(start), Some(end)) = (
-                row_offset.checked_add(col_start),
-                row_offset.checked_add(col_end),
-            ) else {
-                return true;
-            };
-            let (Some(ref_row), Some(cur_row)) =
-                (reference.rgb.get(start..end), current.rgb.get(start..end))
-            else {
-                return true;
-            };
-            if ref_row
-                .iter()
-                .zip(cur_row.iter())
-                .any(|(&r, &c)| r.abs_diff(c) > 8)
-            {
-                return true;
-            }
-        }
-        false
+        let scaled_half_box =
+            scaled_half_box_for_display(&display, current.width, current.height, half_box);
+        region_differs(reference, current, ux, uy, scaled_half_box)
     }
+
+    /// Returns `true` if the backend has reported raw frame capture support.
+    #[must_use]
+    pub fn supports_raw_capture(&self) -> bool {
+        self.supports_raw.load(Ordering::Relaxed)
+    }
+}
+
+fn scaled_half_box_for_display(
+    display: &DisplayGeometry,
+    frame_w: u32,
+    frame_h: u32,
+    half_box: u32,
+) -> u32 {
+    if display.width_pt > 0 && display.height_pt > 0 {
+        let scale_x = f64::from(frame_w) / f64::from(display.width_pt);
+        let scale_y = f64::from(frame_h) / f64::from(display.height_pt);
+        let box_scale = scale_x.max(scale_y).max(1.0).ceil();
+        (f64::from(half_box) * box_scale).clamp(0.0, f64::from(u32::MAX)) as u32
+    } else {
+        half_box
+    }
+}
+
+fn region_differs(
+    reference: &CachedFrame,
+    current: &CachedFrame,
+    ux: u32,
+    uy: u32,
+    scaled_half_box: u32,
+) -> bool {
+    let x0 = ux.saturating_sub(scaled_half_box);
+    let y0 = uy.saturating_sub(scaled_half_box);
+    let x1 = ux
+        .saturating_add(scaled_half_box)
+        .min(current.width.saturating_sub(1));
+    let y1 = uy
+        .saturating_add(scaled_half_box)
+        .min(current.height.saturating_sub(1));
+    let Some(row_stride) = usize::try_from(current.width)
+        .ok()
+        .and_then(|w| w.checked_mul(3))
+    else {
+        return true;
+    };
+    let Some(col_start) = usize::try_from(x0).ok().and_then(|x| x.checked_mul(3)) else {
+        return true;
+    };
+    let Some(col_end) = usize::try_from(x1)
+        .ok()
+        .and_then(|x| x.checked_add(1))
+        .and_then(|x| x.checked_mul(3))
+    else {
+        return true;
+    };
+
+    for py in y0..=y1 {
+        let Some(row_offset) = usize::try_from(py)
+            .ok()
+            .and_then(|y| y.checked_mul(row_stride))
+        else {
+            return true;
+        };
+        let (Some(start), Some(end)) = (
+            row_offset.checked_add(col_start),
+            row_offset.checked_add(col_end),
+        ) else {
+            return true;
+        };
+        let (Some(ref_row), Some(cur_row)) =
+            (reference.rgb.get(start..end), current.rgb.get(start..end))
+        else {
+            return true;
+        };
+        if ref_row
+            .iter()
+            .zip(cur_row.iter())
+            .any(|(&r, &c)| r.abs_diff(c) > 8)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl<B: ScreenCapture + Send + Sync + 'static> MediaCache<B> {
@@ -329,9 +520,10 @@ impl<B: ScreenCapture + Send + Sync + 'static> MediaCache<B> {
             return Ok(frame);
         }
 
-        let (width, height, rgb, hash, luma, display) = if let Some(raw) =
+        let (width, height, rgb, hash, luma, display, downscaled) = if let Some(raw) =
             self.backend.capture_raw().await?
         {
+            self.supports_raw.store(true, Ordering::Relaxed);
             let prev = {
                 let state = self.state.read().unwrap_or_else(|e| e.into_inner());
                 state.history.back().cloned()
@@ -352,12 +544,14 @@ impl<B: ScreenCapture + Send + Sync + 'static> MediaCache<B> {
                     return Ok(RawRefreshOutcome::Unchanged(prev));
                 }
 
-                let rgb = if raw.format == PixelFormat::Rgb8 {
-                    raw.bytes
+                let (rgb, hash) = if raw.format == PixelFormat::Rgb8 {
+                    let h = hash_frame(&raw.bytes);
+                    (raw.bytes, h)
                 } else {
-                    convert_to_rgb8(&raw.bytes, raw.width, raw.height, raw.format)?
+                    convert_and_hash_rgb8(&raw.bytes, raw.format)
                 };
-                let hash = hash_frame(&rgb);
+                let downscaled =
+                    downscale_rgb_nearest(&rgb, raw.width, raw.height, DOWNSCALED_MAX_WIDTH);
                 Ok(RawRefreshOutcome::Changed {
                     width: raw.width,
                     height: raw.height,
@@ -365,6 +559,7 @@ impl<B: ScreenCapture + Send + Sync + 'static> MediaCache<B> {
                     hash,
                     luma,
                     display: raw.display,
+                    downscaled,
                 })
             })
             .await
@@ -385,9 +580,11 @@ impl<B: ScreenCapture + Send + Sync + 'static> MediaCache<B> {
                     hash,
                     luma,
                     display,
-                } => (width, height, rgb, hash, luma, display),
+                    downscaled,
+                } => (width, height, rgb, hash, luma, display, downscaled),
             }
         } else {
+            self.supports_raw.store(false, Ordering::Relaxed);
             let shot = self.backend.capture_screen().await?;
 
             let decoded = tokio::task::spawn_blocking(move || {
@@ -395,15 +592,19 @@ impl<B: ScreenCapture + Send + Sync + 'static> MediaCache<B> {
                 let luma = LumaGrid::from_raw(&rgb, width, height, PixelFormat::Rgb8)
                     .map_err(|e| format!("luma grid failed: {e}"))?;
                 let hash = hash_frame(&rgb);
-                Ok::<_, String>((width, height, rgb, hash, luma))
+                let downscaled = downscale_rgb_nearest(&rgb, width, height, DOWNSCALED_MAX_WIDTH);
+                Ok::<_, String>((width, height, rgb, hash, luma, downscaled))
             })
             .await
             .map_err(|err| CuError::Backend(format!("PNG decode task failed: {err}")))?;
 
-            let (width, height, rgb, hash, luma) = decoded.map_err(CuError::Backend)?;
-            (width, height, rgb, hash, luma, None)
+            let (width, height, rgb, hash, luma, downscaled) = decoded.map_err(CuError::Backend)?;
+            let display = Some(DisplayGeometry::from_dimensions(width, height));
+            (width, height, rgb, hash, luma, display, downscaled)
         };
 
+        let captured_at = Instant::now();
+        let timestamp_ms = now_timestamp_ms();
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         state.captured_gen = state.captured_gen.max(capture_gen);
         if let Some(prev) = state.history.back().filter(|p| {
@@ -418,6 +619,7 @@ impl<B: ScreenCapture + Send + Sync + 'static> MediaCache<B> {
 
         let seq = state.next_seq;
         state.next_seq = state.next_seq.saturating_add(1);
+        let rgb_len = rgb.len();
         let frame = CachedFrame {
             seq,
             hash,
@@ -426,11 +628,47 @@ impl<B: ScreenCapture + Send + Sync + 'static> MediaCache<B> {
             rgb: Arc::new(rgb),
             luma: Arc::new(luma),
             display,
+            captured_at,
+            timestamp_ms,
+            captured_gen: state.captured_gen,
         };
-        if state.history.len() >= MAX_HISTORY {
-            state.history.pop_front();
-        }
+
+        state.history_bytes = state.history_bytes.saturating_add(rgb_len);
         state.history.push_back(frame.clone());
+        while state.history.len() > MIN_HISTORY_FRAMES && state.history_bytes > MAX_HISTORY_BYTES {
+            if let Some(evicted) = state.history.pop_front() {
+                state.history_bytes = state.history_bytes.saturating_sub(evicted.rgb.len());
+            } else {
+                break;
+            }
+        }
+
+        if state.frame_meta.len() >= MAX_FRAME_META {
+            state.frame_meta.pop_front();
+        }
+        state.frame_meta.push_back(FrameMeta {
+            seq,
+            captured_at,
+            timestamp_ms,
+            full_w: width,
+            full_h: height,
+            display,
+            last_served_dims: None,
+        });
+
+        let (ds_w, ds_h, ds_rgb) = downscaled;
+        if state.downscaled_history.len() >= MAX_DOWNSCALED_HISTORY {
+            state.downscaled_history.pop_front();
+        }
+        state.downscaled_history.push_back(DownscaledFrame {
+            seq,
+            captured_at,
+            timestamp_ms,
+            width: ds_w,
+            height: ds_h,
+            rgb: Arc::new(ds_rgb),
+        });
+
         Ok(frame)
     }
 }
@@ -528,11 +766,13 @@ pub fn encode_jpeg_resized(png_bytes: &[u8], quality: u8, max_w: u32) -> Result<
     encode_jpeg_from_rgb(&rgb, width, height, quality, max_w)
 }
 
-/// Builds the binary media router exposing JPEG snapshot, delta, and WebSocket stream endpoints.
+/// Builds the binary media router exposing JPEG snapshot, delta, crop, history, and WebSocket stream endpoints.
 pub fn media_router<B: ScreenCapture + Send + Sync + 'static>(cache: Arc<MediaCache<B>>) -> Router {
     Router::new()
         .route("/media/screen.jpg", get(screen_jpg_handler::<B>))
         .route("/media/delta", get(delta_handler::<B>))
+        .route("/media/crop", get(crop_handler::<B>))
+        .route("/media/history", get(history_handler::<B>))
         .route("/media/stream", get(stream_handler::<B>))
         .with_state(cache)
 }
@@ -615,6 +855,7 @@ async fn screen_jpg_handler<B: ScreenCapture + Send + Sync + 'static>(
     let seq = frame.seq;
     let display = frame.display;
     let (img_w, img_h) = resized_dimensions(frame.width, frame.height, max_w);
+    cache.record_served_dims(seq, img_w, img_h);
     let etag = etag_header_value(seq);
     if if_none_match_matches(&headers, seq) {
         let mut resp_headers = HeaderMap::new();
@@ -646,6 +887,23 @@ async fn screen_jpg_handler<B: ScreenCapture + Send + Sync + 'static>(
                 header_value_or_zero(img_h),
             );
             if let Some(d) = display {
+                let (phys_w, phys_h) = d.effective_physical_size();
+                resp_headers.insert(
+                    HeaderName::from_static("x-display-origin-x"),
+                    header_value_or_zero(d.origin_x),
+                );
+                resp_headers.insert(
+                    HeaderName::from_static("x-display-origin-y"),
+                    header_value_or_zero(d.origin_y),
+                );
+                resp_headers.insert(
+                    HeaderName::from_static("x-physical-width"),
+                    header_value_or_zero(if phys_w > 0 { phys_w } else { frame.width }),
+                );
+                resp_headers.insert(
+                    HeaderName::from_static("x-physical-height"),
+                    header_value_or_zero(if phys_h > 0 { phys_h } else { frame.height }),
+                );
                 resp_headers.insert(
                     HeaderName::from_static("x-display-width-pt"),
                     header_value_or_zero(d.width_pt),
@@ -656,7 +914,7 @@ async fn screen_jpg_handler<B: ScreenCapture + Send + Sync + 'static>(
                 );
                 resp_headers.insert(
                     HeaderName::from_static("x-display-scale"),
-                    header_value_or_zero(d.scale_factor),
+                    header_value_or_zero(d.effective_scale()),
                 );
             }
             (StatusCode::OK, resp_headers, (*jpeg).clone()).into_response()
@@ -793,6 +1051,261 @@ async fn stream_handler<B: ScreenCapture + Send + Sync + 'static>(
     ws.on_upgrade(move |socket| handle_stream(socket, cache, q, max_w, fps, dedup))
 }
 
+fn parse_coord_space(raw: Option<&str>) -> Result<CoordSpace, String> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("logical") => Ok(CoordSpace::Logical),
+        Some("physical") => Ok(CoordSpace::Physical),
+        Some("norm1000") => Ok(CoordSpace::Norm1000),
+        Some("image") => Ok(CoordSpace::Image),
+        Some(other) => Err(format!(
+            "unsupported coord_space `{other}`; expected logical, physical, norm1000, or image"
+        )),
+    }
+}
+
+fn coord_space_label(space: CoordSpace) -> &'static str {
+    match space {
+        CoordSpace::Logical => "logical",
+        CoordSpace::Physical => "physical",
+        CoordSpace::Norm1000 => "norm1000",
+        CoordSpace::Image => "image",
+    }
+}
+
+async fn crop_handler<B: ScreenCapture + Send + Sync + 'static>(
+    State(cache): State<Arc<MediaCache<B>>>,
+    Query(query): Query<CropQuery>,
+) -> Response {
+    let coord_space = match parse_coord_space(query.coord_space.as_deref()) {
+        Ok(space) => space,
+        Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
+    };
+    let mut format = match CropFormat::parse(query.format.as_deref().unwrap_or("png")) {
+        Ok(fmt) => fmt,
+        Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
+    };
+    if let CropFormat::Jpeg { ref mut quality } = format
+        && let Some(q) = query.q
+    {
+        *quality = q.clamp(1, 100);
+    }
+    let allow_recapture = query.allow_recapture.unwrap_or(0) != 0;
+    let grid = query.grid.unwrap_or(0) != 0;
+
+    let frame = if let Some(req_seq) = query.seq {
+        if let Some(found) = cache.frame_by_seq(req_seq) {
+            found
+        } else if allow_recapture {
+            match cache.get_or_refresh().await {
+                Ok(f) => f,
+                Err(err) => return (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+            }
+        } else {
+            return (
+                StatusCode::CONFLICT,
+                format!("requested frame seq {req_seq} evicted from cache; pass allow_recapture=1 to recapture"),
+            )
+                .into_response();
+        }
+    } else {
+        match cache.get_or_refresh().await {
+            Ok(f) => f,
+            Err(err) => return (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+        }
+    };
+
+    let img_dims = match (query.image_width, query.image_height) {
+        (Some(w), Some(h)) => Some((w, h)),
+        _ => cache
+            .frame_meta_by_seq(frame.seq)
+            .and_then(|m| m.last_served_dims),
+    };
+
+    let req = CropRequest {
+        x: query.x,
+        y: query.y,
+        w: query.w,
+        h: query.h,
+        coord_space,
+        img_dims,
+        grid,
+        format,
+    };
+
+    let frame_seq = frame.seq;
+    let res = tokio::task::spawn_blocking(move || crop_frame(&frame, req)).await;
+    let crop = match res {
+        Ok(Ok(c)) => c,
+        Ok(Err(CropError::InvalidParams(msg))) => {
+            return (StatusCode::BAD_REQUEST, msg).into_response();
+        }
+        Ok(Err(CropError::EncodeFailed(msg))) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("crop task failed: {err}"),
+            )
+                .into_response();
+        }
+    };
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(crop.mime_type),
+    );
+    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp_headers.insert(
+        HeaderName::from_static("x-frame-seq"),
+        header_value_or_zero(frame_seq),
+    );
+    resp_headers.insert(
+        HeaderName::from_static("x-crop-logical"),
+        HeaderValue::from_str(&format!(
+            "{},{},{},{}",
+            crop.logical_rect.x,
+            crop.logical_rect.y,
+            crop.logical_rect.width,
+            crop.logical_rect.height
+        ))
+        .unwrap_or_else(|_| HeaderValue::from_static("0,0,0,0")),
+    );
+    resp_headers.insert(
+        HeaderName::from_static("x-crop-physical"),
+        HeaderValue::from_str(&format!(
+            "{},{},{},{}",
+            crop.physical_rect.x,
+            crop.physical_rect.y,
+            crop.physical_rect.width,
+            crop.physical_rect.height
+        ))
+        .unwrap_or_else(|_| HeaderValue::from_static("0,0,0,0")),
+    );
+    resp_headers.insert(
+        HeaderName::from_static("x-crop-coord-space"),
+        HeaderValue::from_static(coord_space_label(crop.coord_space)),
+    );
+    resp_headers.insert(
+        HeaderName::from_static("x-crop-gutter"),
+        header_value_or_zero(crop.gutter_px),
+    );
+
+    (StatusCode::OK, resp_headers, crop.bytes).into_response()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryFrameItem {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub delta_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub jpeg_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryResponse {
+    pub frames: Vec<HistoryFrameItem>,
+}
+
+async fn history_handler<B: ScreenCapture + Send + Sync + 'static>(
+    State(cache): State<Arc<MediaCache<B>>>,
+    Query(query): Query<HistoryQuery>,
+) -> Response {
+    let mut n = query.n.unwrap_or(4).clamp(1, MAX_DOWNSCALED_HISTORY);
+    let stride_ms = query.stride_ms.unwrap_or(100).min(2000);
+    let q = query.q.unwrap_or(DEFAULT_JPEG_QUALITY).clamp(1, 100);
+    let max_w = query
+        .max_w
+        .unwrap_or(DOWNSCALED_MAX_WIDTH)
+        .clamp(MIN_WIDTH, MAX_WIDTH);
+
+    if stride_ms == 0 {
+        if cache.recent_downscaled(1).is_empty()
+            && let Err(err) = cache.get_or_refresh().await
+        {
+            return (StatusCode::BAD_GATEWAY, err.to_string()).into_response();
+        }
+        let snapshots = cache.recent_downscaled(n);
+        let first_at = snapshots.first().map(|f| f.captured_at);
+        let encoded =
+            tokio::task::spawn_blocking(move || -> Result<Vec<HistoryFrameItem>, String> {
+                let mut items = Vec::with_capacity(snapshots.len());
+                for snap in snapshots {
+                    let delta_ms = first_at
+                        .map(|t0| snap.captured_at.saturating_duration_since(t0).as_millis() as u64)
+                        .unwrap_or(0);
+                    let (w, h) = resized_dimensions(snap.width, snap.height, max_w);
+                    let jpeg = encode_jpeg_from_rgb(&snap.rgb, snap.width, snap.height, q, max_w)?;
+                    items.push(HistoryFrameItem {
+                        seq: snap.seq,
+                        timestamp_ms: snap.timestamp_ms,
+                        delta_ms,
+                        width: w,
+                        height: h,
+                        jpeg_base64: base64::engine::general_purpose::STANDARD.encode(&jpeg),
+                    });
+                }
+                Ok(items)
+            })
+            .await;
+
+        return match encoded {
+            Ok(Ok(frames)) => Json(HistoryResponse { frames }).into_response(),
+            Ok(Err(err)) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("history encoding task failed: {err}"),
+            )
+                .into_response(),
+        };
+    }
+
+    // Burst capture mode: release refresh_lock across sleeps; cap n on PNG-only backends.
+    let first = match cache.refresh_force().await {
+        Ok(f) => f,
+        Err(err) => return (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+    };
+    if !cache.supports_raw_capture() {
+        n = n.min(MAX_PNG_BURST_FRAMES);
+    }
+
+    let mut captured = Vec::with_capacity(n);
+    let t0 = Instant::now();
+    let t0_unix_ms = first.timestamp_ms;
+    captured.push((first, t0));
+    for _ in 1..n {
+        tokio::time::sleep(Duration::from_millis(stride_ms)).await;
+        match cache.refresh_force().await {
+            Ok(f) => captured.push((f, Instant::now())),
+            Err(err) => return (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+        }
+    }
+
+    let mut items = Vec::with_capacity(captured.len());
+    for (frame, sampled_at) in captured {
+        let delta_ms = sampled_at.saturating_duration_since(t0).as_millis() as u64;
+        let (w, h) = resized_dimensions(frame.width, frame.height, max_w);
+        match cache.get_encoded_jpeg(&frame, q, max_w).await {
+            Ok(jpeg) => {
+                items.push(HistoryFrameItem {
+                    seq: frame.seq,
+                    timestamp_ms: t0_unix_ms.saturating_add(delta_ms),
+                    delta_ms,
+                    width: w,
+                    height: h,
+                    jpeg_base64: base64::engine::general_purpose::STANDARD.encode(jpeg.as_ref()),
+                });
+            }
+            Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+        }
+    }
+
+    Json(HistoryResponse { frames: items }).into_response()
+}
+
 async fn handle_stream<B: ScreenCapture + Send + Sync + 'static>(
     mut socket: WebSocket,
     cache: Arc<MediaCache<B>>,
@@ -817,18 +1330,10 @@ async fn handle_stream<B: ScreenCapture + Send + Sync + 'static>(
                     continue;
                 }
                 let seq = frame.seq;
-                let encoded = tokio::task::spawn_blocking(move || {
-                    encode_jpeg_from_rgb(&frame.rgb, frame.width, frame.height, q, max_w)
-                })
-                .await;
-
-                let Ok(jpeg_res) = encoded else {
-                    break;
-                };
-                let Ok(jpeg) = jpeg_res else {
+                let Ok(jpeg) = cache.get_encoded_jpeg(&frame, q, max_w).await else {
                     continue;
                 };
-                if socket.send(Message::Binary(jpeg.into())).await.is_err() {
+                if socket.send(Message::Binary((*jpeg).clone().into())).await.is_err() {
                     break;
                 }
                 last_seq = Some(seq);
@@ -857,9 +1362,9 @@ mod tests {
     use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
 
     use super::{
-        DeltaQuery, DeltaResponse, MAX_HISTORY, MediaCache, ScreenCapture, ScreenQuery,
-        delta_handler, encode_jpeg_resized, if_none_match_matches, media_router,
-        screen_jpg_handler,
+        CropQuery, DeltaQuery, DeltaResponse, HistoryQuery, HistoryResponse, MediaCache,
+        ScreenCapture, ScreenQuery, crop_handler, delta_handler, encode_jpeg_resized,
+        history_handler, if_none_match_matches, media_router, screen_jpg_handler,
     };
 
     struct MockScreen {
@@ -1138,18 +1643,13 @@ mod tests {
         );
         assert!(d_resized.jpeg_bytes_len > 0);
 
-        // Push MAX_HISTORY distinct frames to evict seq 1, then verify full-frame fallback.
-        for idx in 0..MAX_HISTORY {
-            let val = ((idx * 13) % 240) as u8;
-            backend.set_png(make_png(128, 96, [val, 10, 10], None));
-            cache.refresh_force().await.expect("fill history");
-        }
-        assert!(cache.frame_by_seq(1).is_none());
+        // Unknown/evicted seq -> full-frame fallback.
+        assert!(cache.frame_by_seq(999).is_none());
 
         let r_evicted = delta_handler(
             State(Arc::clone(&cache)),
             Query(DeltaQuery {
-                since: Some(1),
+                since: Some(999),
                 q: None,
                 max_w: None,
             }),
@@ -1346,6 +1846,7 @@ mod tests {
             width_pt: 1440,
             height_pt: 900,
             scale_factor: 2.0,
+            ..axp_cu_core::DisplayGeometry::default()
         };
         let backend = Arc::new(RawMockScreen {
             frame: Mutex::new(make_raw_bgra(128, 80, [40, 40, 40, 255], Some(display))),
@@ -1486,6 +1987,7 @@ mod tests {
             width_pt: 32,
             height_pt: 32,
             scale_factor: 2.0,
+            ..axp_cu_core::DisplayGeometry::default()
         };
         let backend = Arc::new(RawMockScreen {
             frame: Mutex::new(make_raw_bgra(64, 64, [20, 20, 20, 255], Some(display))),
@@ -1603,5 +2105,149 @@ mod tests {
             .await
             .expect("encode f2");
         assert!(!Arc::ptr_eq(&d, &e));
+
+        // 4-entry LRU: a, c, d, e are now cached (a was touched by b); adding one more evicts c.
+        let f = cache
+            .get_encoded_jpeg(&f2, 80, 32)
+            .await
+            .expect("encode f2 q=80");
+        assert!(!Arc::ptr_eq(&e, &f));
+    }
+
+    #[tokio::test]
+    async fn png_fallback_populates_display_geometry_and_screen_jpg_records_served_dims() {
+        let png = make_png(160, 120, [30, 60, 90], None);
+        let backend = Arc::new(MockScreen::new(png));
+        let cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+
+        let frame = cache.get_or_refresh().await.expect("png fallback");
+        let d = frame
+            .display
+            .expect("PNG fallback must populate DisplayGeometry");
+        assert_eq!(d.width_pt, 160);
+        assert_eq!(d.height_pt, 120);
+        assert_eq!(d.physical_width, 160);
+        assert_eq!(d.physical_height, 120);
+        assert_eq!(d.scale_factor, 1.0);
+
+        let resp = screen_jpg_handler(
+            State(Arc::clone(&cache)),
+            HeaderMap::new(),
+            Query(ScreenQuery {
+                q: Some(75),
+                max_w: Some(80),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-display-origin-x")
+                .and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-physical-width")
+                .and_then(|v| v.to_str().ok()),
+            Some("160")
+        );
+        let meta = cache.frame_meta_by_seq(1).expect("frame meta exists");
+        assert_eq!(meta.last_served_dims, Some((80, 60)));
+    }
+
+    #[tokio::test]
+    async fn crop_handler_enforces_seq_pinning_and_emits_headers() {
+        let png = make_png(120, 80, [15, 25, 35], None);
+        let backend = Arc::new(MockScreen::new(png));
+        let cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let _ = cache.get_or_refresh().await.expect("initial");
+
+        // Evicted/missing seq without allow_recapture -> 409 Conflict.
+        let conflict = crop_handler(
+            State(Arc::clone(&cache)),
+            Query(CropQuery {
+                x: 10.0,
+                y: 10.0,
+                w: 40.0,
+                h: 30.0,
+                coord_space: Some("physical".to_string()),
+                image_width: None,
+                image_height: None,
+                seq: Some(99),
+                allow_recapture: None,
+                grid: Some(1),
+                format: Some("png".to_string()),
+                q: None,
+            }),
+        )
+        .await;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+        // allow_recapture=1 succeeds.
+        let ok_resp = crop_handler(
+            State(Arc::clone(&cache)),
+            Query(CropQuery {
+                x: 10.0,
+                y: 10.0,
+                w: 40.0,
+                h: 30.0,
+                coord_space: Some("physical".to_string()),
+                image_width: None,
+                image_height: None,
+                seq: Some(99),
+                allow_recapture: Some(1),
+                grid: Some(1),
+                format: Some("png".to_string()),
+                q: None,
+            }),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get("x-crop-gutter")
+                .and_then(|v| v.to_str().ok()),
+            Some("28")
+        );
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get("x-crop-physical")
+                .and_then(|v| v.to_str().ok()),
+            Some("10,10,40,30")
+        );
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get("x-crop-coord-space")
+                .and_then(|v| v.to_str().ok()),
+            Some("physical")
+        );
+    }
+
+    #[tokio::test]
+    async fn history_handler_returns_frames_with_delta_ms() {
+        let png = make_png(96, 64, [50, 60, 70], None);
+        let backend = Arc::new(MockScreen::new(png));
+        let cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+
+        let resp = history_handler(
+            State(Arc::clone(&cache)),
+            Query(HistoryQuery {
+                n: Some(2),
+                stride_ms: Some(10),
+                q: Some(75),
+                max_w: Some(96),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let parsed: HistoryResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed.frames.len(), 2);
+        assert_eq!(parsed.frames[0].delta_ms, 0);
+        assert!(parsed.frames[1].delta_ms >= 5);
     }
 }

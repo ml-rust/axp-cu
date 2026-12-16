@@ -6,9 +6,9 @@ const MAX_SCREEN_COORD: i32 = 32_767;
 pub(crate) const MAX_SCROLL_CLICKS: u32 = 1_000;
 
 pub(crate) fn validate_coords(x: i32, y: i32) -> CuResult<()> {
-    if !(0..=MAX_SCREEN_COORD).contains(&x) || !(0..=MAX_SCREEN_COORD).contains(&y) {
+    if !(-32_768..=MAX_SCREEN_COORD).contains(&x) || !(-32_768..=MAX_SCREEN_COORD).contains(&y) {
         return Err(CuError::InvalidInput(format!(
-            "coordinates ({x}, {y}) out of range [0, {MAX_SCREEN_COORD}]"
+            "coordinates ({x}, {y}) out of range [-32768, {MAX_SCREEN_COORD}]"
         )));
     }
     Ok(())

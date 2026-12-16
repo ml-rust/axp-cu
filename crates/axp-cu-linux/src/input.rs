@@ -21,11 +21,11 @@ pub const fn input_tool(session: DisplayServer) -> &'static str {
     }
 }
 
-/// Validates that `(x, y)` lies within `0..=32_767`.
+/// Validates that `(x, y)` lies within `-32_768..=32_767`.
 pub fn validate_coords(x: i32, y: i32) -> CuResult<()> {
-    if !(0..=MAX_SCREEN_COORD).contains(&x) || !(0..=MAX_SCREEN_COORD).contains(&y) {
+    if !(-32_768..=MAX_SCREEN_COORD).contains(&x) || !(-32_768..=MAX_SCREEN_COORD).contains(&y) {
         return Err(CuError::InvalidInput(format!(
-            "coordinates ({x}, {y}) out of range [0, {MAX_SCREEN_COORD}]"
+            "coordinates ({x}, {y}) out of range [-32768, {MAX_SCREEN_COORD}]"
         )));
     }
     Ok(())
@@ -492,8 +492,9 @@ mod tests {
     #[test]
     fn validates_screen_coordinates() {
         assert!(validate_coords(0, 0).is_ok());
+        assert!(validate_coords(-32_768, -32_768).is_ok());
         assert!(validate_coords(32_767, 32_767).is_ok());
-        assert!(validate_coords(-1, 0).is_err());
+        assert!(validate_coords(-32_769, 0).is_err());
         assert!(validate_coords(0, 32_768).is_err());
     }
 
@@ -541,7 +542,10 @@ mod tests {
             ]
         );
 
-        assert!(build_click_args(DisplayServer::X11, -1, 10, ClickButton::Left, false).is_err());
+        assert!(build_click_args(DisplayServer::X11, -1, 10, ClickButton::Left, false).is_ok());
+        assert!(
+            build_click_args(DisplayServer::X11, -32_769, 10, ClickButton::Left, false).is_err()
+        );
     }
 
     #[test]

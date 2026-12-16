@@ -1,8 +1,10 @@
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axp_cu_core::{
-    ClickButton, CuError, CuResult, DisplayGeometry, ExecResult, PixelFormat, RawFrame,
+    ClickButton, CuError, CuResult, CursorState, DisplayGeometry, ExecResult, InputCoordSpace,
+    PixelFormat, RawFrame, Rect, WindowInfo,
 };
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
@@ -10,7 +12,41 @@ use core_graphics::event::{
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
-use xcap::Monitor;
+use xcap::{Monitor, Window};
+
+const MONITOR_CACHE_TTL: Duration = Duration::from_secs(2);
+const WINDOW_CACHE_TTL: Duration = Duration::from_millis(300);
+
+fn monitor_cache() -> &'static Mutex<Option<(Instant, Vec<Monitor>)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<Monitor>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn window_cache() -> &'static Mutex<Option<(Instant, Option<WindowInfo>)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, Option<WindowInfo>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn cached_monitors() -> CuResult<Vec<Monitor>> {
+    let mut guard = monitor_cache()
+        .lock()
+        .map_err(|_| CuError::Backend("monitor cache lock poisoned".to_string()))?;
+    if let Some((ts, monitors)) = guard.as_ref()
+        && ts.elapsed() < MONITOR_CACHE_TTL
+    {
+        return Ok(monitors.clone());
+    }
+    let monitors = Monitor::all()
+        .map_err(|err| CuError::Backend(format!("xcap Monitor::all failed: {err}")))?;
+    *guard = Some((Instant::now(), monitors.clone()));
+    Ok(monitors)
+}
+
+fn invalidate_monitor_cache() {
+    if let Ok(mut guard) = monitor_cache().lock() {
+        *guard = None;
+    }
+}
 
 use crate::input::{MAX_SCROLL_CLICKS, chunk_utf16_str, map_macos_keycode, validate_coords};
 
@@ -42,19 +78,70 @@ fn modifier_cg_flag(key: &str) -> Option<CGEventFlags> {
     }
 }
 
+pub(crate) fn cursor_state() -> CuResult<Option<CursorState>> {
+    let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+        .map_err(|_| CuError::Backend("failed to create CGEventSource".to_string()))?;
+    let event = CGEvent::new(source)
+        .map_err(|_| CuError::Backend("failed to create CGEvent".to_string()))?;
+    let loc = event.location();
+    Ok(Some(CursorState {
+        x: loc.x.round() as i32,
+        y: loc.y.round() as i32,
+        coord_space: InputCoordSpace::LogicalPoints,
+        shape: None,
+    }))
+}
+
+pub(crate) fn active_window() -> CuResult<Option<WindowInfo>> {
+    if let Ok(guard) = window_cache().lock()
+        && let Some((ts, cached)) = guard.as_ref()
+        && ts.elapsed() < WINDOW_CACHE_TTL
+    {
+        return Ok(cached.clone());
+    }
+
+    let windows =
+        Window::all().map_err(|err| CuError::Backend(format!("xcap Window::all failed: {err}")))?;
+    let info = windows
+        .into_iter()
+        .find(|w| !w.is_minimized().unwrap_or(false) && w.title().is_ok_and(|t| !t.is_empty()))
+        .map(|w| {
+            let title = w.title().unwrap_or_default();
+            let bounds = match (w.x(), w.y(), w.width(), w.height()) {
+                (Ok(x), Ok(y), Ok(width), Ok(height)) => Some(Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                }),
+                _ => None,
+            };
+            WindowInfo {
+                title,
+                bounds,
+                focused: true,
+            }
+        });
+
+    if let Ok(mut guard) = window_cache().lock() {
+        *guard = Some((Instant::now(), info.clone()));
+    }
+    Ok(info)
+}
+
 /// Captures the primary macOS display directly into an uncompressed RGBA8 [`RawFrame`].
 pub(crate) fn capture_raw() -> CuResult<RawFrame> {
-    let monitors = Monitor::all()
-        .map_err(|err| CuError::Backend(format!("xcap Monitor::all failed: {err}")))?;
+    let monitors = cached_monitors()?;
     let monitor = monitors
         .iter()
         .find(|m| m.is_primary().unwrap_or(false))
         .or_else(|| monitors.first())
         .ok_or_else(|| CuError::Backend("no macOS displays found".to_string()))?;
 
-    let img = monitor
-        .capture_image()
-        .map_err(|err| CuError::Backend(format!("xcap capture_image failed: {err}")))?;
+    let img = monitor.capture_image().map_err(|err| {
+        invalidate_monitor_cache();
+        CuError::Backend(format!("xcap capture_image failed: {err}"))
+    })?;
     let width = img.width();
     let height = img.height();
 
@@ -77,6 +164,11 @@ pub(crate) fn capture_raw() -> CuResult<RawFrame> {
                 width_pt,
                 height_pt,
                 scale_factor,
+                physical_origin_x: origin_x,
+                physical_origin_y: origin_y,
+                physical_width: width,
+                physical_height: height,
+                input_space: InputCoordSpace::LogicalPoints,
             })
         }
         _ => None,

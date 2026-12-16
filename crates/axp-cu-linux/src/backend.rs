@@ -3,8 +3,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, ExecResult, InputInjector,
-    RawFrame, ScreenCapture, Screenshot, ShellExecutor,
+    A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, CursorState, ExecResult,
+    InputInjector, RawFrame, ScreenCapture, Screenshot, ShellExecutor, WindowInfo,
 };
 
 use crate::a11y::read_a11y_tree;
@@ -148,16 +148,34 @@ impl ScreenCapture for LinuxBackend {
         let session = self.session;
         Box::pin(async move {
             #[cfg(target_os = "linux")]
-            if session == DisplayServer::X11 {
-                if let Ok(raw) = self.run_x11(|c| c.capture_raw()).await {
-                    if let Ok(Ok(shot)) =
-                        tokio::task::spawn_blocking(move || encode_raw_frame_png(&raw)).await
-                    {
-                        return Ok(shot);
-                    }
-                }
+            if session == DisplayServer::X11
+                && let Ok(raw) = self.run_x11(|c| c.capture_raw()).await
+                && let Ok(Ok(shot)) =
+                    tokio::task::spawn_blocking(move || encode_raw_frame_png(&raw)).await
+            {
+                return Ok(shot);
             }
             capture_screen(session).await
+        })
+    }
+
+    fn cursor_state(&self) -> BoxFuture<'_, CuResult<Option<CursorState>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if self.session == DisplayServer::X11 {
+                return self.run_x11(|c| c.cursor_state()).await;
+            }
+            Ok(None)
+        })
+    }
+
+    fn active_window(&self) -> BoxFuture<'_, CuResult<Option<WindowInfo>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if self.session == DisplayServer::X11 {
+                return self.run_x11(|c| c.active_window()).await;
+            }
+            Ok(None)
         })
     }
 }

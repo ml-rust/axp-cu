@@ -48,8 +48,69 @@ pub struct Screenshot {
     pub bytes: Vec<u8>,
 }
 
+/// Coordinate space expected by a backend's input injector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputCoordSpace {
+    #[default]
+    LogicalPoints,
+    PhysicalPixels,
+}
+
+/// Coordinate space of an incoming action or query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordSpace {
+    #[default]
+    Logical,
+    Physical,
+    Norm1000,
+    Image,
+}
+
+/// Semantic cursor shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorShape {
+    Arrow,
+    Pointer,
+    Text,
+    Crosshair,
+    Grab,
+    Resize,
+    Wait,
+    Unknown,
+}
+
+/// Current cursor position and optional shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorState {
+    pub x: i32,
+    pub y: i32,
+    pub coord_space: InputCoordSpace,
+    pub shape: Option<CursorShape>,
+}
+
+/// Axis-aligned integer rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Focused window metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub title: String,
+    pub bounds: Option<Rect>,
+    pub focused: bool,
+}
+
 /// Logical display geometry and HiDPI scale factor for a captured screen.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DisplayGeometry {
     /// Horizontal origin of the display in logical desktop points.
     pub origin_x: i32,
@@ -61,6 +122,172 @@ pub struct DisplayGeometry {
     pub height_pt: u32,
     /// Backing pixel scale factor (e.g. `2.0` on Retina displays).
     pub scale_factor: f32,
+    /// Horizontal origin of the display in physical pixels.
+    pub physical_origin_x: i32,
+    /// Vertical origin of the display in physical pixels.
+    pub physical_origin_y: i32,
+    /// Display width in physical pixels.
+    pub physical_width: u32,
+    /// Display height in physical pixels.
+    pub physical_height: u32,
+    /// Coordinate space expected by the backend's input injector.
+    pub input_space: InputCoordSpace,
+}
+
+impl DisplayGeometry {
+    /// Returns `scale_factor` if finite and positive, otherwise `1.0`.
+    #[must_use]
+    pub fn effective_scale(&self) -> f32 {
+        if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            self.scale_factor
+        } else {
+            1.0
+        }
+    }
+
+    /// Returns `(physical_width, physical_height)` if non-zero, otherwise
+    /// derives them from `width_pt`/`height_pt` and `effective_scale()`.
+    #[must_use]
+    pub fn effective_physical_size(&self) -> (u32, u32) {
+        if self.physical_width > 0 && self.physical_height > 0 {
+            (self.physical_width, self.physical_height)
+        } else {
+            let scale = f64::from(self.effective_scale());
+            (
+                (f64::from(self.width_pt) * scale).round() as u32,
+                (f64::from(self.height_pt) * scale).round() as u32,
+            )
+        }
+    }
+
+    /// Constructs a `DisplayGeometry` from physical pixel dimensions at `(0, 0)` with scale `1.0`.
+    #[must_use]
+    pub fn from_dimensions(width: u32, height: u32) -> Self {
+        Self {
+            origin_x: 0,
+            origin_y: 0,
+            width_pt: width,
+            height_pt: height,
+            scale_factor: 1.0,
+            physical_origin_x: 0,
+            physical_origin_y: 0,
+            physical_width: width,
+            physical_height: height,
+            input_space: InputCoordSpace::PhysicalPixels,
+        }
+    }
+
+    /// Converts `(x, y)` in `space` directly to frame-local pixel `(px, py)`
+    /// without logical round-trip drift. Returns `None` if outside `[0..frame_w, 0..frame_h]`
+    /// or if `img_dims` is missing/zero for `CoordSpace::Image`.
+    #[must_use]
+    pub fn to_frame_pixel(
+        &self,
+        x: f64,
+        y: f64,
+        space: CoordSpace,
+        frame_w: u32,
+        frame_h: u32,
+        img_dims: Option<(u32, u32)>,
+    ) -> Option<(u32, u32)> {
+        if !x.is_finite() || !y.is_finite() || frame_w == 0 || frame_h == 0 {
+            return None;
+        }
+        let (fx, fy) = match space {
+            CoordSpace::Logical => {
+                let scale = f64::from(self.effective_scale());
+                (
+                    (x - f64::from(self.origin_x)) * scale,
+                    (y - f64::from(self.origin_y)) * scale,
+                )
+            }
+            CoordSpace::Physical => (
+                x - f64::from(self.physical_origin_x),
+                y - f64::from(self.physical_origin_y),
+            ),
+            CoordSpace::Norm1000 => (
+                (x / 1000.0) * f64::from(frame_w),
+                (y / 1000.0) * f64::from(frame_h),
+            ),
+            CoordSpace::Image => {
+                let (iw, ih) = img_dims?;
+                if iw == 0 || ih == 0 {
+                    return None;
+                }
+                (
+                    (x / f64::from(iw)) * f64::from(frame_w),
+                    (y / f64::from(ih)) * f64::from(frame_h),
+                )
+            }
+        };
+        let px = fx.round();
+        let py = fy.round();
+        if px < 0.0 || py < 0.0 || px >= f64::from(frame_w) || py >= f64::from(frame_h) {
+            return None;
+        }
+        Some((px as u32, py as u32))
+    }
+
+    /// Converts `(x, y)` in `space` directly to backend native `self.input_space`
+    /// in `f64` before `.round() as i32`.
+    #[must_use]
+    pub fn to_input_coords(
+        &self,
+        x: f64,
+        y: f64,
+        space: CoordSpace,
+        img_dims: Option<(u32, u32)>,
+    ) -> (i32, i32) {
+        let scale = f64::from(self.effective_scale());
+        let (phys_w, phys_h) = self.effective_physical_size();
+        let (tx, ty) = match (self.input_space, space) {
+            (InputCoordSpace::LogicalPoints, CoordSpace::Logical)
+            | (InputCoordSpace::PhysicalPixels, CoordSpace::Physical) => (x, y),
+            (InputCoordSpace::LogicalPoints, CoordSpace::Physical) => (
+                f64::from(self.origin_x) + (x - f64::from(self.physical_origin_x)) / scale,
+                f64::from(self.origin_y) + (y - f64::from(self.physical_origin_y)) / scale,
+            ),
+            (InputCoordSpace::LogicalPoints, CoordSpace::Norm1000) => (
+                f64::from(self.origin_x) + (x / 1000.0) * f64::from(self.width_pt),
+                f64::from(self.origin_y) + (y / 1000.0) * f64::from(self.height_pt),
+            ),
+            (InputCoordSpace::LogicalPoints, CoordSpace::Image) => {
+                if let Some((iw, ih)) = img_dims
+                    && iw > 0
+                    && ih > 0
+                {
+                    (
+                        f64::from(self.origin_x) + (x / f64::from(iw)) * f64::from(self.width_pt),
+                        f64::from(self.origin_y) + (y / f64::from(ih)) * f64::from(self.height_pt),
+                    )
+                } else {
+                    (x, y)
+                }
+            }
+            (InputCoordSpace::PhysicalPixels, CoordSpace::Logical) => (
+                f64::from(self.physical_origin_x) + (x - f64::from(self.origin_x)) * scale,
+                f64::from(self.physical_origin_y) + (y - f64::from(self.origin_y)) * scale,
+            ),
+            (InputCoordSpace::PhysicalPixels, CoordSpace::Norm1000) => (
+                f64::from(self.physical_origin_x) + (x / 1000.0) * f64::from(phys_w),
+                f64::from(self.physical_origin_y) + (y / 1000.0) * f64::from(phys_h),
+            ),
+            (InputCoordSpace::PhysicalPixels, CoordSpace::Image) => {
+                if let Some((iw, ih)) = img_dims
+                    && iw > 0
+                    && ih > 0
+                {
+                    (
+                        f64::from(self.physical_origin_x) + (x / f64::from(iw)) * f64::from(phys_w),
+                        f64::from(self.physical_origin_y) + (y / f64::from(ih)) * f64::from(phys_h),
+                    )
+                } else {
+                    (x, y)
+                }
+            }
+        };
+        (tx.round() as i32, ty.round() as i32)
+    }
 }
 
 /// Uncompressed raw pixel frame captured directly from a display backend.
@@ -104,4 +331,91 @@ pub struct A11yNode {
 pub struct A11ySnapshot {
     pub nodes: Vec<A11yNode>,
     pub truncated: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidpi_2x_frame_pixel_and_input_coords() {
+        let geom = DisplayGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            width_pt: 1440,
+            height_pt: 900,
+            scale_factor: 2.0,
+            physical_origin_x: 0,
+            physical_origin_y: 0,
+            physical_width: 2880,
+            physical_height: 1800,
+            input_space: InputCoordSpace::LogicalPoints,
+        };
+        assert_eq!(geom.effective_scale(), 2.0);
+        assert_eq!(geom.effective_physical_size(), (2880, 1800));
+        assert_eq!(
+            geom.to_frame_pixel(100.0, 200.0, CoordSpace::Logical, 2880, 1800, None),
+            Some((200, 400))
+        );
+        assert_eq!(
+            geom.to_frame_pixel(200.0, 400.0, CoordSpace::Physical, 2880, 1800, None),
+            Some((200, 400))
+        );
+        assert_eq!(
+            geom.to_input_coords(200.0, 400.0, CoordSpace::Physical, None),
+            (100, 200)
+        );
+    }
+
+    #[test]
+    fn negative_origin_multi_monitor() {
+        let geom = DisplayGeometry {
+            origin_x: -1920,
+            origin_y: 0,
+            width_pt: 1920,
+            height_pt: 1080,
+            scale_factor: 1.0,
+            physical_origin_x: -1920,
+            physical_origin_y: 0,
+            physical_width: 1920,
+            physical_height: 1080,
+            input_space: InputCoordSpace::PhysicalPixels,
+        };
+        assert_eq!(
+            geom.to_frame_pixel(-960.0, 540.0, CoordSpace::Logical, 1920, 1080, None),
+            Some((960, 540))
+        );
+        assert_eq!(
+            geom.to_input_coords(500.0, 500.0, CoordSpace::Norm1000, None),
+            (-960, 540)
+        );
+    }
+
+    #[test]
+    fn norm1000_float_precision_and_image_space() {
+        let geom = DisplayGeometry::from_dimensions(2880, 1800);
+        assert_eq!(
+            geom.to_frame_pixel(333.5, 500.0, CoordSpace::Norm1000, 2880, 1800, None),
+            Some((960, 900))
+        );
+        assert_eq!(
+            geom.to_frame_pixel(
+                720.0,
+                450.0,
+                CoordSpace::Image,
+                2880,
+                1800,
+                Some((1440, 900))
+            ),
+            Some((1440, 900))
+        );
+        assert_eq!(
+            geom.to_frame_pixel(720.0, 450.0, CoordSpace::Image, 2880, 1800, None),
+            None
+        );
+        assert_eq!(
+            geom.to_frame_pixel(720.0, 450.0, CoordSpace::Image, 2880, 1800, Some((0, 900))),
+            None
+        );
+    }
 }

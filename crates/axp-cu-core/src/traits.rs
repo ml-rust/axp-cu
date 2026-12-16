@@ -2,7 +2,9 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::error::CuResult;
-use crate::types::{A11ySnapshot, ClickButton, ExecResult, RawFrame, Screenshot};
+use crate::types::{
+    A11ySnapshot, ClickButton, CursorState, ExecResult, RawFrame, Screenshot, WindowInfo,
+};
 
 /// Boxed `Send` future used for object-safe async traits.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -13,6 +15,16 @@ pub trait ScreenCapture: Send + Sync {
 
     /// Optionally captures raw uncompressed pixels directly, bypassing PNG encode/decode.
     fn capture_raw(&self) -> BoxFuture<'_, CuResult<Option<RawFrame>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Returns the current cursor position and optional shape, if supported.
+    fn cursor_state(&self) -> BoxFuture<'_, CuResult<Option<CursorState>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Returns the currently focused window metadata, if supported.
+    fn active_window(&self) -> BoxFuture<'_, CuResult<Option<WindowInfo>>> {
         Box::pin(async { Ok(None) })
     }
 }

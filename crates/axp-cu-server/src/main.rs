@@ -4,6 +4,7 @@
 mod a11y_cache;
 mod backend;
 mod coherence;
+mod crop;
 mod doctor;
 mod media;
 mod provider;

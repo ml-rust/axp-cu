@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CuError, CuResult};
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
+const HASH_MIX_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// Horizontal sample resolution of [`LumaGrid`].
 pub const LUMA_GRID_WIDTH: usize = 256;
@@ -88,15 +88,76 @@ pub struct FrameDelta {
     pub total_tiles: u32,
 }
 
-/// Computes the 64-bit FNV-1a hash of an arbitrary byte slice.
+#[inline]
+fn mix_word(hash: u64, word: u64) -> u64 {
+    let h = (hash ^ word).wrapping_mul(HASH_MIX_MUL);
+    h ^ (h >> 32)
+}
+
+/// Computes a fast 64-bit chunked hash of an arbitrary byte slice.
 #[must_use]
 pub fn hash_frame(bytes: &[u8]) -> u64 {
-    let mut hash = FNV1A_OFFSET_BASIS;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV1A_PRIME);
+    let mut hash = FNV1A_OFFSET_BASIS ^ (bytes.len() as u64);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
+        hash = mix_word(hash, word);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        hash = mix_word(hash, u64::from_le_bytes(tail));
     }
     hash
+}
+
+/// Converts raw pixel data in `fmt` to tightly packed 24-bit `Rgb8` and
+/// computes its [`hash_frame`]-equivalent 64-bit hash in a single pass.
+#[must_use]
+pub fn convert_and_hash_rgb8(data: &[u8], fmt: PixelFormat) -> (Vec<u8>, u64) {
+    match fmt {
+        PixelFormat::Rgb8 => {
+            let rgb = data.to_vec();
+            let hash = hash_frame(&rgb);
+            (rgb, hash)
+        }
+        PixelFormat::Rgba8 | PixelFormat::Bgra8 => {
+            let pixels = data.len() / 4;
+            let rgb_len = pixels * 3;
+            let mut rgb = Vec::with_capacity(rgb_len);
+            let mut hash = FNV1A_OFFSET_BASIS ^ (rgb_len as u64);
+            let mut stage = [0u8; 8];
+            let mut stage_len = 0usize;
+
+            let (pixels_4, _) = data.as_chunks::<4>();
+            for &[c0, c1, c2, _] in pixels_4 {
+                let (r, g, b) = match fmt {
+                    PixelFormat::Rgba8 => (c0, c1, c2),
+                    PixelFormat::Bgra8 => (c2, c1, c0),
+                    PixelFormat::Rgb8 => unreachable!(),
+                };
+                rgb.push(r);
+                rgb.push(g);
+                rgb.push(b);
+
+                for byte in [r, g, b] {
+                    stage[stage_len] = byte;
+                    stage_len += 1;
+                    if stage_len == 8 {
+                        hash = mix_word(hash, u64::from_le_bytes(stage));
+                        stage_len = 0;
+                    }
+                }
+            }
+
+            if stage_len > 0 {
+                stage[stage_len..].fill(0);
+                hash = mix_word(hash, u64::from_le_bytes(stage));
+            }
+
+            (rgb, hash)
+        }
+    }
 }
 
 /// Computes a tile-grid delta between `prev` and `curr` raw pixel buffers.
@@ -308,15 +369,14 @@ fn tile_exceeds_threshold(
                         .zip(c_row.iter())
                         .any(|(&a, &b)| a.abs_diff(b) > threshold),
                     PixelFormat::Rgba8 | PixelFormat::Bgra8 => p_row
-                        .chunks_exact(4)
-                        .zip(c_row.chunks_exact(4))
-                        .any(|(p, c)| match (p, c) {
-                            ([pr, pg, pb, _], [cr, cg, cb, _]) => {
-                                pr.abs_diff(*cr) > threshold
-                                    || pg.abs_diff(*cg) > threshold
-                                    || pb.abs_diff(*cb) > threshold
-                            }
-                            _ => false,
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(c_row.as_chunks::<4>().0.iter())
+                        .any(|([pr, pg, pb, _], [cr, cg, cb, _])| {
+                            pr.abs_diff(*cr) > threshold
+                                || pg.abs_diff(*cg) > threshold
+                                || pb.abs_diff(*cb) > threshold
                         }),
                 }
             });
@@ -379,10 +439,8 @@ pub fn convert_to_rgb8(
                 CuError::InvalidInput("RGB8 output size overflows usize".to_string())
             })?;
             let mut out = Vec::with_capacity(out_len);
-            for px in bytes.chunks_exact(4) {
-                if let [r, g, b, _] = px {
-                    out.extend_from_slice(&[*r, *g, *b]);
-                }
+            for &[r, g, b, _] in bytes.as_chunks::<4>().0 {
+                out.extend_from_slice(&[r, g, b]);
             }
             Ok(out)
         }
@@ -391,10 +449,8 @@ pub fn convert_to_rgb8(
                 CuError::InvalidInput("RGB8 output size overflows usize".to_string())
             })?;
             let mut out = Vec::with_capacity(out_len);
-            for px in bytes.chunks_exact(4) {
-                if let [b, g, r, _] = px {
-                    out.extend_from_slice(&[*r, *g, *b]);
-                }
+            for &[b, g, r, _] in bytes.as_chunks::<4>().0 {
+                out.extend_from_slice(&[r, g, b]);
             }
             Ok(out)
         }
@@ -760,7 +816,7 @@ mod tests {
         let prev = make_frame(64, 64, PixelFormat::Rgba8, 40);
         let mut curr = prev.clone();
         // Mutate alpha bytes across the entire frame well beyond threshold.
-        for px in curr.chunks_exact_mut(4) {
+        for px in curr.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
 
@@ -822,7 +878,7 @@ mod tests {
         assert_eq!(PixelFormat::Bgra8.bytes_per_pixel(), 4);
         let prev = make_frame(64, 64, PixelFormat::Bgra8, 30);
         let mut curr = prev.clone();
-        for px in curr.chunks_exact_mut(4) {
+        for px in curr.as_chunks_mut::<4>().0 {
             px[3] = 250;
         }
         let delta = compute_frame_delta(
@@ -933,5 +989,23 @@ mod tests {
                 height: 10,
             }
         );
+    }
+
+    #[test]
+    fn convert_and_hash_rgb8_matches_hash_frame() {
+        for pixels in [0usize, 1, 2, 3, 5, 8, 11, 64] {
+            let rgba: Vec<u8> = (0..pixels * 4)
+                .map(|i| (i as u8).wrapping_mul(31))
+                .collect();
+            let (rgb_from_rgba, hash_rgba) = convert_and_hash_rgb8(&rgba, PixelFormat::Rgba8);
+            assert_eq!(hash_rgba, hash_frame(&rgb_from_rgba));
+
+            let (rgb_from_bgra, hash_bgra) = convert_and_hash_rgb8(&rgba, PixelFormat::Bgra8);
+            assert_eq!(hash_bgra, hash_frame(&rgb_from_bgra));
+
+            let (rgb_from_rgb, hash_rgb) = convert_and_hash_rgb8(&rgb_from_rgba, PixelFormat::Rgb8);
+            assert_eq!(rgb_from_rgb, rgb_from_rgba);
+            assert_eq!(hash_rgb, hash_rgba);
+        }
     }
 }

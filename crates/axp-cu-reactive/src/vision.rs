@@ -105,7 +105,7 @@ pub fn detect_grid_target_from_rgb(
             for py in sy0..sy1 {
                 let row_offset = py * stride;
                 let row_slice = &rgb[row_offset + x_byte_start..row_offset + x_byte_end];
-                for px in row_slice.chunks_exact(3) {
+                for px in row_slice.as_chunks::<3>().0 {
                     let r = i32::from(px[0]);
                     let g = i32::from(px[1]);
                     let b = i32::from(px[2]);

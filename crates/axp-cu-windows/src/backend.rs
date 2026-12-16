@@ -1,6 +1,6 @@
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, ExecResult, InputInjector,
-    RawFrame, ScreenCapture, Screenshot, ShellExecutor,
+    A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, CursorState, ExecResult,
+    InputInjector, RawFrame, ScreenCapture, Screenshot, ShellExecutor, WindowInfo,
 };
 
 use crate::{a11y, capture, input, shell};
@@ -44,6 +44,30 @@ impl ScreenCapture for WindowsBackend {
                 }
             }
             capture::capture_screen().await
+        })
+    }
+
+    fn cursor_state(&self) -> BoxFuture<'_, CuResult<Option<CursorState>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(res) = tokio::task::spawn_blocking(crate::native::cursor_state).await {
+                    return res;
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    fn active_window(&self) -> BoxFuture<'_, CuResult<Option<WindowInfo>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(res) = tokio::task::spawn_blocking(crate::native::active_window).await {
+                    return res;
+                }
+            }
+            Ok(None)
         })
     }
 }

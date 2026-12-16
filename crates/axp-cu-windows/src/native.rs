@@ -1,13 +1,43 @@
+use std::sync::{LazyLock, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axp_cu_core::{
-    ClickButton, CuError, CuResult, DisplayGeometry, ExecResult, PixelFormat, RawFrame,
+    ClickButton, CuError, CuResult, CursorState, DisplayGeometry, ExecResult, InputCoordSpace,
+    PixelFormat, RawFrame, Rect, WindowInfo,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
-use xcap::Monitor;
+use xcap::{Monitor, Window};
 
 const DOUBLE_CLICK_DELAY: Duration = Duration::from_millis(30);
+const MONITOR_CACHE_TTL: Duration = Duration::from_secs(2);
+const WINDOW_CACHE_TTL: Duration = Duration::from_millis(300);
+
+static MONITOR_CACHE: LazyLock<Mutex<Option<(Instant, Vec<Monitor>)>>> =
+    LazyLock::new(|| Mutex::new(None));
+static WINDOW_CACHE: LazyLock<Mutex<Option<(Instant, Option<WindowInfo>)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn cached_monitors() -> CuResult<Vec<Monitor>> {
+    let mut guard = MONITOR_CACHE
+        .lock()
+        .map_err(|_| CuError::Backend("monitor cache lock poisoned".to_string()))?;
+    if let Some((ts, monitors)) = guard.as_ref()
+        && ts.elapsed() < MONITOR_CACHE_TTL
+    {
+        return Ok(monitors.clone());
+    }
+    let monitors = Monitor::all()
+        .map_err(|err| CuError::Backend(format!("xcap Monitor::all failed: {err}")))?;
+    *guard = Some((Instant::now(), monitors.clone()));
+    Ok(monitors)
+}
+
+fn invalidate_monitor_cache() {
+    if let Ok(mut guard) = MONITOR_CACHE.lock() {
+        *guard = None;
+    }
+}
 
 fn ok_exec_result() -> ExecResult {
     ExecResult {
@@ -43,17 +73,65 @@ fn select_primary(monitors: Vec<Monitor>) -> CuResult<Monitor> {
 }
 
 /// Captures the primary Windows display directly into an uncompressed RGBA8 [`RawFrame`].
+pub(crate) fn cursor_state() -> CuResult<Option<CursorState>> {
+    let enigo = new_enigo()?;
+    let (x, y) = enigo
+        .location()
+        .map_err(|err| CuError::Backend(format!("enigo mouse location failed: {err}")))?;
+    Ok(Some(CursorState {
+        x,
+        y,
+        coord_space: InputCoordSpace::PhysicalPixels,
+        shape: None,
+    }))
+}
+
+pub(crate) fn active_window() -> CuResult<Option<WindowInfo>> {
+    if let Ok(guard) = WINDOW_CACHE.lock()
+        && let Some((ts, cached)) = guard.as_ref()
+        && ts.elapsed() < WINDOW_CACHE_TTL
+    {
+        return Ok(cached.clone());
+    }
+
+    let windows =
+        Window::all().map_err(|err| CuError::Backend(format!("xcap Window::all failed: {err}")))?;
+    let info = windows
+        .into_iter()
+        .find(|w| !w.is_minimized().unwrap_or(false) && w.title().is_ok_and(|t| !t.is_empty()))
+        .map(|w| {
+            let title = w.title().unwrap_or_default();
+            let bounds = match (w.x(), w.y(), w.width(), w.height()) {
+                (Ok(x), Ok(y), Ok(width), Ok(height)) => Some(Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                }),
+                _ => None,
+            };
+            WindowInfo {
+                title,
+                bounds,
+                focused: true,
+            }
+        });
+
+    if let Ok(mut guard) = WINDOW_CACHE.lock() {
+        *guard = Some((Instant::now(), info.clone()));
+    }
+    Ok(info)
+}
+
 pub(crate) fn capture_raw() -> CuResult<RawFrame> {
-    let monitors = Monitor::all()
-        .map_err(|err| CuError::Backend(format!("xcap Monitor::all failed: {err}")))?;
+    let monitors = cached_monitors()?;
     let mut monitor = select_primary(monitors)?;
 
     let img = match monitor.capture_image() {
         Ok(img) => img,
         Err(_) => {
-            let retry_monitors = Monitor::all().map_err(|err| {
-                CuError::Backend(format!("xcap Monitor::all retry failed: {err}"))
-            })?;
+            invalidate_monitor_cache();
+            let retry_monitors = cached_monitors()?;
             monitor = select_primary(retry_monitors)?;
             monitor
                 .capture_image()
@@ -89,6 +167,11 @@ pub(crate) fn capture_raw() -> CuResult<RawFrame> {
             width_pt,
             height_pt,
             scale_factor,
+            physical_origin_x: origin_x,
+            physical_origin_y: origin_y,
+            physical_width: width,
+            physical_height: height,
+            input_space: InputCoordSpace::PhysicalPixels,
         }),
     })
 }

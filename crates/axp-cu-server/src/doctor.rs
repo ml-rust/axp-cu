@@ -403,6 +403,7 @@ mod tests {
             width_pt: 1440,
             height_pt: 900,
             scale_factor: 2.0,
+            ..DisplayGeometry::default()
         };
         let backend = MockRawBackend {
             width: 2880,

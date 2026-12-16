@@ -111,13 +111,13 @@ impl<B: A11yReader + Send + Sync + 'static> A11yCache<B> {
     /// multi-threaded Tokio runtime.
     pub fn invalidate_and_prefetch(self: &Arc<Self>) {
         self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                let this = Arc::clone(self);
-                handle.spawn(async move {
-                    let _ = this.get_or_refresh().await;
-                });
-            }
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            let this = Arc::clone(self);
+            handle.spawn(async move {
+                let _ = this.get_or_refresh().await;
+            });
         }
     }
 

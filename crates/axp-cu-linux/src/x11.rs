@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use axp_cu_core::{
-    ClickButton, CuError, CuResult, DisplayGeometry, ExecResult, PixelFormat, RawFrame,
+    ClickButton, CuError, CuResult, CursorState, DisplayGeometry, ExecResult, InputCoordSpace,
+    PixelFormat, RawFrame, Rect, WindowInfo,
 };
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xproto::{self, ConnectionExt as _, ImageFormat, ImageOrder, Window};
@@ -199,8 +200,8 @@ impl<'a> PressedButtonGuard<'a> {
     }
 
     fn release(mut self) -> CuResult<()> {
-        if let Some(button_code) = self.button.take() {
-            if let Err(err) = self.conn.xtest_fake_input(
+        if let Some(button_code) = self.button.take()
+            && let Err(err) = self.conn.xtest_fake_input(
                 xproto::BUTTON_RELEASE_EVENT,
                 button_code,
                 x11rb::CURRENT_TIME,
@@ -208,12 +209,12 @@ impl<'a> PressedButtonGuard<'a> {
                 0,
                 0,
                 0,
-            ) {
-                self.button = Some(button_code);
-                return Err(CuError::Transport(format!(
-                    "XTest button release failed: {err}"
-                )));
-            }
+            )
+        {
+            self.button = Some(button_code);
+            return Err(CuError::Transport(format!(
+                "XTest button release failed: {err}"
+            )));
         }
         Ok(())
     }
@@ -283,6 +284,7 @@ pub(crate) struct X11Client {
     root: Window,
     min_keycode: u8,
     max_keycode: u8,
+    has_xfixes: bool,
 }
 
 impl X11Client {
@@ -309,11 +311,17 @@ impl X11Client {
             ));
         }
 
+        let has_xfixes = x11rb::protocol::xfixes::query_version(&conn, 4, 0)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some();
+
         Ok(Self {
             conn,
             root,
             min_keycode,
             max_keycode,
+            has_xfixes,
         })
     }
 
@@ -447,15 +455,13 @@ impl X11Client {
                     .find(|d| d.depth == reply.depth)
             })
             .and_then(|depth| depth.visuals.iter().find(|v| v.visual_id == reply.visual))
-        {
-            if (visual.red_mask, visual.green_mask, visual.blue_mask)
+            && (visual.red_mask, visual.green_mask, visual.blue_mask)
                 != (0x00FF_0000, 0x0000_FF00, 0x0000_00FF)
-            {
-                return Err(CuError::Backend(format!(
-                    "unsupported X11 visual RGB masks (R=0x{:08x}, G=0x{:08x}, B=0x{:08x})",
-                    visual.red_mask, visual.green_mask, visual.blue_mask
-                )));
-            }
+        {
+            return Err(CuError::Backend(format!(
+                "unsupported X11 visual RGB masks (R=0x{:08x}, G=0x{:08x}, B=0x{:08x})",
+                visual.red_mask, visual.green_mask, visual.blue_mask
+            )));
         }
 
         let expected_len = usize::try_from(width)
@@ -482,8 +488,130 @@ impl X11Client {
                 width_pt: width,
                 height_pt: height,
                 scale_factor: 1.0,
+                physical_origin_x: 0,
+                physical_origin_y: 0,
+                physical_width: width,
+                physical_height: height,
+                input_space: InputCoordSpace::PhysicalPixels,
             }),
         })
+    }
+
+    pub(crate) fn cursor_state(&self) -> CuResult<Option<CursorState>> {
+        let ptr = self
+            .conn
+            .query_pointer(self.root)
+            .map_err(|err| CuError::Transport(format!("X11 query_pointer failed: {err}")))?
+            .reply()
+            .map_err(|err| CuError::Backend(format!("X11 query_pointer reply failed: {err}")))?;
+
+        if self.has_xfixes {
+            let _ = x11rb::protocol::xfixes::get_cursor_image(&self.conn)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok());
+        }
+
+        Ok(Some(CursorState {
+            x: i32::from(ptr.root_x),
+            y: i32::from(ptr.root_y),
+            coord_space: InputCoordSpace::PhysicalPixels,
+            shape: None,
+        }))
+    }
+
+    pub(crate) fn active_window(&self) -> CuResult<Option<WindowInfo>> {
+        let net_active = self
+            .conn
+            .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+            .map_err(|err| CuError::Transport(format!("X11 intern_atom failed: {err}")))?
+            .reply()
+            .map_err(|err| CuError::Backend(format!("X11 intern_atom reply failed: {err}")))?
+            .atom;
+
+        let prop = self
+            .conn
+            .get_property(
+                false,
+                self.root,
+                net_active,
+                x11rb::protocol::xproto::AtomEnum::WINDOW,
+                0,
+                1,
+            )
+            .map_err(|err| CuError::Transport(format!("X11 get_property failed: {err}")))?
+            .reply()
+            .map_err(|err| CuError::Backend(format!("X11 get_property reply failed: {err}")))?;
+
+        let Some(win) = prop.value32().and_then(|mut iter| iter.next()) else {
+            return Ok(None);
+        };
+        if win == 0 {
+            return Ok(None);
+        }
+
+        let net_wm_name = self
+            .conn
+            .intern_atom(false, b"_NET_WM_NAME")
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom);
+        let utf8_string = self
+            .conn
+            .intern_atom(false, b"UTF8_STRING")
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom);
+
+        let mut title = String::new();
+        if let (Some(name_atom), Some(utf8_atom)) = (net_wm_name, utf8_string)
+            && let Ok(cookie) = self
+                .conn
+                .get_property(false, win, name_atom, utf8_atom, 0, 1024)
+            && let Ok(reply) = cookie.reply()
+        {
+            title = String::from_utf8_lossy(&reply.value).into_owned();
+        }
+        if title.is_empty()
+            && let Ok(cookie) = self.conn.get_property(
+                false,
+                win,
+                x11rb::protocol::xproto::AtomEnum::WM_NAME,
+                x11rb::protocol::xproto::AtomEnum::STRING,
+                0,
+                1024,
+            )
+            && let Ok(reply) = cookie.reply()
+        {
+            title = String::from_utf8_lossy(&reply.value).into_owned();
+        }
+
+        let bounds = self
+            .conn
+            .get_geometry(win)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|geom| {
+                let (x, y) = self
+                    .conn
+                    .translate_coordinates(win, self.root, 0, 0)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map_or((i32::from(geom.x), i32::from(geom.y)), |t| {
+                        (i32::from(t.dst_x), i32::from(t.dst_y))
+                    });
+                Rect {
+                    x,
+                    y,
+                    width: u32::from(geom.width),
+                    height: u32::from(geom.height),
+                }
+            });
+
+        Ok(Some(WindowInfo {
+            title,
+            bounds,
+            focused: true,
+        }))
     }
 
     /// Moves the pointer to `(x, y)` and performs a single or double click via `XTest`.
@@ -612,10 +740,8 @@ impl X11Client {
 
         for (keycode, needs_shift) in sequence {
             let mut guard = PressedKeysGuard::new(&self.conn);
-            if needs_shift {
-                if let Some(shift_kc) = shift_keycode {
-                    guard.press(shift_kc)?;
-                }
+            if needs_shift && let Some(shift_kc) = shift_keycode {
+                guard.press(shift_kc)?;
             }
             guard.press(keycode)?;
             guard.release_all()?;
@@ -690,6 +816,11 @@ mod tests {
                 width_pt: 2,
                 height_pt: 1,
                 scale_factor: 1.0,
+                physical_origin_x: 0,
+                physical_origin_y: 0,
+                physical_width: 2,
+                physical_height: 1,
+                input_space: InputCoordSpace::PhysicalPixels,
             }),
         };
 
