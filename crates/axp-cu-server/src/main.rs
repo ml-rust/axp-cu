@@ -15,10 +15,10 @@ use std::sync::Arc;
 
 use crate::backend::{BackendArg, CuBackend};
 use axp_core::{AxpRuntime, ProviderRegistry};
+use axp_cu_core::InputInjector;
 use axp_transport::{AppState, ServerPolicy};
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
 
 use crate::a11y_cache::A11yCache;
 use crate::media::MediaCache;
@@ -132,20 +132,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend.label()
     );
 
-    let (tx, rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = tx.send(());
-    });
-
+    let shutdown_backend = Arc::clone(&backend);
     axum::serve(NoDelayTcpListener(listener), router)
         .with_graceful_shutdown(async move {
-            let _ = rx.await;
+            shutdown_signal().await;
+            let _ = shutdown_backend.release_all_inputs().await;
             app_state.runtime.shutdown();
         })
         .await?;
 
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,14 @@
 use std::fmt::Write as _;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 
 use axp_cu_core::{ClickButton, CuError, CuResult, ExecResult};
+#[cfg(target_os = "macos")]
+use tokio::io::AsyncWriteExt;
+#[cfg(target_os = "macos")]
+use tokio::process::Command;
 
 const MAX_SCREEN_COORD: i32 = 32_767;
 pub(crate) const MAX_SCROLL_CLICKS: u32 = 1_000;
@@ -58,6 +66,11 @@ pub(crate) fn validate_hotkey(keys: &[String]) -> CuResult<()> {
         ));
     }
     Ok(())
+}
+
+pub(crate) fn validate_key(key: &str) -> CuResult<u16> {
+    map_macos_keycode(key)
+        .ok_or_else(|| CuError::InvalidInput(format!("unsupported macOS key: {key:?}")))
 }
 
 /// Splits `text` into valid UTF-8 chunks each occupying at most `max_units` UTF-16 code units,
@@ -163,6 +176,15 @@ pub(crate) fn map_macos_keycode(key: &str) -> Option<u16> {
         "right" => Some(124),
         "down" => Some(125),
         "up" => Some(126),
+        "cmd" | "command" | "meta" | "super" | "win" | "super_l" | "meta_l" => Some(55),
+        "super_r" | "meta_r" | "rcommand" | "rcmd" => Some(54),
+        "shift" | "lshift" | "shift_l" => Some(56),
+        "rshift" | "shift_r" => Some(60),
+        "capslock" | "caps_lock" => Some(57),
+        "alt" | "option" | "opt" | "lalt" | "alt_l" => Some(58),
+        "ralt" | "alt_r" | "roption" => Some(61),
+        "ctrl" | "control" | "lctrl" | "ctrl_l" | "control_l" => Some(59),
+        "rctrl" | "ctrl_r" | "control_r" => Some(62),
         _ => None,
     }
 }
@@ -326,6 +348,157 @@ pub async fn scroll(x: i32, y: i32, clicks: i32) -> CuResult<ExecResult> {
     }
     let script = build_scroll_jxa(x, y, clicks);
     run_jxa(&script).await
+}
+
+/// Builds a JXA script that moves the pointer to `(x, y)`.
+#[must_use]
+pub fn build_mouse_move_jxa(x: i32, y: i32, held_button: Option<ClickButton>) -> String {
+    let (ev_type, cg_btn) = match held_button {
+        Some(ClickButton::Left) => ("$.kCGEventLeftMouseDragged", "$.kCGMouseButtonLeft"),
+        Some(ClickButton::Right) => ("$.kCGEventRightMouseDragged", "$.kCGMouseButtonRight"),
+        Some(ClickButton::Middle) => ("$.kCGEventOtherMouseDragged", "$.kCGMouseButtonCenter"),
+        None => ("$.kCGEventMouseMoved", "$.kCGMouseButtonLeft"),
+    };
+    format!(
+        "ObjC.import('CoreGraphics');\n\
+         const pt = {{ x: {x}, y: {y} }};\n\
+         const ev = $.CGEventCreateMouseEvent(null, {ev_type}, pt, {cg_btn});\n\
+         $.CGEventPost($.kCGHIDEventTap, ev);"
+    )
+}
+
+/// Builds a JXA script that presses or releases a mouse button at `(x, y)`.
+#[must_use]
+pub fn build_mouse_button_jxa(x: i32, y: i32, button: ClickButton, down: bool) -> String {
+    let (ev_type, cg_btn) = match (button, down) {
+        (ClickButton::Left, true) => ("$.kCGEventLeftMouseDown", "$.kCGMouseButtonLeft"),
+        (ClickButton::Left, false) => ("$.kCGEventLeftMouseUp", "$.kCGMouseButtonLeft"),
+        (ClickButton::Right, true) => ("$.kCGEventRightMouseDown", "$.kCGMouseButtonRight"),
+        (ClickButton::Right, false) => ("$.kCGEventRightMouseUp", "$.kCGMouseButtonRight"),
+        (ClickButton::Middle, true) => ("$.kCGEventOtherMouseDown", "$.kCGMouseButtonCenter"),
+        (ClickButton::Middle, false) => ("$.kCGEventOtherMouseUp", "$.kCGMouseButtonCenter"),
+    };
+    format!(
+        "ObjC.import('CoreGraphics');\n\
+         const pt = {{ x: {x}, y: {y} }};\n\
+         const ev = $.CGEventCreateMouseEvent(null, {ev_type}, pt, {cg_btn});\n\
+         $.CGEventSetIntegerValueField(ev, $.kCGMouseEventClickState, 1);\n\
+         $.CGEventPost($.kCGHIDEventTap, ev);"
+    )
+}
+
+pub async fn mouse_move(x: i32, y: i32, held_button: Option<ClickButton>) -> CuResult<ExecResult> {
+    validate_coords(x, y)?;
+    run_jxa(&build_mouse_move_jxa(x, y, held_button)).await
+}
+
+pub async fn mouse_move_rel(
+    dx: i32,
+    dy: i32,
+    held_button: Option<ClickButton>,
+) -> CuResult<ExecResult> {
+    validate_coords(dx, dy)?;
+    let (ev_type, cg_btn) = match held_button {
+        Some(ClickButton::Left) => ("$.kCGEventLeftMouseDragged", "$.kCGMouseButtonLeft"),
+        Some(ClickButton::Right) => ("$.kCGEventRightMouseDragged", "$.kCGMouseButtonRight"),
+        Some(ClickButton::Middle) => ("$.kCGEventOtherMouseDragged", "$.kCGMouseButtonCenter"),
+        None => ("$.kCGEventMouseMoved", "$.kCGMouseButtonLeft"),
+    };
+    let script = format!(
+        "ObjC.import('CoreGraphics');\n\
+         const cur = $.CGEventGetLocation($.CGEventCreate(null));\n\
+         const pt = {{ x: cur.x + {dx}, y: cur.y + {dy} }};\n\
+         const ev = $.CGEventCreateMouseEvent(null, {ev_type}, pt, {cg_btn});\n\
+         $.CGEventSetIntegerValueField(ev, $.kCGMouseEventDeltaX, {dx});\n\
+         $.CGEventSetIntegerValueField(ev, $.kCGMouseEventDeltaY, {dy});\n\
+         $.CGEventPost($.kCGHIDEventTap, ev);"
+    );
+    run_jxa(&script).await
+}
+
+pub async fn mouse_down(x: i32, y: i32, button: ClickButton) -> CuResult<ExecResult> {
+    validate_coords(x, y)?;
+    run_jxa(&build_mouse_button_jxa(x, y, button, true)).await
+}
+
+pub async fn mouse_up(x: i32, y: i32, button: ClickButton) -> CuResult<ExecResult> {
+    validate_coords(x, y)?;
+    run_jxa(&build_mouse_button_jxa(x, y, button, false)).await
+}
+
+pub async fn key_down(key: &str) -> CuResult<ExecResult> {
+    let code = validate_key(key)?;
+    let script = format!(
+        "ObjC.import('CoreGraphics');\n\
+         const ev = $.CGEventCreateKeyboardEvent(null, {code}, true);\n\
+         $.CGEventPost($.kCGHIDEventTap, ev);"
+    );
+    run_jxa(&script).await
+}
+
+pub async fn key_up(key: &str) -> CuResult<ExecResult> {
+    let code = validate_key(key)?;
+    let script = format!(
+        "ObjC.import('CoreGraphics');\n\
+         const ev = $.CGEventCreateKeyboardEvent(null, {code}, false);\n\
+         $.CGEventPost($.kCGHIDEventTap, ev);"
+    );
+    run_jxa(&script).await
+}
+
+pub async fn set_clipboard(bytes: &[u8]) -> CuResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| CuError::Backend(format!("failed to spawn pbcopy: {e}")))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(bytes)
+                .await
+                .map_err(|e| CuError::Backend(format!("failed to write to pbcopy stdin: {e}")))?;
+            drop(stdin);
+        }
+
+        let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .map_err(|_| CuError::Backend("pbcopy timed out after 2s".into()))?
+            .map_err(|e| CuError::Backend(format!("pbcopy wait failed: {e}")))?;
+
+        if !status.success() {
+            return Err(CuError::Backend(format!("pbcopy exited with {status}")));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bytes;
+        Err(CuError::Backend("axp-cu-macos requires macOS".into()))
+    }
+}
+
+pub async fn get_clipboard() -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        let fut = Command::new("pbpaste").kill_on_drop(true).output();
+        let out = tokio::time::timeout(Duration::from_secs(1), fut)
+            .await
+            .ok()?
+            .ok()?;
+        if out.status.success() {
+            Some(out.stdout)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 async fn run_jxa(script: &str) -> CuResult<ExecResult> {

@@ -48,12 +48,25 @@ fn ok_exec_result() -> ExecResult {
     }
 }
 
-fn new_enigo() -> CuResult<Enigo> {
-    Enigo::new(&Settings {
-        release_keys_when_dropped: true,
-        ..Settings::default()
-    })
-    .map_err(|err| CuError::Backend(format!("enigo initialization failed: {err}")))
+pub(crate) fn with_enigo<T>(
+    slot: &Mutex<Option<Enigo>>,
+    op: impl FnOnce(&mut Enigo) -> CuResult<T>,
+) -> CuResult<T> {
+    let mut guard = slot
+        .lock()
+        .map_err(|_| CuError::Backend("enigo mutex poisoned".to_string()))?;
+    if guard.is_none() {
+        let instance = Enigo::new(&Settings {
+            release_keys_when_dropped: false,
+            ..Settings::default()
+        })
+        .map_err(|err| CuError::Backend(format!("enigo initialization failed: {err}")))?;
+        *guard = Some(instance);
+    }
+    match guard.as_mut() {
+        Some(enigo) => op(enigo),
+        None => Err(CuError::Backend("enigo missing after init".to_string())),
+    }
 }
 
 fn select_primary(monitors: Vec<Monitor>) -> CuResult<Monitor> {
@@ -72,18 +85,19 @@ fn select_primary(monitors: Vec<Monitor>) -> CuResult<Monitor> {
         .ok_or_else(|| CuError::Backend("no Windows displays found".to_string()))
 }
 
-/// Captures the primary Windows display directly into an uncompressed RGBA8 [`RawFrame`].
-pub(crate) fn cursor_state() -> CuResult<Option<CursorState>> {
-    let enigo = new_enigo()?;
-    let (x, y) = enigo
-        .location()
-        .map_err(|err| CuError::Backend(format!("enigo mouse location failed: {err}")))?;
-    Ok(Some(CursorState {
-        x,
-        y,
-        coord_space: InputCoordSpace::PhysicalPixels,
-        shape: None,
-    }))
+/// Queries the current cursor position via `enigo`.
+pub(crate) fn cursor_state(slot: &Mutex<Option<Enigo>>) -> CuResult<Option<CursorState>> {
+    with_enigo(slot, |enigo| {
+        let (x, y) = enigo
+            .location()
+            .map_err(|err| CuError::Backend(format!("enigo mouse location failed: {err}")))?;
+        Ok(Some(CursorState {
+            x,
+            y,
+            coord_space: InputCoordSpace::PhysicalPixels,
+            shape: None,
+        }))
+    })
 }
 
 pub(crate) fn active_window() -> CuResult<Option<WindowInfo>> {
@@ -192,10 +206,12 @@ fn map_enigo_key(key: &str) -> CuResult<Key> {
 
     let lower = trimmed.to_ascii_lowercase();
     let mapped = match lower.as_str() {
-        "ctrl" | "control" | "lctrl" | "rctrl" => Some(Key::Control),
-        "alt" | "lalt" | "ralt" => Some(Key::Alt),
-        "shift" | "lshift" | "rshift" => Some(Key::Shift),
-        "win" | "meta" | "super" | "cmd" => Some(Key::Meta),
+        "ctrl" | "control" | "lctrl" | "rctrl" | "ctrl_l" | "ctrl_r" | "control_l"
+        | "control_r" => Some(Key::Control),
+        "alt" | "lalt" | "ralt" | "alt_l" | "alt_r" | "option" | "opt" => Some(Key::Alt),
+        "shift" | "lshift" | "rshift" | "shift_l" | "shift_r" => Some(Key::Shift),
+        "win" | "windows" | "meta" | "super" | "cmd" | "command" | "super_l" | "super_r"
+        | "meta_l" | "meta_r" => Some(Key::Meta),
         "enter" | "return" => Some(Key::Return),
         "tab" => Some(Key::Tab),
         "esc" | "escape" => Some(Key::Escape),
@@ -243,43 +259,143 @@ fn map_enigo_key(key: &str) -> CuResult<Key> {
     )))
 }
 
+pub(crate) fn mouse_move(slot: &Mutex<Option<Enigo>>, x: i32, y: i32) -> CuResult<ExecResult> {
+    with_enigo(slot, |enigo| {
+        enigo
+            .move_mouse(x, y, Coordinate::Abs)
+            .map_err(|err| CuError::Backend(format!("enigo move_mouse failed: {err}")))?;
+        Ok(ok_exec_result())
+    })
+}
+
+pub(crate) fn mouse_move_rel(
+    slot: &Mutex<Option<Enigo>>,
+    dx: i32,
+    dy: i32,
+) -> CuResult<ExecResult> {
+    with_enigo(slot, |enigo| {
+        enigo
+            .move_mouse(dx, dy, Coordinate::Rel)
+            .map_err(|err| CuError::Backend(format!("enigo relative move_mouse failed: {err}")))?;
+        Ok(ok_exec_result())
+    })
+}
+
+pub(crate) fn mouse_down(
+    slot: &Mutex<Option<Enigo>>,
+    x: i32,
+    y: i32,
+    button: ClickButton,
+) -> CuResult<ExecResult> {
+    with_enigo(slot, |enigo| {
+        enigo
+            .move_mouse(x, y, Coordinate::Abs)
+            .map_err(|err| CuError::Backend(format!("enigo move_mouse failed: {err}")))?;
+        enigo
+            .button(map_enigo_button(button), Direction::Press)
+            .map_err(|err| CuError::Backend(format!("enigo button press failed: {err}")))?;
+        Ok(ok_exec_result())
+    })
+}
+
+pub(crate) fn mouse_up(
+    slot: &Mutex<Option<Enigo>>,
+    x: i32,
+    y: i32,
+    button: ClickButton,
+) -> CuResult<ExecResult> {
+    with_enigo(slot, |enigo| {
+        enigo
+            .move_mouse(x, y, Coordinate::Abs)
+            .map_err(|err| CuError::Backend(format!("enigo move_mouse failed: {err}")))?;
+        enigo
+            .button(map_enigo_button(button), Direction::Release)
+            .map_err(|err| CuError::Backend(format!("enigo button release failed: {err}")))?;
+        Ok(ok_exec_result())
+    })
+}
+
+pub(crate) fn mouse_up_current(
+    slot: &Mutex<Option<Enigo>>,
+    button: ClickButton,
+) -> CuResult<ExecResult> {
+    with_enigo(slot, |enigo| {
+        enigo
+            .button(map_enigo_button(button), Direction::Release)
+            .map_err(|err| CuError::Backend(format!("enigo button release failed: {err}")))?;
+        Ok(ok_exec_result())
+    })
+}
+
+pub(crate) fn key_down(slot: &Mutex<Option<Enigo>>, key: &str) -> CuResult<ExecResult> {
+    let mapped = map_enigo_key(key)?;
+    with_enigo(slot, |enigo| {
+        enigo
+            .key(mapped, Direction::Press)
+            .map_err(|err| CuError::Backend(format!("enigo key press failed: {err}")))?;
+        Ok(ok_exec_result())
+    })
+}
+
+pub(crate) fn key_up(slot: &Mutex<Option<Enigo>>, key: &str) -> CuResult<ExecResult> {
+    let mapped = map_enigo_key(key)?;
+    with_enigo(slot, |enigo| {
+        enigo
+            .key(mapped, Direction::Release)
+            .map_err(|err| CuError::Backend(format!("enigo key release failed: {err}")))?;
+        Ok(ok_exec_result())
+    })
+}
+
 /// Injects a mouse click at `(x, y)` via Win32 `SendInput`.
-pub(crate) fn click(x: i32, y: i32, button: ClickButton, double: bool) -> CuResult<ExecResult> {
-    let mut enigo = new_enigo()?;
-    enigo
-        .move_mouse(x, y, Coordinate::Abs)
-        .map_err(|err| CuError::Backend(format!("enigo move_mouse failed: {err}")))?;
-    let btn = map_enigo_button(button);
-    enigo
-        .button(btn, Direction::Click)
-        .map_err(|err| CuError::Backend(format!("enigo click failed: {err}")))?;
-    if double {
-        thread::sleep(DOUBLE_CLICK_DELAY);
+pub(crate) fn click(
+    slot: &Mutex<Option<Enigo>>,
+    x: i32,
+    y: i32,
+    button: ClickButton,
+    double: bool,
+) -> CuResult<ExecResult> {
+    with_enigo(slot, |enigo| {
+        enigo
+            .move_mouse(x, y, Coordinate::Abs)
+            .map_err(|err| CuError::Backend(format!("enigo move_mouse failed: {err}")))?;
+        let btn = map_enigo_button(button);
         enigo
             .button(btn, Direction::Click)
-            .map_err(|err| CuError::Backend(format!("enigo double-click failed: {err}")))?;
-    }
-    Ok(ok_exec_result())
+            .map_err(|err| CuError::Backend(format!("enigo click failed: {err}")))?;
+        if double {
+            thread::sleep(DOUBLE_CLICK_DELAY);
+            enigo
+                .button(btn, Direction::Click)
+                .map_err(|err| CuError::Backend(format!("enigo double-click failed: {err}")))?;
+        }
+        Ok(ok_exec_result())
+    })
 }
 
 /// Types `text` via Win32 `SendInput`, optionally pressing Enter afterward.
-pub(crate) fn type_text(text: &str, press_enter: bool) -> CuResult<ExecResult> {
-    let mut enigo = new_enigo()?;
-    if !text.is_empty() {
-        enigo
-            .text(text)
-            .map_err(|err| CuError::Backend(format!("enigo text failed: {err}")))?;
-    }
-    if press_enter {
-        enigo
-            .key(Key::Return, Direction::Click)
-            .map_err(|err| CuError::Backend(format!("enigo enter failed: {err}")))?;
-    }
-    Ok(ok_exec_result())
+pub(crate) fn type_text(
+    slot: &Mutex<Option<Enigo>>,
+    text: &str,
+    press_enter: bool,
+) -> CuResult<ExecResult> {
+    with_enigo(slot, |enigo| {
+        if !text.is_empty() {
+            enigo
+                .text(text)
+                .map_err(|err| CuError::Backend(format!("enigo text failed: {err}")))?;
+        }
+        if press_enter {
+            enigo
+                .key(Key::Return, Direction::Click)
+                .map_err(|err| CuError::Backend(format!("enigo enter failed: {err}")))?;
+        }
+        Ok(ok_exec_result())
+    })
 }
 
 /// Presses a keyboard shortcut combination via Win32 `SendInput` with crash-safe key release.
-pub(crate) fn hotkey(keys: &[String]) -> CuResult<ExecResult> {
+pub(crate) fn hotkey(slot: &Mutex<Option<Enigo>>, keys: &[String]) -> CuResult<ExecResult> {
     if keys.is_empty() {
         return Err(CuError::InvalidInput(
             "hotkey requires at least one key".to_string(),
@@ -291,32 +407,39 @@ pub(crate) fn hotkey(keys: &[String]) -> CuResult<ExecResult> {
         mapped.push(map_enigo_key(key)?);
     }
 
-    let mut enigo = new_enigo()?;
-    for &key in &mapped {
-        enigo
-            .key(key, Direction::Press)
-            .map_err(|err| CuError::Backend(format!("enigo key press failed: {err}")))?;
-    }
-    for &key in mapped.iter().rev() {
-        enigo
-            .key(key, Direction::Release)
-            .map_err(|err| CuError::Backend(format!("enigo key release failed: {err}")))?;
-    }
-    Ok(ok_exec_result())
+    with_enigo(slot, |enigo| {
+        for &key in &mapped {
+            enigo
+                .key(key, Direction::Press)
+                .map_err(|err| CuError::Backend(format!("enigo key press failed: {err}")))?;
+        }
+        for &key in mapped.iter().rev() {
+            enigo
+                .key(key, Direction::Release)
+                .map_err(|err| CuError::Backend(format!("enigo key release failed: {err}")))?;
+        }
+        Ok(ok_exec_result())
+    })
 }
 
 /// Moves the cursor to `(x, y)` and scrolls the vertical mouse wheel via Win32 `SendInput`.
-pub(crate) fn scroll(x: i32, y: i32, clicks: i32) -> CuResult<ExecResult> {
-    let mut enigo = new_enigo()?;
-    enigo
-        .move_mouse(x, y, Coordinate::Abs)
-        .map_err(|err| CuError::Backend(format!("enigo move_mouse failed: {err}")))?;
-    if clicks != 0 {
-        // enigo 0.6.1 negates vertical `length` when computing Win32 `WHEEL_DELTA`
-        // (positive scrolls down, negative scrolls up), whereas AXP uses positive = up.
+pub(crate) fn scroll(
+    slot: &Mutex<Option<Enigo>>,
+    x: i32,
+    y: i32,
+    clicks: i32,
+) -> CuResult<ExecResult> {
+    with_enigo(slot, |enigo| {
         enigo
-            .scroll(clicks.saturating_neg(), Axis::Vertical)
-            .map_err(|err| CuError::Backend(format!("enigo scroll failed: {err}")))?;
-    }
-    Ok(ok_exec_result())
+            .move_mouse(x, y, Coordinate::Abs)
+            .map_err(|err| CuError::Backend(format!("enigo move_mouse failed: {err}")))?;
+        if clicks != 0 {
+            // enigo 0.6.1 negates vertical `length` when computing Win32 `WHEEL_DELTA`
+            // (positive scrolls down, negative scrolls up), whereas AXP uses positive = up.
+            enigo
+                .scroll(clicks.saturating_neg(), Axis::Vertical)
+                .map_err(|err| CuError::Backend(format!("enigo scroll failed: {err}")))?;
+        }
+        Ok(ok_exec_result())
+    })
 }

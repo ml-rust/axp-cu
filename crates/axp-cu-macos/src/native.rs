@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use axp_cu_core::{
     ClickButton, CuError, CuResult, CursorState, DisplayGeometry, ExecResult, InputCoordSpace,
-    PixelFormat, RawFrame, Rect, WindowInfo,
+    InputState, PixelFormat, RawFrame, Rect, WindowInfo,
 };
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
@@ -70,12 +70,29 @@ fn new_event_source() -> CuResult<CGEventSource> {
 
 fn modifier_cg_flag(key: &str) -> Option<CGEventFlags> {
     match key.trim().to_ascii_lowercase().as_str() {
-        "cmd" | "command" | "meta" | "super" | "win" => Some(CGEventFlags::CGEventFlagCommand),
-        "shift" => Some(CGEventFlags::CGEventFlagShift),
-        "alt" | "option" | "opt" => Some(CGEventFlags::CGEventFlagAlternate),
-        "ctrl" | "control" => Some(CGEventFlags::CGEventFlagControl),
+        "cmd" | "command" | "meta" | "super" | "win" | "super_l" | "meta_l" | "super_r"
+        | "meta_r" | "rcommand" | "rcmd" => Some(CGEventFlags::CGEventFlagCommand),
+        "shift" | "lshift" | "shift_l" | "rshift" | "shift_r" => {
+            Some(CGEventFlags::CGEventFlagShift)
+        }
+        "alt" | "option" | "opt" | "lalt" | "alt_l" | "ralt" | "alt_r" | "roption" => {
+            Some(CGEventFlags::CGEventFlagAlternate)
+        }
+        "ctrl" | "control" | "lctrl" | "ctrl_l" | "control_l" | "rctrl" | "ctrl_r"
+        | "control_r" => Some(CGEventFlags::CGEventFlagControl),
         _ => None,
     }
+}
+
+/// Computes combined CoreGraphics modifier flags from `InputState`'s currently held keys.
+pub(crate) fn held_cg_flags(state: &InputState) -> CGEventFlags {
+    let mut flags = CGEventFlags::CGEventFlagNull;
+    for key in state.held_keys() {
+        if let Some(flag) = modifier_cg_flag(&key) {
+            flags |= flag;
+        }
+    }
+    flags
 }
 
 pub(crate) fn cursor_state() -> CuResult<Option<CursorState>> {
@@ -224,44 +241,20 @@ impl Drop for PressedKeysGuard {
     }
 }
 
-fn post_mouse_move(source: &CGEventSource, point: CGPoint) -> CuResult<()> {
-    let event = CGEvent::new_mouse_event(
-        source.clone(),
-        CGEventType::MouseMoved,
-        point,
-        CGMouseButton::Left,
-    )
-    .map_err(|()| CuError::Backend("failed to create MouseMoved CGEvent".to_string()))?;
-    event.post(CGEventTapLocation::HID);
-    Ok(())
+fn move_event_kind(held_buttons: &[ClickButton]) -> (CGEventType, CGMouseButton) {
+    if held_buttons.contains(&ClickButton::Left) {
+        (CGEventType::LeftMouseDragged, CGMouseButton::Left)
+    } else if held_buttons.contains(&ClickButton::Right) {
+        (CGEventType::RightMouseDragged, CGMouseButton::Right)
+    } else if held_buttons.contains(&ClickButton::Middle) {
+        (CGEventType::OtherMouseDragged, CGMouseButton::Center)
+    } else {
+        (CGEventType::MouseMoved, CGMouseButton::Left)
+    }
 }
 
-fn post_mouse_click(
-    source: &CGEventSource,
-    point: CGPoint,
-    button: CGMouseButton,
-    down_type: CGEventType,
-    up_type: CGEventType,
-    click_state: i64,
-) -> CuResult<()> {
-    let down = CGEvent::new_mouse_event(source.clone(), down_type, point, button)
-        .map_err(|()| CuError::Backend("failed to create mouse-down CGEvent".to_string()))?;
-    down.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
-    down.post(CGEventTapLocation::HID);
-
-    let up = CGEvent::new_mouse_event(source.clone(), up_type, point, button)
-        .map_err(|()| CuError::Backend("failed to create mouse-up CGEvent".to_string()))?;
-    up.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
-    up.post(CGEventTapLocation::HID);
-    Ok(())
-}
-
-/// Injects a native macOS mouse click at `(x, y)` via CoreGraphics `CGEvent`.
-pub(crate) fn click(x: i32, y: i32, button: ClickButton, double: bool) -> CuResult<ExecResult> {
-    validate_coords(x, y)?;
-    let source = new_event_source()?;
-    let point = CGPoint::new(f64::from(x), f64::from(y));
-    let (cg_button, down_type, up_type) = match button {
+fn mouse_button_mapping(button: ClickButton) -> (CGMouseButton, CGEventType, CGEventType) {
+    match button {
         ClickButton::Left => (
             CGMouseButton::Left,
             CGEventType::LeftMouseDown,
@@ -277,20 +270,194 @@ pub(crate) fn click(x: i32, y: i32, button: ClickButton, double: bool) -> CuResu
             CGEventType::OtherMouseDown,
             CGEventType::OtherMouseUp,
         ),
-    };
+    }
+}
 
-    post_mouse_move(&source, point)?;
-    post_mouse_click(&source, point, cg_button, down_type, up_type, 1)?;
+fn post_mouse_move(
+    source: &CGEventSource,
+    point: CGPoint,
+    held_buttons: &[ClickButton],
+    flags: CGEventFlags,
+) -> CuResult<()> {
+    let (ev_type, cg_btn) = move_event_kind(held_buttons);
+    let event = CGEvent::new_mouse_event(source.clone(), ev_type, point, cg_btn)
+        .map_err(|()| CuError::Backend("failed to create mouse move CGEvent".to_string()))?;
+    event.set_flags(flags);
+    event.post(CGEventTapLocation::HID);
+    Ok(())
+}
+
+fn post_mouse_click(
+    source: &CGEventSource,
+    point: CGPoint,
+    button: CGMouseButton,
+    down_type: CGEventType,
+    up_type: CGEventType,
+    click_state: i64,
+    flags: CGEventFlags,
+) -> CuResult<()> {
+    let down = CGEvent::new_mouse_event(source.clone(), down_type, point, button)
+        .map_err(|()| CuError::Backend("failed to create mouse-down CGEvent".to_string()))?;
+    down.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
+    down.set_flags(flags);
+    down.post(CGEventTapLocation::HID);
+
+    let up = CGEvent::new_mouse_event(source.clone(), up_type, point, button)
+        .map_err(|()| CuError::Backend("failed to create mouse-up CGEvent".to_string()))?;
+    up.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
+    up.set_flags(flags);
+    up.post(CGEventTapLocation::HID);
+    Ok(())
+}
+
+/// Moves the pointer to `(x, y)` (emitting `*MouseDragged` when a button is held).
+pub(crate) fn mouse_move(
+    x: i32,
+    y: i32,
+    held_buttons: &[ClickButton],
+    flags: CGEventFlags,
+) -> CuResult<ExecResult> {
+    validate_coords(x, y)?;
+    let source = new_event_source()?;
+    let point = CGPoint::new(f64::from(x), f64::from(y));
+    post_mouse_move(&source, point, held_buttons, flags)?;
+    Ok(ok_exec_result())
+}
+
+/// Moves the pointer relative by `(dx, dy)` using `MOUSE_EVENT_DELTA_{X,Y}`.
+pub(crate) fn mouse_move_rel(
+    dx: i32,
+    dy: i32,
+    held_buttons: &[ClickButton],
+    flags: CGEventFlags,
+) -> CuResult<ExecResult> {
+    validate_coords(dx, dy)?;
+    let cur = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+        .and_then(CGEvent::new)
+        .map(|ev| ev.location())
+        .map_err(|()| CuError::Backend("failed to query current cursor location".to_string()))?;
+    let point = CGPoint::new(cur.x + f64::from(dx), cur.y + f64::from(dy));
+    let source = new_event_source()?;
+    let (ev_type, cg_btn) = move_event_kind(held_buttons);
+    let event = CGEvent::new_mouse_event(source, ev_type, point, cg_btn)
+        .map_err(|()| CuError::Backend("failed to create relative mouse CGEvent".to_string()))?;
+    event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, i64::from(dx));
+    event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, i64::from(dy));
+    event.set_flags(flags);
+    event.post(CGEventTapLocation::HID);
+    Ok(ok_exec_result())
+}
+
+/// Moves to `(x, y)` and presses `button` via CoreGraphics `CGEvent`.
+pub(crate) fn mouse_down(
+    x: i32,
+    y: i32,
+    button: ClickButton,
+    held_buttons: &[ClickButton],
+    flags: CGEventFlags,
+) -> CuResult<ExecResult> {
+    validate_coords(x, y)?;
+    let source = new_event_source()?;
+    let point = CGPoint::new(f64::from(x), f64::from(y));
+    let (cg_button, down_type, _) = mouse_button_mapping(button);
+    post_mouse_move(&source, point, held_buttons, flags)?;
+    let down = CGEvent::new_mouse_event(source, down_type, point, cg_button)
+        .map_err(|()| CuError::Backend("failed to create mouse-down CGEvent".to_string()))?;
+    down.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, 1);
+    down.set_flags(flags);
+    down.post(CGEventTapLocation::HID);
+    Ok(ok_exec_result())
+}
+
+/// Releases `button` at `(x, y)` via CoreGraphics `CGEvent`.
+pub(crate) fn mouse_up(
+    x: i32,
+    y: i32,
+    button: ClickButton,
+    flags: CGEventFlags,
+) -> CuResult<ExecResult> {
+    validate_coords(x, y)?;
+    let source = new_event_source()?;
+    let point = CGPoint::new(f64::from(x), f64::from(y));
+    let (cg_button, _, up_type) = mouse_button_mapping(button);
+    let up = CGEvent::new_mouse_event(source, up_type, point, cg_button)
+        .map_err(|()| CuError::Backend("failed to create mouse-up CGEvent".to_string()))?;
+    up.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, 1);
+    up.set_flags(flags);
+    up.post(CGEventTapLocation::HID);
+    Ok(ok_exec_result())
+}
+
+/// Releases `button` at the current cursor location via CoreGraphics `CGEvent`.
+pub(crate) fn mouse_up_current(button: ClickButton, flags: CGEventFlags) -> CuResult<ExecResult> {
+    let point = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+        .and_then(CGEvent::new)
+        .map(|ev| ev.location())
+        .map_err(|()| CuError::Backend("failed to query current cursor location".to_string()))?;
+    let source = new_event_source()?;
+    let (cg_button, _, up_type) = mouse_button_mapping(button);
+    let up = CGEvent::new_mouse_event(source, up_type, point, cg_button)
+        .map_err(|()| CuError::Backend("failed to create mouse-up CGEvent".to_string()))?;
+    up.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, 1);
+    up.set_flags(flags);
+    up.post(CGEventTapLocation::HID);
+    Ok(ok_exec_result())
+}
+
+/// Presses and holds `key` with `flags` via CoreGraphics `CGEvent`.
+pub(crate) fn key_down(key: &str, flags: CGEventFlags) -> CuResult<ExecResult> {
+    let code = map_macos_keycode(key)
+        .ok_or_else(|| CuError::InvalidInput(format!("unsupported macOS key: {key:?}")))?;
+    let source = new_event_source()?;
+    let event = CGEvent::new_keyboard_event(source, code, true)
+        .map_err(|()| CuError::Backend(format!("failed to create key-down for {key:?}")))?;
+    event.set_flags(flags);
+    event.post(CGEventTapLocation::HID);
+    Ok(ok_exec_result())
+}
+
+/// Releases `key` with `flags` via CoreGraphics `CGEvent`.
+pub(crate) fn key_up(key: &str, flags: CGEventFlags) -> CuResult<ExecResult> {
+    let code = map_macos_keycode(key)
+        .ok_or_else(|| CuError::InvalidInput(format!("unsupported macOS key: {key:?}")))?;
+    let source = new_event_source()?;
+    let event = CGEvent::new_keyboard_event(source, code, false)
+        .map_err(|()| CuError::Backend(format!("failed to create key-up for {key:?}")))?;
+    event.set_flags(flags);
+    event.post(CGEventTapLocation::HID);
+    Ok(ok_exec_result())
+}
+
+/// Injects a native macOS mouse click at `(x, y)` via CoreGraphics `CGEvent`.
+pub(crate) fn click(
+    x: i32,
+    y: i32,
+    button: ClickButton,
+    double: bool,
+    held_buttons: &[ClickButton],
+    flags: CGEventFlags,
+) -> CuResult<ExecResult> {
+    validate_coords(x, y)?;
+    let source = new_event_source()?;
+    let point = CGPoint::new(f64::from(x), f64::from(y));
+    let (cg_button, down_type, up_type) = mouse_button_mapping(button);
+
+    post_mouse_move(&source, point, held_buttons, flags)?;
+    post_mouse_click(&source, point, cg_button, down_type, up_type, 1, flags)?;
     if double {
         thread::sleep(DOUBLE_CLICK_DELAY);
-        post_mouse_click(&source, point, cg_button, down_type, up_type, 2)?;
+        post_mouse_click(&source, point, cg_button, down_type, up_type, 2, flags)?;
     }
 
     Ok(ok_exec_result())
 }
 
 /// Injects Unicode text on macOS via chunked `CGEvent` keyboard string events.
-pub(crate) fn type_text(text: &str, press_enter: bool) -> CuResult<ExecResult> {
+pub(crate) fn type_text(
+    text: &str,
+    press_enter: bool,
+    flags: CGEventFlags,
+) -> CuResult<ExecResult> {
     if text.contains('\0') {
         return Err(CuError::InvalidInput(
             "text to type must not contain NUL bytes".to_string(),
@@ -302,11 +469,13 @@ pub(crate) fn type_text(text: &str, press_enter: bool) -> CuResult<ExecResult> {
         let down = CGEvent::new_keyboard_event(source.clone(), 0, true)
             .map_err(|()| CuError::Backend("failed to create text key-down CGEvent".to_string()))?;
         down.set_string(&chunk);
+        down.set_flags(flags);
         down.post(CGEventTapLocation::HID);
 
         let up = CGEvent::new_keyboard_event(source.clone(), 0, false)
             .map_err(|()| CuError::Backend("failed to create text key-up CGEvent".to_string()))?;
         up.set_string(&chunk);
+        up.set_flags(flags);
         up.post(CGEventTapLocation::HID);
     }
 
@@ -315,10 +484,12 @@ pub(crate) fn type_text(text: &str, press_enter: bool) -> CuResult<ExecResult> {
             CGEvent::new_keyboard_event(source.clone(), RETURN_KEYCODE, true).map_err(|()| {
                 CuError::Backend("failed to create Return key-down CGEvent".to_string())
             })?;
+        down.set_flags(flags);
         down.post(CGEventTapLocation::HID);
 
         let up = CGEvent::new_keyboard_event(source, RETURN_KEYCODE, false)
             .map_err(|()| CuError::Backend("failed to create Return key-up CGEvent".to_string()))?;
+        up.set_flags(flags);
         up.post(CGEventTapLocation::HID);
     }
 
@@ -326,14 +497,14 @@ pub(crate) fn type_text(text: &str, press_enter: bool) -> CuResult<ExecResult> {
 }
 
 /// Injects a keyboard shortcut combination on macOS with RAII key-up release.
-pub(crate) fn hotkey(keys: &[String]) -> CuResult<ExecResult> {
+pub(crate) fn hotkey(keys: &[String], held_flags: CGEventFlags) -> CuResult<ExecResult> {
     if keys.is_empty() {
         return Err(CuError::InvalidInput(
             "hotkey requires at least one key".to_string(),
         ));
     }
 
-    let mut flags = CGEventFlags::CGEventFlagNull;
+    let mut flags = held_flags;
     let mut keycodes: Vec<u16> = Vec::new();
     for key in keys {
         if let Some(flag) = modifier_cg_flag(key) {
@@ -364,7 +535,13 @@ pub(crate) fn hotkey(keys: &[String]) -> CuResult<ExecResult> {
 }
 
 /// Moves the cursor to `(x, y)` and injects a native macOS line scroll event.
-pub(crate) fn scroll(x: i32, y: i32, clicks: i32) -> CuResult<ExecResult> {
+pub(crate) fn scroll(
+    x: i32,
+    y: i32,
+    clicks: i32,
+    held_buttons: &[ClickButton],
+    flags: CGEventFlags,
+) -> CuResult<ExecResult> {
     validate_coords(x, y)?;
     if clicks.unsigned_abs() > MAX_SCROLL_CLICKS {
         return Err(CuError::InvalidInput(format!(
@@ -374,12 +551,13 @@ pub(crate) fn scroll(x: i32, y: i32, clicks: i32) -> CuResult<ExecResult> {
 
     let source = new_event_source()?;
     let point = CGPoint::new(f64::from(x), f64::from(y));
-    post_mouse_move(&source, point)?;
+    post_mouse_move(&source, point, held_buttons, flags)?;
 
     if clicks != 0 {
         let scroll_event =
             CGEvent::new_scroll_event(source, ScrollEventUnit::LINE, 1, clicks, 0, 0)
                 .map_err(|()| CuError::Backend("failed to create scroll CGEvent".to_string()))?;
+        scroll_event.set_flags(flags);
         scroll_event.post(CGEventTapLocation::HID);
     }
 

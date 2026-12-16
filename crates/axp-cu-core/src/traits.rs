@@ -1,9 +1,9 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use crate::error::CuResult;
+use crate::error::{CuError, CuResult};
 use crate::types::{
-    A11ySnapshot, ClickButton, CursorState, ExecResult, RawFrame, Screenshot, WindowInfo,
+    A11ySnapshot, ClickButton, CursorState, ExecResult, RawFrame, Screenshot, TypeMode, WindowInfo,
 };
 
 /// Boxed `Send` future used for object-safe async traits.
@@ -44,6 +44,87 @@ pub trait InputInjector: Send + Sync {
     fn hotkey(&self, keys: &[String]) -> BoxFuture<'_, CuResult<ExecResult>>;
 
     fn scroll(&self, x: i32, y: i32, clicks: i32) -> BoxFuture<'_, CuResult<ExecResult>>;
+
+    fn mouse_move(&self, x: i32, y: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let _ = (x, y);
+        Box::pin(async { Err(CuError::Unsupported("mouse_move not supported".to_string())) })
+    }
+
+    fn mouse_move_rel(&self, dx: i32, dy: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let _ = (dx, dy);
+        Box::pin(async {
+            Err(CuError::Unsupported(
+                "mouse_move_rel not supported".to_string(),
+            ))
+        })
+    }
+
+    fn mouse_down(
+        &self,
+        x: i32,
+        y: i32,
+        button: ClickButton,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let _ = (x, y, button);
+        Box::pin(async { Err(CuError::Unsupported("mouse_down not supported".to_string())) })
+    }
+
+    fn mouse_up(&self, x: i32, y: i32, button: ClickButton) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let _ = (x, y, button);
+        Box::pin(async { Err(CuError::Unsupported("mouse_up not supported".to_string())) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mouse_drag(
+        &self,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: ClickButton,
+        duration_ms: u32,
+        steps: u16,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let _ = (from_x, from_y, to_x, to_y, button, duration_ms, steps);
+        Box::pin(async { Err(CuError::Unsupported("mouse_drag not supported".to_string())) })
+    }
+
+    fn key_press(&self, key: &str, hold_ms: u32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let _ = (key, hold_ms);
+        Box::pin(async { Err(CuError::Unsupported("key_press not supported".to_string())) })
+    }
+
+    fn key_down(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let _ = key;
+        Box::pin(async { Err(CuError::Unsupported("key_down not supported".to_string())) })
+    }
+
+    fn key_up(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let _ = key;
+        Box::pin(async { Err(CuError::Unsupported("key_up not supported".to_string())) })
+    }
+
+    fn type_text_with_mode(
+        &self,
+        text: &str,
+        press_enter: bool,
+        mode: TypeMode,
+        restore_clipboard: bool,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let _ = (mode, restore_clipboard);
+        self.type_text(text, press_enter)
+    }
+
+    fn release_all_inputs(&self) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async {
+            Ok(ExecResult {
+                status: "ok".to_string(),
+                output: String::new(),
+                error: String::new(),
+                returncode: 0,
+            })
+        })
+    }
 }
 
 /// Reads the desktop accessibility tree.

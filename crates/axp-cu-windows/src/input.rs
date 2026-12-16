@@ -28,6 +28,17 @@ const USER32_MOUSE_PREAMBLE: &str = concat!(
     "'@\n",
 );
 
+const USER32_KEY_PREAMBLE: &str = concat!(
+    "Add-Type -TypeDefinition @'\n",
+    "using System;\n",
+    "using System.Runtime.InteropServices;\n",
+    "public static class AxpKey {\n",
+    "    [DllImport(\"user32.dll\")]\n",
+    "    public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);\n",
+    "}\n",
+    "'@\n",
+);
+
 pub(crate) fn validate_coords(x: i32, y: i32) -> CuResult<()> {
     if !(-32_768..=MAX_SCREEN_COORD).contains(&x) || !(-32_768..=MAX_SCREEN_COORD).contains(&y) {
         return Err(CuError::InvalidInput(format!(
@@ -238,6 +249,87 @@ pub(crate) fn validate_hotkey_keys(keys: &[String]) -> CuResult<()> {
     Ok(())
 }
 
+/// Maps a key name to a Windows Virtual-Key code (`VK_*`).
+pub(crate) fn map_windows_vk(key: &str) -> CuResult<u8> {
+    if key == " " {
+        return Ok(0x20);
+    }
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(CuError::InvalidInput(
+            "key name must not be empty".to_string(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let vk = match lower.as_str() {
+        "ctrl" | "control" | "lctrl" | "ctrl_l" | "control_l" => 0xA2,
+        "rctrl" | "ctrl_r" | "control_r" => 0xA3,
+        "shift" | "lshift" | "shift_l" => 0xA0,
+        "rshift" | "shift_r" => 0xA1,
+        "alt" | "lalt" | "alt_l" | "option" | "opt" => 0xA4,
+        "ralt" | "alt_r" => 0xA5,
+        "win" | "windows" | "meta" | "super" | "cmd" | "command" | "super_l" | "meta_l" => 0x5B,
+        "super_r" | "meta_r" => 0x5C,
+        "enter" | "return" => 0x0D,
+        "tab" => 0x09,
+        "esc" | "escape" => 0x1B,
+        "space" | "spacebar" => 0x20,
+        "backspace" | "back" => 0x08,
+        "delete" | "del" => 0x2E,
+        "insert" | "ins" => 0x2D,
+        "home" => 0x24,
+        "end" => 0x23,
+        "pageup" | "page_up" | "pgup" => 0x21,
+        "pagedown" | "page_down" | "pgdn" => 0x22,
+        "left" => 0x25,
+        "up" => 0x26,
+        "right" => 0x27,
+        "down" => 0x28,
+        "capslock" | "caps_lock" => 0x14,
+        "numlock" | "num_lock" => 0x90,
+        "scrolllock" | "scroll_lock" => 0x91,
+        "printscreen" | "prtsc" | "print_screen" | "print" => 0x2C,
+        "pause" | "break" => 0x13,
+        "f1" => 0x70,
+        "f2" => 0x71,
+        "f3" => 0x72,
+        "f4" => 0x73,
+        "f5" => 0x74,
+        "f6" => 0x75,
+        "f7" => 0x76,
+        "f8" => 0x77,
+        "f9" => 0x78,
+        "f10" => 0x79,
+        "f11" => 0x7A,
+        "f12" => 0x7B,
+        ";" | "semicolon" => 0xBA,
+        "=" | "equal" | "equals" | "+" | "plus" => 0xBB,
+        "," | "comma" => 0xBC,
+        "-" | "minus" => 0xBD,
+        "." | "period" => 0xBE,
+        "/" | "slash" => 0xBF,
+        "`" | "grave" | "backquote" => 0xC0,
+        "[" | "bracketleft" => 0xDB,
+        "\\" | "backslash" => 0xDC,
+        "]" | "bracketright" => 0xDD,
+        "'" | "quote" | "apostrophe" => 0xDE,
+        _ => {
+            let mut chars = trimmed.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                match ch {
+                    'a'..='z' | 'A'..='Z' => return Ok(ch.to_ascii_uppercase() as u8),
+                    '0'..='9' => return Ok(ch as u8),
+                    _ => {}
+                }
+            }
+            return Err(CuError::InvalidInput(format!(
+                "unsupported Windows key: {key:?}"
+            )));
+        }
+    };
+    Ok(vk)
+}
+
 /// Builds a PowerShell `SendKeys` script for a hotkey combination (e.g. `["ctrl", "c"]`).
 pub fn build_hotkey_ps(keys: &[String]) -> CuResult<String> {
     if keys.is_empty() {
@@ -370,6 +462,201 @@ pub async fn scroll(x: i32, y: i32, clicks: i32) -> CuResult<ExecResult> {
     }
 }
 
+fn mouse_flags(button: ClickButton) -> (&'static str, &'static str) {
+    match button {
+        ClickButton::Left => ("0x0002", "0x0004"),
+        ClickButton::Right => ("0x0008", "0x0010"),
+        ClickButton::Middle => ("0x0020", "0x0040"),
+    }
+}
+
+/// Builds a PowerShell script to move the cursor to `(x, y)`.
+#[must_use]
+pub fn build_mouse_move_ps(x: i32, y: i32) -> String {
+    format!("{USER32_MOUSE_PREAMBLE}[AxpMouse]::SetCursorPos({x}, {y}) | Out-Null\n")
+}
+
+/// Builds a PowerShell script for relative mouse motion `(dx, dy)`.
+#[must_use]
+pub fn build_mouse_move_rel_ps(dx: i32, dy: i32) -> String {
+    format!(
+        "{USER32_MOUSE_PREAMBLE}[AxpMouse]::mouse_event(0x0001, {dx}, {dy}, 0, [UIntPtr]::Zero)\n"
+    )
+}
+
+/// Builds a PowerShell script to move to `(x, y)` and press or release `button`.
+#[must_use]
+pub fn build_mouse_button_ps(x: i32, y: i32, button: ClickButton, down: bool) -> String {
+    let (down_flag, up_flag) = mouse_flags(button);
+    let flag = if down { down_flag } else { up_flag };
+    format!(
+        "{USER32_MOUSE_PREAMBLE}\
+         [AxpMouse]::SetCursorPos({x}, {y}) | Out-Null\n\
+         [AxpMouse]::mouse_event({flag}, 0, 0, 0, [UIntPtr]::Zero)\n"
+    )
+}
+
+/// Builds a PowerShell script to release `button` at the current cursor position.
+#[must_use]
+pub fn build_mouse_up_current_ps(button: ClickButton) -> String {
+    let (_, up_flag) = mouse_flags(button);
+    format!("{USER32_MOUSE_PREAMBLE}[AxpMouse]::mouse_event({up_flag}, 0, 0, 0, [UIntPtr]::Zero)\n")
+}
+
+/// Builds a PowerShell script to press or release a key via `keybd_event`.
+pub fn build_key_ps(key: &str, down: bool) -> CuResult<String> {
+    let vk = map_windows_vk(key)?;
+    let flags = if down { "0" } else { "0x0002" };
+    Ok(format!(
+        "{USER32_KEY_PREAMBLE}[AxpKey]::keybd_event({vk}, 0, {flags}, [UIntPtr]::Zero)\n"
+    ))
+}
+
+/// Builds a PowerShell script that sets the clipboard via `Set-Clipboard` and pastes `ctrl+v`.
+#[must_use]
+pub fn build_clipboard_type_ps(text: &str, press_enter: bool, restore_clipboard: bool) -> String {
+    let b64 = STANDARD.encode(text.as_bytes());
+    let mut script = format!(
+        "{PS_DPI_PREAMBLE}\
+         Add-Type -AssemblyName System.Windows.Forms\n"
+    );
+    if restore_clipboard {
+        script.push_str(
+            "$prev = $null\n\
+             try { $prev = Get-Clipboard -Raw -ErrorAction SilentlyContinue } catch {}\n",
+        );
+    }
+    let _ = writeln!(
+        script,
+        "$payload = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'))\n\
+         Set-Clipboard -Value $payload\n\
+         [System.Windows.Forms.SendKeys]::SendWait('^v')"
+    );
+    if press_enter {
+        script.push_str("[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')\n");
+    }
+    if restore_clipboard {
+        script.push_str(
+            "if ($null -ne $prev) { Start-Sleep -Milliseconds 50; Set-Clipboard -Value $prev }\n",
+        );
+    }
+    script
+}
+
+pub async fn mouse_move(x: i32, y: i32) -> CuResult<ExecResult> {
+    validate_coords(x, y)?;
+    #[cfg(target_os = "windows")]
+    {
+        run_input_script(build_mouse_move_ps(x, y)).await
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(CuError::Backend(WINDOWS_ONLY_ERROR.to_string()))
+    }
+}
+
+pub async fn mouse_move_rel(dx: i32, dy: i32) -> CuResult<ExecResult> {
+    validate_coords(dx, dy)?;
+    #[cfg(target_os = "windows")]
+    {
+        run_input_script(build_mouse_move_rel_ps(dx, dy)).await
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(CuError::Backend(WINDOWS_ONLY_ERROR.to_string()))
+    }
+}
+
+pub async fn mouse_down(x: i32, y: i32, button: ClickButton) -> CuResult<ExecResult> {
+    validate_coords(x, y)?;
+    #[cfg(target_os = "windows")]
+    {
+        run_input_script(build_mouse_button_ps(x, y, button, true)).await
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = button;
+        Err(CuError::Backend(WINDOWS_ONLY_ERROR.to_string()))
+    }
+}
+
+pub async fn mouse_up(x: i32, y: i32, button: ClickButton) -> CuResult<ExecResult> {
+    validate_coords(x, y)?;
+    #[cfg(target_os = "windows")]
+    {
+        run_input_script(build_mouse_button_ps(x, y, button, false)).await
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = button;
+        Err(CuError::Backend(WINDOWS_ONLY_ERROR.to_string()))
+    }
+}
+
+pub async fn mouse_up_current(button: ClickButton) -> CuResult<ExecResult> {
+    #[cfg(target_os = "windows")]
+    {
+        run_input_script(build_mouse_up_current_ps(button)).await
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = button;
+        Err(CuError::Backend(WINDOWS_ONLY_ERROR.to_string()))
+    }
+}
+
+pub async fn key_down(key: &str) -> CuResult<ExecResult> {
+    let script = build_key_ps(key, true)?;
+    #[cfg(target_os = "windows")]
+    {
+        run_input_script(script).await
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = script;
+        Err(CuError::Backend(WINDOWS_ONLY_ERROR.to_string()))
+    }
+}
+
+pub async fn key_up(key: &str) -> CuResult<ExecResult> {
+    let script = build_key_ps(key, false)?;
+    #[cfg(target_os = "windows")]
+    {
+        run_input_script(script).await
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = script;
+        Err(CuError::Backend(WINDOWS_ONLY_ERROR.to_string()))
+    }
+}
+
+pub async fn type_text_clipboard(
+    text: &str,
+    press_enter: bool,
+    restore_clipboard: bool,
+) -> CuResult<ExecResult> {
+    if text.contains('\0') {
+        return Err(CuError::InvalidInput(
+            "text must not contain NUL bytes".to_string(),
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        run_input_script(build_clipboard_type_ps(
+            text,
+            press_enter,
+            restore_clipboard,
+        ))
+        .await
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (press_enter, restore_clipboard);
+        Err(CuError::Backend(WINDOWS_ONLY_ERROR.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,5 +766,22 @@ mod tests {
             &scroll(10, 20, 1).await,
             Err(CuError::Backend(m)) if m == WINDOWS_ONLY_ERROR
         ));
+    }
+
+    #[test]
+    fn builds_relative_move_key_hold_and_clipboard_scripts() {
+        let rel = build_mouse_move_rel_ps(-20, 35);
+        assert!(rel.contains("mouse_event(0x0001, -20, 35, 0"));
+
+        let down = build_key_ps("shift", true).unwrap();
+        assert!(down.contains("keybd_event(160, 0, 0"));
+        let up = build_key_ps("shift", false).unwrap();
+        assert!(up.contains("keybd_event(160, 0, 0x0002"));
+
+        let clip = build_clipboard_type_ps("héllo 🚀", true, true);
+        assert!(clip.contains("Set-Clipboard"));
+        assert!(clip.contains("Get-Clipboard"));
+        assert!(clip.contains("SendWait('^v')"));
+        assert!(clip.contains("SendWait('{ENTER}')"));
     }
 }

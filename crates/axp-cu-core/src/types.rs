@@ -41,6 +41,131 @@ impl FromStr for ClickButton {
     }
 }
 
+/// Text entry strategy for `type_text_with_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TypeMode {
+    #[default]
+    Auto,
+    Keys,
+    Clipboard,
+}
+
+impl FromStr for TypeMode {
+    type Err = CuError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "keys" => Ok(Self::Keys),
+            "clipboard" => Ok(Self::Clipboard),
+            other => Err(CuError::InvalidInput(format!(
+                "unsupported type mode `{other}`; expected auto, keys, or clipboard"
+            ))),
+        }
+    }
+}
+
+/// Tracks currently held mouse buttons and keyboard keys across calls.
+#[derive(Debug, Default, Clone)]
+pub struct InputState {
+    held_buttons: Vec<ClickButton>,
+    held_keys: Vec<String>,
+}
+
+impl InputState {
+    /// Canonicalizes key aliases into a stable lowercase identifier.
+    #[must_use]
+    pub fn canonicalize_key(key: &str) -> String {
+        if key == " " {
+            return "space".to_string();
+        }
+        let lower = key.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "shift" | "lshift" | "shift_l" => "shift".to_string(),
+            "ctrl" | "control" | "lctrl" | "ctrl_l" | "control_l" => "ctrl".to_string(),
+            "alt" | "option" | "opt" | "lalt" | "alt_l" => "alt".to_string(),
+            "meta" | "super" | "cmd" | "command" | "super_l" | "meta_l" | "win" | "windows" => {
+                "meta".to_string()
+            }
+            _ => lower,
+        }
+    }
+
+    fn is_modifier_canonical(canon: &str) -> bool {
+        matches!(
+            canon,
+            "shift"
+                | "ctrl"
+                | "alt"
+                | "meta"
+                | "rshift"
+                | "shift_r"
+                | "rctrl"
+                | "ctrl_r"
+                | "control_r"
+                | "ralt"
+                | "alt_r"
+                | "super_r"
+                | "meta_r"
+        )
+    }
+
+    /// Records `button` as held down.
+    pub fn set_button_down(&mut self, button: ClickButton) {
+        if !self.held_buttons.contains(&button) {
+            self.held_buttons.push(button);
+        }
+    }
+
+    /// Records `button` as released.
+    pub fn set_button_up(&mut self, button: ClickButton) {
+        self.held_buttons.retain(|b| *b != button);
+    }
+
+    /// Records `key` as held down (canonicalized).
+    pub fn set_key_down(&mut self, key: &str) {
+        let canon = Self::canonicalize_key(key);
+        if !canon.is_empty() && !self.held_keys.contains(&canon) {
+            self.held_keys.push(canon);
+        }
+    }
+
+    /// Records `key` as released (canonicalized).
+    pub fn set_key_up(&mut self, key: &str) {
+        let canon = Self::canonicalize_key(key);
+        self.held_keys.retain(|k| k != &canon);
+    }
+
+    /// Returns currently held mouse buttons.
+    #[must_use]
+    pub fn held_buttons(&self) -> Vec<ClickButton> {
+        self.held_buttons.clone()
+    }
+
+    /// Returns currently held canonicalized key names.
+    #[must_use]
+    pub fn held_keys(&self) -> Vec<String> {
+        self.held_keys.clone()
+    }
+
+    /// Returns `true` if any modifier key is currently held.
+    #[must_use]
+    pub fn has_held_modifiers(&self) -> bool {
+        self.held_keys
+            .iter()
+            .any(|k| Self::is_modifier_canonical(k))
+    }
+
+    /// Drains and returns all held `(buttons, keys)`.
+    pub fn take_all_held(&mut self) -> (Vec<ClickButton>, Vec<String>) {
+        (
+            std::mem::take(&mut self.held_buttons),
+            std::mem::take(&mut self.held_keys),
+        )
+    }
+}
+
 /// Captured desktop screenshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Screenshot {
@@ -457,5 +582,72 @@ mod tests {
             geom.to_frame_pixel(720.0, 450.0, CoordSpace::Image, 2880, 1800, Some((0, 900))),
             None
         );
+    }
+
+    #[test]
+    fn type_mode_from_str_parses_and_rejects_invalid() {
+        assert_eq!(TypeMode::from_str("auto").unwrap(), TypeMode::Auto);
+        assert_eq!(TypeMode::from_str(" KEYS ").unwrap(), TypeMode::Keys);
+        assert_eq!(
+            TypeMode::from_str("Clipboard").unwrap(),
+            TypeMode::Clipboard
+        );
+        assert!(TypeMode::from_str("unknown").is_err());
+    }
+
+    #[test]
+    fn input_state_canonicalizes_keys_and_releases_all() {
+        assert_eq!(InputState::canonicalize_key("Shift"), "shift");
+        assert_eq!(InputState::canonicalize_key("lshift"), "shift");
+        assert_eq!(InputState::canonicalize_key("Shift_L"), "shift");
+        assert_eq!(InputState::canonicalize_key("CTRL"), "ctrl");
+        assert_eq!(InputState::canonicalize_key("Control"), "ctrl");
+        assert_eq!(InputState::canonicalize_key("control_l"), "ctrl");
+        assert_eq!(InputState::canonicalize_key("Alt"), "alt");
+        assert_eq!(InputState::canonicalize_key("Option"), "alt");
+        assert_eq!(InputState::canonicalize_key("alt_l"), "alt");
+        assert_eq!(InputState::canonicalize_key("Meta"), "meta");
+        assert_eq!(InputState::canonicalize_key("Super"), "meta");
+        assert_eq!(InputState::canonicalize_key("cmd"), "meta");
+        assert_eq!(InputState::canonicalize_key("Command"), "meta");
+        assert_eq!(InputState::canonicalize_key("super_l"), "meta");
+        assert_eq!(InputState::canonicalize_key("  F5 "), "f5");
+
+        let mut state = InputState::default();
+        assert!(!state.has_held_modifiers());
+        assert!(state.held_buttons().is_empty());
+        assert!(state.held_keys().is_empty());
+
+        state.set_key_down("a");
+        assert!(!state.has_held_modifiers());
+        assert_eq!(state.held_keys(), vec!["a"]);
+
+        state.set_key_down("Control_L");
+        state.set_key_down("ctrl"); // deduplicated
+        state.set_key_down("Option");
+        assert!(state.has_held_modifiers());
+        assert_eq!(state.held_keys(), vec!["a", "ctrl", "alt"]);
+
+        state.set_key_up("control");
+        assert_eq!(state.held_keys(), vec!["a", "alt"]);
+        assert!(state.has_held_modifiers());
+
+        state.set_button_down(ClickButton::Left);
+        state.set_button_down(ClickButton::Left); // deduplicated
+        state.set_button_down(ClickButton::Right);
+        assert_eq!(
+            state.held_buttons(),
+            vec![ClickButton::Left, ClickButton::Right]
+        );
+
+        state.set_button_up(ClickButton::Left);
+        assert_eq!(state.held_buttons(), vec![ClickButton::Right]);
+
+        let (buttons, keys) = state.take_all_held();
+        assert_eq!(buttons, vec![ClickButton::Right]);
+        assert_eq!(keys, vec!["a", "alt"]);
+        assert!(state.held_buttons().is_empty());
+        assert!(state.held_keys().is_empty());
+        assert!(!state.has_held_modifiers());
     }
 }

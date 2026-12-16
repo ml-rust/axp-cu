@@ -43,5 +43,6 @@ pub use plugin::{CuPlugin, PluginCapabilitySpec, PluginMetadata, PluginRegistry}
 pub use traits::{A11yReader, BoxFuture, InputInjector, ScreenCapture, ShellExecutor};
 pub use types::{
     A11yNode, A11ySnapshot, ClickButton, CoordSpace, CursorShape, CursorState, DisplayGeometry,
-    ExecResult, InputCoordSpace, RawFrame, Rect, Screenshot, StaleMode, VisualDiff, WindowInfo,
+    ExecResult, InputCoordSpace, InputState, RawFrame, Rect, Screenshot, StaleMode, TypeMode,
+    VisualDiff, WindowInfo,
 };

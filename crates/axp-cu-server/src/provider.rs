@@ -8,8 +8,8 @@ use axp_cu_core::{
     A11yReader, ClickButton, CoordSpace, CuError, CursorState, DEFAULT_POSTCONDITION_POLL_MS,
     DEFAULT_POSTCONDITION_TIMEOUT_MS, DisplayGeometry, ExecResult, InputInjector,
     MAX_POSTCONDITION_POLL_MS, MAX_POSTCONDITION_TIMEOUT_MS, MIN_POSTCONDITION_POLL_MS,
-    PluginRegistry, PostconditionSpec, Rect, ScreenCapture, ShellExecutor, StaleMode, VisualDiff,
-    WindowInfo,
+    PluginRegistry, PostconditionSpec, Rect, ScreenCapture, ShellExecutor, StaleMode, TypeMode,
+    VisualDiff, WindowInfo,
 };
 use base64::Engine as _;
 use serde::Serialize;
@@ -28,10 +28,19 @@ const MAX_SETTLE_MS: u64 = 2_000;
 const DEFAULT_MAX_WAIT_MS: u64 = 400;
 const MAX_WAIT_MS: u64 = 5_000;
 const MAX_HOVER_MS: u64 = 500;
-const CORE_CAPABILITIES: [&str; 10] = [
+const CORE_CAPABILITIES: [&str; 19] = [
     "ui_click",
+    "ui_mouse_move",
+    "ui_mouse_move_rel",
+    "ui_mouse_down",
+    "ui_mouse_up",
+    "ui_mouse_drag",
     "ui_type",
     "ui_hotkey",
+    "ui_key_press",
+    "ui_key_down",
+    "ui_key_up",
+    "ui_release_all",
     "ui_scroll",
     "shell_exec",
     "screen_capture",
@@ -779,6 +788,10 @@ where
                         return dry_run_output("ui_click", args);
                     }
                     if hover_ms > 0 {
+                        match b.mouse_move(target.input_x, target.input_y).await {
+                            Ok(_) | Err(axp_cu_core::CuError::Unsupported(_)) => {}
+                            Err(err) => return Err(map_cu_err(err)),
+                        }
                         tokio::time::sleep(Duration::from_millis(hover_ms)).await;
                     }
                     let res = b
@@ -813,12 +826,14 @@ where
         builder = builder.capability(
             "ui_type",
             "Type text into the currently focused element",
-            "ui_type(text: string, press_enter?: boolean, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer) -> object",
+            "ui_type(text: string, press_enter?: boolean, mode?: string, restore_clipboard?: boolean, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer) -> object",
             json!({
                 "type": "object",
                 "properties": {
                     "text": { "type": "string" },
                     "press_enter": { "type": "boolean" },
+                    "mode": { "type": "string", "enum": ["auto", "keys", "clipboard"] },
+                    "restore_clipboard": { "type": "boolean" },
                     "verify_visual": { "type": "boolean" },
                     "settle_ms": { "type": "integer", "minimum": 0, "maximum": MAX_SETTLE_MS },
                     "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS }
@@ -833,6 +848,13 @@ where
                 Box::pin(async move {
                     let text = require_str(args, "text")?;
                     let press_enter = optional_bool(args, "press_enter")?.unwrap_or(false);
+                    let mode = optional_str(args, "mode")?
+                        .map(TypeMode::from_str)
+                        .transpose()
+                        .map_err(map_cu_err)?
+                        .unwrap_or_default();
+                    let restore_clipboard =
+                        optional_bool(args, "restore_clipboard")?.unwrap_or(false);
                     let verify_visual = optional_bool(args, "verify_visual")?.unwrap_or(false);
                     let settle_ms = optional_u64_range(args, "settle_ms", 0, MAX_SETTLE_MS)?
                         .unwrap_or(DEFAULT_SETTLE_MS);
@@ -850,7 +872,10 @@ where
                     } else {
                         (mc.clone(), None)
                     };
-                    let res = b.type_text(text, press_enter).await.map_err(map_cu_err)?;
+                    let res = b
+                        .type_text_with_mode(text, press_enter, mode, restore_clipboard)
+                        .await
+                        .map_err(map_cu_err)?;
                     finalize_action(
                         res,
                         mc.as_ref(),
@@ -940,6 +965,499 @@ where
         );
     }
 
+    {
+        let b = Arc::clone(&backend);
+        let mc = media_cache.clone();
+        builder = builder.capability(
+            "ui_mouse_move",
+            "Move the mouse cursor to absolute screen coordinates (x, y)",
+            "ui_mouse_move(x: number, y: number, coord_space?: string, image_width?: integer, image_height?: integer, frame_seq?: integer, stale_mode?: string) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
+                    "y": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
+                    "coord_space": { "type": "string", "enum": ["logical", "physical", "norm1000", "image"] },
+                    "image_width": { "type": "integer", "minimum": 1 },
+                    "image_height": { "type": "integer", "minimum": 1 },
+                    "frame_seq": { "type": "integer", "minimum": 0 },
+                    "stale_mode": { "type": "string", "enum": ["structural", "strict", "off"] }
+                },
+                "required": ["x", "y"]
+            }),
+            move |args, ctx| {
+                let b = Arc::clone(&b);
+                let mc = mc.clone();
+                let is_dry_run = dry_run || ctx.dry_run;
+                Box::pin(async move {
+                    let x = require_coord_f64(args, "x")?;
+                    let y = require_coord_f64(args, "y")?;
+                    let coord_space = optional_coord_space(args)?;
+                    let img_dims = optional_img_dims(args)?;
+                    let frame_seq = optional_u64(args, "frame_seq")?;
+                    let stale_mode = optional_stale_mode(args)?;
+                    let (target, _) = resolve_pointer_target(
+                        &b,
+                        mc.as_ref(),
+                        PointerQuery {
+                            frame_seq,
+                            stale_mode,
+                            x,
+                            y,
+                            coord_space,
+                            img_dims,
+                            verify_visual: false,
+                            echo_crop: false,
+                            is_dry_run,
+                        },
+                    )
+                    .await?;
+                    if is_dry_run {
+                        return dry_run_output("ui_mouse_move", args);
+                    }
+                    let res = b
+                        .mouse_move(target.input_x, target.input_y)
+                        .await
+                        .map_err(map_cu_err)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        builder = builder.capability(
+            "ui_mouse_move_rel",
+            "Move the mouse cursor by relative offsets (dx, dy)",
+            "ui_mouse_move_rel(dx: integer, dy: integer) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "dx": { "type": "integer", "minimum": -32_768, "maximum": 32_767 },
+                    "dy": { "type": "integer", "minimum": -32_768, "maximum": 32_767 }
+                },
+                "required": ["dx", "dy"]
+            }),
+            move |args, ctx| {
+                let b = Arc::clone(&b);
+                let is_dry_run = dry_run || ctx.dry_run;
+                Box::pin(async move {
+                    let dx = require_i32_range(args, "dx", -32_768, 32_767)?;
+                    let dy = require_i32_range(args, "dy", -32_768, 32_767)?;
+                    if is_dry_run {
+                        return dry_run_output("ui_mouse_move_rel", args);
+                    }
+                    let res = b.mouse_move_rel(dx, dy).await.map_err(map_cu_err)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        let mc = media_cache.clone();
+        builder = builder.capability(
+            "ui_mouse_down",
+            "Press and hold a mouse button at screen coordinates (x, y)",
+            "ui_mouse_down(x: number, y: number, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, frame_seq?: integer, stale_mode?: string) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
+                    "y": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
+                    "coord_space": { "type": "string", "enum": ["logical", "physical", "norm1000", "image"] },
+                    "image_width": { "type": "integer", "minimum": 1 },
+                    "image_height": { "type": "integer", "minimum": 1 },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "frame_seq": { "type": "integer", "minimum": 0 },
+                    "stale_mode": { "type": "string", "enum": ["structural", "strict", "off"] }
+                },
+                "required": ["x", "y"]
+            }),
+            move |args, ctx| {
+                let b = Arc::clone(&b);
+                let mc = mc.clone();
+                let is_dry_run = dry_run || ctx.dry_run;
+                Box::pin(async move {
+                    let x = require_coord_f64(args, "x")?;
+                    let y = require_coord_f64(args, "y")?;
+                    let coord_space = optional_coord_space(args)?;
+                    let img_dims = optional_img_dims(args)?;
+                    let button_str = optional_str(args, "button")?.unwrap_or("left");
+                    let button = ClickButton::from_str(button_str).map_err(map_cu_err)?;
+                    let frame_seq = optional_u64(args, "frame_seq")?;
+                    let stale_mode = optional_stale_mode(args)?;
+                    let (target, _) = resolve_pointer_target(
+                        &b,
+                        mc.as_ref(),
+                        PointerQuery {
+                            frame_seq,
+                            stale_mode,
+                            x,
+                            y,
+                            coord_space,
+                            img_dims,
+                            verify_visual: false,
+                            echo_crop: false,
+                            is_dry_run,
+                        },
+                    )
+                    .await?;
+                    if is_dry_run {
+                        return dry_run_output("ui_mouse_down", args);
+                    }
+                    let res = b
+                        .mouse_down(target.input_x, target.input_y, button)
+                        .await
+                        .map_err(map_cu_err)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        let mc = media_cache.clone();
+        builder = builder.capability(
+            "ui_mouse_up",
+            "Release a held mouse button at screen coordinates (x, y)",
+            "ui_mouse_up(x: number, y: number, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, frame_seq?: integer, stale_mode?: string) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
+                    "y": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
+                    "coord_space": { "type": "string", "enum": ["logical", "physical", "norm1000", "image"] },
+                    "image_width": { "type": "integer", "minimum": 1 },
+                    "image_height": { "type": "integer", "minimum": 1 },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "frame_seq": { "type": "integer", "minimum": 0 },
+                    "stale_mode": { "type": "string", "enum": ["structural", "strict", "off"] }
+                },
+                "required": ["x", "y"]
+            }),
+            move |args, ctx| {
+                let b = Arc::clone(&b);
+                let mc = mc.clone();
+                let is_dry_run = dry_run || ctx.dry_run;
+                Box::pin(async move {
+                    let x = require_coord_f64(args, "x")?;
+                    let y = require_coord_f64(args, "y")?;
+                    let coord_space = optional_coord_space(args)?;
+                    let img_dims = optional_img_dims(args)?;
+                    let button_str = optional_str(args, "button")?.unwrap_or("left");
+                    let button = ClickButton::from_str(button_str).map_err(map_cu_err)?;
+                    let frame_seq = optional_u64(args, "frame_seq")?;
+                    let stale_mode = optional_stale_mode(args)?;
+                    let (target, _) = resolve_pointer_target(
+                        &b,
+                        mc.as_ref(),
+                        PointerQuery {
+                            frame_seq,
+                            stale_mode,
+                            x,
+                            y,
+                            coord_space,
+                            img_dims,
+                            verify_visual: false,
+                            echo_crop: false,
+                            is_dry_run,
+                        },
+                    )
+                    .await?;
+                    if is_dry_run {
+                        return dry_run_output("ui_mouse_up", args);
+                    }
+                    let res = b
+                        .mouse_up(target.input_x, target.input_y, button)
+                        .await
+                        .map_err(map_cu_err)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
+        builder = builder.capability(
+            "ui_mouse_drag",
+            "Drag the mouse from (from_x, from_y) to (to_x, to_y)",
+            "ui_mouse_drag(from_x: number, from_y: number, to_x: number, to_y: number, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, duration_ms?: integer, steps?: integer, frame_seq?: integer, stale_mode?: string, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer, echo_crop?: boolean) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "from_x": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
+                    "from_y": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
+                    "to_x": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
+                    "to_y": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
+                    "coord_space": { "type": "string", "enum": ["logical", "physical", "norm1000", "image"] },
+                    "image_width": { "type": "integer", "minimum": 1 },
+                    "image_height": { "type": "integer", "minimum": 1 },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "duration_ms": { "type": "integer", "minimum": 0, "maximum": 10_000 },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 200 },
+                    "frame_seq": { "type": "integer", "minimum": 0 },
+                    "stale_mode": { "type": "string", "enum": ["structural", "strict", "off"] },
+                    "verify_visual": { "type": "boolean" },
+                    "settle_ms": { "type": "integer", "minimum": 0, "maximum": MAX_SETTLE_MS },
+                    "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS },
+                    "echo_crop": { "type": "boolean" }
+                },
+                "required": ["from_x", "from_y", "to_x", "to_y"]
+            }),
+            move |args, ctx| {
+                let b = Arc::clone(&b);
+                let mc = mc.clone();
+                let ac = ac.clone();
+                let is_dry_run = dry_run || ctx.dry_run;
+                Box::pin(async move {
+                    let from_x = require_coord_f64(args, "from_x")?;
+                    let from_y = require_coord_f64(args, "from_y")?;
+                    let to_x = require_coord_f64(args, "to_x")?;
+                    let to_y = require_coord_f64(args, "to_y")?;
+                    let coord_space = optional_coord_space(args)?;
+                    let img_dims = optional_img_dims(args)?;
+                    let button_str = optional_str(args, "button")?.unwrap_or("left");
+                    let button = ClickButton::from_str(button_str).map_err(map_cu_err)?;
+                    let duration_ms = u32::try_from(
+                        optional_u64_range(args, "duration_ms", 0, 10_000)?.unwrap_or(250),
+                    )
+                    .map_err(|_| invalid_params("`duration_ms` out of range"))?;
+                    let steps = u16::try_from(
+                        optional_u64_range(args, "steps", 1, 200)?.unwrap_or(10),
+                    )
+                    .map_err(|_| invalid_params("`steps` out of range"))?;
+                    let frame_seq = optional_u64(args, "frame_seq")?;
+                    let stale_mode = optional_stale_mode(args)?;
+                    let verify_visual = optional_bool(args, "verify_visual")?.unwrap_or(false);
+                    let settle_ms = optional_u64_range(args, "settle_ms", 0, MAX_SETTLE_MS)?
+                        .unwrap_or(DEFAULT_SETTLE_MS);
+                    let max_wait_ms = optional_u64_range(args, "max_wait_ms", 0, MAX_WAIT_MS)?
+                        .unwrap_or(DEFAULT_MAX_WAIT_MS);
+                    let echo_crop = optional_bool(args, "echo_crop")?.unwrap_or(false);
+
+                    let (from_target, _) = resolve_pointer_target(
+                        &b,
+                        mc.as_ref(),
+                        PointerQuery {
+                            frame_seq,
+                            stale_mode,
+                            x: from_x,
+                            y: from_y,
+                            coord_space,
+                            img_dims,
+                            verify_visual: false,
+                            echo_crop: false,
+                            is_dry_run,
+                        },
+                    )
+                    .await?;
+                    let (to_target, active_cache) = resolve_pointer_target(
+                        &b,
+                        mc.as_ref(),
+                        PointerQuery {
+                            frame_seq,
+                            stale_mode,
+                            x: to_x,
+                            y: to_y,
+                            coord_space,
+                            img_dims,
+                            verify_visual,
+                            echo_crop,
+                            is_dry_run,
+                        },
+                    )
+                    .await?;
+                    if is_dry_run {
+                        return dry_run_output("ui_mouse_drag", args);
+                    }
+                    let res = b
+                        .mouse_drag(
+                            from_target.input_x,
+                            from_target.input_y,
+                            to_target.input_x,
+                            to_target.input_y,
+                            button,
+                            duration_ms,
+                            steps,
+                        )
+                        .await
+                        .map_err(map_cu_err)?;
+                    finalize_action(
+                        res,
+                        mc.as_ref(),
+                        active_cache.as_ref(),
+                        ac.as_ref(),
+                        PostActionOpts {
+                            verify_visual,
+                            settle_ms,
+                            max_wait_ms,
+                            echo_crop,
+                            target_px: to_target.target_px,
+                            pre_frame: to_target.pre_frame,
+                            echo_coords: Some((to_x, to_y, coord_space, to_target.effective_dims)),
+                        },
+                    )
+                    .await
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
+        builder = builder.capability(
+            "ui_key_press",
+            "Press and release a single key with optional hold duration",
+            "ui_key_press(key: string, hold_ms?: integer, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "minLength": 1 },
+                    "hold_ms": { "type": "integer", "minimum": 0, "maximum": 10_000 },
+                    "verify_visual": { "type": "boolean" },
+                    "settle_ms": { "type": "integer", "minimum": 0, "maximum": MAX_SETTLE_MS },
+                    "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS }
+                },
+                "required": ["key"]
+            }),
+            move |args, ctx| {
+                let b = Arc::clone(&b);
+                let mc = mc.clone();
+                let ac = ac.clone();
+                let is_dry_run = dry_run || ctx.dry_run;
+                Box::pin(async move {
+                    let key = require_str(args, "key")?;
+                    let hold_ms = u32::try_from(
+                        optional_u64_range(args, "hold_ms", 0, 10_000)?.unwrap_or(0),
+                    )
+                    .map_err(|_| invalid_params("`hold_ms` out of range"))?;
+                    let verify_visual = optional_bool(args, "verify_visual")?.unwrap_or(false);
+                    let settle_ms = optional_u64_range(args, "settle_ms", 0, MAX_SETTLE_MS)?
+                        .unwrap_or(DEFAULT_SETTLE_MS);
+                    let max_wait_ms = optional_u64_range(args, "max_wait_ms", 0, MAX_WAIT_MS)?
+                        .unwrap_or(DEFAULT_MAX_WAIT_MS);
+                    if is_dry_run {
+                        return dry_run_output("ui_key_press", args);
+                    }
+                    let (active_cache, pre_frame) = if verify_visual {
+                        let c = mc
+                            .clone()
+                            .unwrap_or_else(|| Arc::new(MediaCache::new(Arc::clone(&b))));
+                        let pre = c.capture_pre_frame_for_verify().await.map_err(map_cu_err)?;
+                        (Some(c), Some(pre))
+                    } else {
+                        (mc.clone(), None)
+                    };
+                    let res = b.key_press(key, hold_ms).await.map_err(map_cu_err)?;
+                    finalize_action(
+                        res,
+                        mc.as_ref(),
+                        active_cache.as_ref(),
+                        ac.as_ref(),
+                        PostActionOpts {
+                            verify_visual,
+                            settle_ms,
+                            max_wait_ms,
+                            echo_crop: false,
+                            target_px: None,
+                            pre_frame,
+                            echo_coords: None,
+                        },
+                    )
+                    .await
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        builder = builder.capability(
+            "ui_key_down",
+            "Press and hold a keyboard key without releasing it",
+            "ui_key_down(key: string) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "minLength": 1 }
+                },
+                "required": ["key"]
+            }),
+            move |args, ctx| {
+                let b = Arc::clone(&b);
+                let is_dry_run = dry_run || ctx.dry_run;
+                Box::pin(async move {
+                    let key = require_str(args, "key")?;
+                    if is_dry_run {
+                        return dry_run_output("ui_key_down", args);
+                    }
+                    let res = b.key_down(key).await.map_err(map_cu_err)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        builder = builder.capability(
+            "ui_key_up",
+            "Release a previously held keyboard key",
+            "ui_key_up(key: string) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "minLength": 1 }
+                },
+                "required": ["key"]
+            }),
+            move |args, ctx| {
+                let b = Arc::clone(&b);
+                let is_dry_run = dry_run || ctx.dry_run;
+                Box::pin(async move {
+                    let key = require_str(args, "key")?;
+                    if is_dry_run {
+                        return dry_run_output("ui_key_up", args);
+                    }
+                    let res = b.key_up(key).await.map_err(map_cu_err)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        builder = builder.capability(
+            "ui_release_all",
+            "Release all currently held mouse buttons and keyboard keys",
+            "ui_release_all() -> object",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+            move |args, ctx| {
+                let b = Arc::clone(&b);
+                let is_dry_run = dry_run || ctx.dry_run;
+                Box::pin(async move {
+                    if is_dry_run {
+                        return dry_run_output("ui_release_all", args);
+                    }
+                    let res = b.release_all_inputs().await.map_err(map_cu_err)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
     {
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
@@ -1540,6 +2058,15 @@ mod tests {
                 "shell_exec",
                 "ui_click",
                 "ui_hotkey",
+                "ui_key_down",
+                "ui_key_press",
+                "ui_key_up",
+                "ui_mouse_down",
+                "ui_mouse_drag",
+                "ui_mouse_move",
+                "ui_mouse_move_rel",
+                "ui_mouse_up",
+                "ui_release_all",
                 "ui_scroll",
                 "ui_type",
             ]
@@ -1549,6 +2076,62 @@ mod tests {
         axp_registry
             .register(Arc::new(provider))
             .expect("all core capabilities pass AXP DescriptionQuality");
+    }
+
+    #[tokio::test]
+    async fn new_input_capabilities_validate_and_support_dry_run() {
+        let provider = build_cu_provider_with_options(
+            Arc::new(Dummy),
+            &PluginRegistry::new(),
+            None,
+            None,
+            true,
+        )
+        .expect("dry-run provider builds");
+        let ctx = axp_core::InvocationContext {
+            workspace: None,
+            cwd: None,
+            effective_capabilities: axp_core::CapabilitySet::default(),
+            cancel_token: axp_core::CancellationToken::new(),
+            byte_cap: 1024 * 1024,
+            deadline: None,
+            emitter: None,
+            dry_run: false,
+        };
+
+        for (cap, args) in [
+            ("ui_mouse_move", json!({ "x": 10.5, "y": 20.5 })),
+            ("ui_mouse_move_rel", json!({ "dx": -5, "dy": 12 })),
+            (
+                "ui_mouse_down",
+                json!({ "x": 10, "y": 20, "button": "right" }),
+            ),
+            (
+                "ui_mouse_up",
+                json!({ "x": 10, "y": 20, "button": "right" }),
+            ),
+            (
+                "ui_mouse_drag",
+                json!({ "from_x": 10, "from_y": 20, "to_x": 100, "to_y": 200, "steps": 5 }),
+            ),
+            ("ui_key_press", json!({ "key": "Return", "hold_ms": 50 })),
+            ("ui_key_down", json!({ "key": "Shift_L" })),
+            ("ui_key_up", json!({ "key": "Shift_L" })),
+            ("ui_release_all", json!({})),
+            (
+                "ui_type",
+                json!({ "text": "hello", "mode": "clipboard", "restore_clipboard": true }),
+            ),
+            ("ui_click", json!({ "x": 10, "y": 20, "hover_ms": 25 })),
+        ] {
+            let out = provider
+                .invoke_in_process(cap, &args, ctx.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{cap} dry_run failed: {e}"));
+            let parsed = out.result.expect("json output");
+            assert_eq!(parsed["dry_run"], json!(true));
+            assert_eq!(parsed["planned"]["capability"], json!(cap));
+        }
     }
 
     #[test]
@@ -1566,7 +2149,7 @@ mod tests {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        assert_eq!(caps.len(), 11);
+        assert_eq!(caps.len(), CORE_CAPABILITIES.len() + 1);
         assert!(caps.iter().any(|c| c == "mock_custom_action"));
     }
 
@@ -1622,7 +2205,7 @@ mod tests {
         let provider = build_cu_provider_with_plugins(Arc::new(Dummy), &registry)
             .expect("core provider builds");
         let caps = provider.index().expect("provider index");
-        assert_eq!(caps.len(), 10);
+        assert_eq!(caps.len(), 19);
     }
 
     #[cfg(feature = "plugin-office")]
@@ -1640,7 +2223,7 @@ mod tests {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        assert_eq!(caps.len(), 14);
+        assert_eq!(caps.len(), CORE_CAPABILITIES.len() + 4);
         for expected in [
             "office_inspect_sheet",
             "office_edit_cells",
@@ -1674,7 +2257,7 @@ mod tests {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        assert_eq!(caps.len(), 18);
+        assert_eq!(caps.len(), CORE_CAPABILITIES.len() + 8);
         for expected in [
             "browser_tabs",
             "browser_navigate",

@@ -278,6 +278,14 @@ impl KeyboardMap {
     }
 }
 
+fn button_to_x11_code(button: ClickButton) -> u8 {
+    match button {
+        ClickButton::Left => 1,
+        ClickButton::Middle => 2,
+        ClickButton::Right => 3,
+    }
+}
+
 /// Persistent native X11 client using `x11rb` (`GetImage` + `XTest`).
 pub(crate) struct X11Client {
     conn: RustConnection,
@@ -285,6 +293,7 @@ pub(crate) struct X11Client {
     min_keycode: u8,
     max_keycode: u8,
     has_xfixes: bool,
+    keyboard_map: Option<KeyboardMap>,
 }
 
 impl X11Client {
@@ -322,7 +331,30 @@ impl X11Client {
             min_keycode,
             max_keycode,
             has_xfixes,
+            keyboard_map: None,
         })
+    }
+
+    fn drain_mapping_notify(&mut self) {
+        while let Ok(Some(ev)) = self.conn.poll_for_event() {
+            if matches!(ev, x11rb::protocol::Event::MappingNotify(_)) {
+                self.keyboard_map = None;
+            }
+        }
+    }
+
+    fn lookup_keysym(&mut self, keysym: u32) -> CuResult<Option<(u8, bool)>> {
+        self.drain_mapping_notify();
+        if self.keyboard_map.is_none() {
+            self.keyboard_map = Some(self.fetch_keyboard_map()?);
+        }
+        if let Some(found) = self.keyboard_map.as_ref().and_then(|km| km.lookup(keysym)) {
+            return Ok(Some(found));
+        }
+        let refreshed = self.fetch_keyboard_map()?;
+        let found = refreshed.lookup(keysym);
+        self.keyboard_map = Some(refreshed);
+        Ok(found)
     }
 
     fn sync(&self) -> CuResult<()> {
@@ -614,6 +646,135 @@ impl X11Client {
         }))
     }
 
+    /// Moves the pointer to `(x, y)` via `XTest`.
+    pub(crate) fn mouse_move(&self, x: i32, y: i32) -> CuResult<ExecResult> {
+        self.move_pointer(x, y)?;
+        self.sync()?;
+        Ok(ok_exec_result())
+    }
+
+    /// Moves the pointer to `(x, y)` and flushes without a blocking `GetInputFocus` round-trip.
+    pub(crate) fn flush_motion(&self, x: i32, y: i32) -> CuResult<()> {
+        self.move_pointer(x, y)?;
+        self.conn
+            .flush()
+            .map_err(|err| CuError::Transport(format!("X11 flush failed: {err}")))?;
+        Ok(())
+    }
+
+    /// Moves the pointer by relative `(dx, dy)` via `XTestFakeRelativeMotionEvent`.
+    pub(crate) fn mouse_move_rel(&self, dx: i32, dy: i32) -> CuResult<ExecResult> {
+        let rdx = i16::try_from(dx)
+            .map_err(|_| CuError::InvalidInput(format!("dx delta {dx} out of i16 range")))?;
+        let rdy = i16::try_from(dy)
+            .map_err(|_| CuError::InvalidInput(format!("dy delta {dy} out of i16 range")))?;
+
+        self.conn
+            .xtest_fake_input(
+                xproto::MOTION_NOTIFY_EVENT,
+                1,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                rdx,
+                rdy,
+                0,
+            )
+            .map_err(|err| CuError::Transport(format!("XTest relative motion failed: {err}")))?;
+        self.sync()?;
+        Ok(ok_exec_result())
+    }
+
+    /// Moves the pointer to `(x, y)` and presses `button` via `XTest`.
+    pub(crate) fn mouse_down(&self, x: i32, y: i32, button: ClickButton) -> CuResult<ExecResult> {
+        let button_code = button_to_x11_code(button);
+        self.move_pointer(x, y)?;
+        self.conn
+            .xtest_fake_input(
+                xproto::BUTTON_PRESS_EVENT,
+                button_code,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                0,
+                0,
+                0,
+            )
+            .map_err(|err| CuError::Transport(format!("XTest button press failed: {err}")))?;
+        self.sync()?;
+        Ok(ok_exec_result())
+    }
+
+    /// Moves the pointer to `(x, y)` and releases `button` via `XTest`.
+    pub(crate) fn mouse_up(&self, x: i32, y: i32, button: ClickButton) -> CuResult<ExecResult> {
+        self.move_pointer(x, y)?;
+        self.mouse_up_current(button)
+    }
+
+    /// Releases `button` at the current pointer position via `XTest`.
+    pub(crate) fn mouse_up_current(&self, button: ClickButton) -> CuResult<ExecResult> {
+        let button_code = button_to_x11_code(button);
+        self.conn
+            .xtest_fake_input(
+                xproto::BUTTON_RELEASE_EVENT,
+                button_code,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                0,
+                0,
+                0,
+            )
+            .map_err(|err| CuError::Transport(format!("XTest button release failed: {err}")))?;
+        self.sync()?;
+        Ok(ok_exec_result())
+    }
+
+    /// Presses and holds `key` via `XTest`.
+    pub(crate) fn key_down(&mut self, key: &str) -> CuResult<ExecResult> {
+        let normalized = crate::input::normalize_x11_key(key)?;
+        let keysym = x11_keysym_from_name(&normalized).ok_or_else(|| {
+            CuError::Backend(format!("unmapped X11 keysym for key {normalized:?}"))
+        })?;
+        let (keycode, _) = self.lookup_keysym(keysym)?.ok_or_else(|| {
+            CuError::Backend(format!("X11 keycode not found for keysym 0x{keysym:04x}"))
+        })?;
+        self.conn
+            .xtest_fake_input(
+                xproto::KEY_PRESS_EVENT,
+                keycode,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                0,
+                0,
+                0,
+            )
+            .map_err(|err| CuError::Transport(format!("XTest key press failed: {err}")))?;
+        self.sync()?;
+        Ok(ok_exec_result())
+    }
+
+    /// Releases `key` via `XTest`.
+    pub(crate) fn key_up(&mut self, key: &str) -> CuResult<ExecResult> {
+        let normalized = crate::input::normalize_x11_key(key)?;
+        let keysym = x11_keysym_from_name(&normalized).ok_or_else(|| {
+            CuError::Backend(format!("unmapped X11 keysym for key {normalized:?}"))
+        })?;
+        let (keycode, _) = self.lookup_keysym(keysym)?.ok_or_else(|| {
+            CuError::Backend(format!("X11 keycode not found for keysym 0x{keysym:04x}"))
+        })?;
+        self.conn
+            .xtest_fake_input(
+                xproto::KEY_RELEASE_EVENT,
+                keycode,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                0,
+                0,
+                0,
+            )
+            .map_err(|err| CuError::Transport(format!("XTest key release failed: {err}")))?;
+        self.sync()?;
+        Ok(ok_exec_result())
+    }
+
     /// Moves the pointer to `(x, y)` and performs a single or double click via `XTest`.
     pub(crate) fn click(
         &self,
@@ -622,11 +783,7 @@ impl X11Client {
         button: ClickButton,
         double: bool,
     ) -> CuResult<ExecResult> {
-        let button_code = match button {
-            ClickButton::Left => 1,
-            ClickButton::Middle => 2,
-            ClickButton::Right => 3,
-        };
+        let button_code = button_to_x11_code(button);
         self.move_pointer(x, y)?;
         self.click_button_once(button_code)?;
         if double {
@@ -654,8 +811,7 @@ impl X11Client {
     }
 
     /// Presses and releases a key chord via `XTest` using [`PressedKeysGuard`].
-    pub(crate) fn hotkey(&self, keys: &[String]) -> CuResult<ExecResult> {
-        let kmap = self.fetch_keyboard_map()?;
+    pub(crate) fn hotkey(&mut self, keys: &[String]) -> CuResult<ExecResult> {
         let mut resolved = Vec::with_capacity(keys.len());
         let mut needs_extra_shift = false;
         let mut has_shift = false;
@@ -668,7 +824,7 @@ impl X11Client {
             let keysym = x11_keysym_from_name(&normalized).ok_or_else(|| {
                 CuError::Backend(format!("unmapped X11 keysym for key {normalized:?}"))
             })?;
-            let (keycode, needs_shift) = kmap.lookup(keysym).ok_or_else(|| {
+            let (keycode, needs_shift) = self.lookup_keysym(keysym)?.ok_or_else(|| {
                 CuError::Backend(format!("X11 keycode not found for keysym 0x{keysym:04x}"))
             })?;
             if needs_shift {
@@ -678,7 +834,7 @@ impl X11Client {
         }
 
         let shift_keycode = if needs_extra_shift && !has_shift {
-            let (kc, _) = kmap.lookup(KEYSYM_SHIFT_L).ok_or_else(|| {
+            let (kc, _) = self.lookup_keysym(KEYSYM_SHIFT_L)?.ok_or_else(|| {
                 CuError::Backend("X11 Shift_L keycode not found in keyboard map".to_string())
             })?;
             Some(kc)
@@ -702,15 +858,14 @@ impl X11Client {
     ///
     /// Resolves every character to a keycode upfront so unmapped characters
     /// (such as emoji or CJK) fail cleanly before any key is pressed.
-    pub(crate) fn type_text(&self, text: &str, press_enter: bool) -> CuResult<ExecResult> {
-        let kmap = self.fetch_keyboard_map()?;
+    pub(crate) fn type_text(&mut self, text: &str, press_enter: bool) -> CuResult<ExecResult> {
         let mut sequence = Vec::with_capacity(text.len().saturating_add(usize::from(press_enter)));
         let mut any_shift = false;
 
         for ch in text.chars() {
             let keysym = x11_keysym_from_char(ch)
                 .ok_or_else(|| CuError::Backend(format!("unmapped X11 keysym for char {ch:?}")))?;
-            let (keycode, needs_shift) = kmap.lookup(keysym).ok_or_else(|| {
+            let (keycode, needs_shift) = self.lookup_keysym(keysym)?.ok_or_else(|| {
                 CuError::Backend(format!("X11 keycode not found for char {ch:?}"))
             })?;
             if needs_shift {
@@ -720,7 +875,7 @@ impl X11Client {
         }
 
         if press_enter {
-            let (keycode, needs_shift) = kmap.lookup(KEYSYM_RETURN).ok_or_else(|| {
+            let (keycode, needs_shift) = self.lookup_keysym(KEYSYM_RETURN)?.ok_or_else(|| {
                 CuError::Backend("X11 Return keycode not found in keyboard map".to_string())
             })?;
             if needs_shift {
@@ -730,7 +885,7 @@ impl X11Client {
         }
 
         let shift_keycode = if any_shift {
-            let (kc, _) = kmap.lookup(KEYSYM_SHIFT_L).ok_or_else(|| {
+            let (kc, _) = self.lookup_keysym(KEYSYM_SHIFT_L)?.ok_or_else(|| {
                 CuError::Backend("X11 Shift_L keycode not found in keyboard map".to_string())
             })?;
             Some(kc)

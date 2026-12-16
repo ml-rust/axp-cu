@@ -1,19 +1,328 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, CursorState, ExecResult,
-    InputInjector, RawFrame, ScreenCapture, Screenshot, ShellExecutor, WindowInfo,
+    InputInjector, InputState, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
+    WindowInfo,
 };
 
 use crate::{a11y, capture, input, shell};
 
 /// Native macOS computer-use backend (`screencapture`, JXA CoreGraphics, AXUIElement, `sh`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct MacOsBackend;
+#[derive(Debug, Clone)]
+pub struct MacOsBackend {
+    input_lock: Arc<tokio::sync::Mutex<()>>,
+    input_state: Arc<Mutex<InputState>>,
+}
 
 impl MacOsBackend {
     /// Creates a new native macOS computer-use backend.
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self {
+            input_lock: Arc::new(tokio::sync::Mutex::new(())),
+            input_state: Arc::new(Mutex::new(InputState::default())),
+        }
+    }
+
+    fn held_buttons_snapshot(&self) -> Vec<ClickButton> {
+        self.input_state
+            .lock()
+            .map(|st| st.held_buttons())
+            .unwrap_or_default()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn held_cg_flags_snapshot(&self) -> core_graphics::event::CGEventFlags {
+        self.input_state
+            .lock()
+            .map(|st| crate::native::held_cg_flags(&st))
+            .unwrap_or(core_graphics::event::CGEventFlags::CGEventFlagNull)
+    }
+
+    fn record_button_down(&self, button: ClickButton) {
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_button_down(button);
+        }
+    }
+
+    fn record_button_up(&self, button: ClickButton) {
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_button_up(button);
+        }
+    }
+
+    fn record_key_down(&self, key: &str) {
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_key_down(key);
+        }
+    }
+
+    fn record_key_up(&self, key: &str) {
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_key_up(key);
+        }
+    }
+
+    async fn mouse_move_inner(&self, x: i32, y: i32) -> CuResult<ExecResult> {
+        let held_buttons = self.held_buttons_snapshot();
+        #[cfg(target_os = "macos")]
+        {
+            let flags = self.held_cg_flags_snapshot();
+            let buttons_for_native = held_buttons.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::native::mouse_move(x, y, &buttons_for_native, flags)
+            })
+            .await
+            {
+                Ok(Ok(res)) => return Ok(res),
+                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                _ => {}
+            }
+        }
+        input::mouse_move(x, y, held_buttons.first().copied()).await
+    }
+
+    async fn mouse_down_inner(&self, x: i32, y: i32, button: ClickButton) -> CuResult<ExecResult> {
+        #[cfg(target_os = "macos")]
+        let held_buttons = self.held_buttons_snapshot();
+        #[cfg(target_os = "macos")]
+        {
+            let flags = self.held_cg_flags_snapshot();
+            match tokio::task::spawn_blocking(move || {
+                crate::native::mouse_down(x, y, button, &held_buttons, flags)
+            })
+            .await
+            {
+                Ok(Ok(res)) => {
+                    self.record_button_down(button);
+                    return Ok(res);
+                }
+                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                _ => {}
+            }
+        }
+        let res = input::mouse_down(x, y, button).await?;
+        self.record_button_down(button);
+        Ok(res)
+    }
+
+    async fn mouse_up_inner(&self, x: i32, y: i32, button: ClickButton) -> CuResult<ExecResult> {
+        #[cfg(target_os = "macos")]
+        {
+            let flags = self.held_cg_flags_snapshot();
+            match tokio::task::spawn_blocking(move || crate::native::mouse_up(x, y, button, flags))
+                .await
+            {
+                Ok(Ok(res)) => {
+                    self.record_button_up(button);
+                    return Ok(res);
+                }
+                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                _ => {}
+            }
+        }
+        let res = input::mouse_up(x, y, button).await?;
+        self.record_button_up(button);
+        Ok(res)
+    }
+
+    async fn mouse_up_current_inner(&self, button: ClickButton) -> CuResult<ExecResult> {
+        #[cfg(target_os = "macos")]
+        {
+            let flags = self.held_cg_flags_snapshot();
+            match tokio::task::spawn_blocking(move || {
+                crate::native::mouse_up_current(button, flags)
+            })
+            .await
+            {
+                Ok(Ok(res)) => {
+                    self.record_button_up(button);
+                    return Ok(res);
+                }
+                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                _ => {}
+            }
+        }
+        let res = input::mouse_up(0, 0, button).await?;
+        self.record_button_up(button);
+        Ok(res)
+    }
+
+    async fn key_down_inner(&self, key: &str) -> CuResult<ExecResult> {
+        self.record_key_down(key);
+        #[cfg(target_os = "macos")]
+        {
+            let flags = self.held_cg_flags_snapshot();
+            let key_native = key.to_string();
+            match tokio::task::spawn_blocking(move || crate::native::key_down(&key_native, flags))
+                .await
+            {
+                Ok(Ok(res)) => return Ok(res),
+                Ok(Err(err @ CuError::InvalidInput(_))) => {
+                    self.record_key_up(key);
+                    return Err(err);
+                }
+                _ => {}
+            }
+        }
+        match input::key_down(key).await {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                self.record_key_up(key);
+                Err(err)
+            }
+        }
+    }
+
+    async fn key_up_inner(&self, key: &str) -> CuResult<ExecResult> {
+        self.record_key_up(key);
+        #[cfg(target_os = "macos")]
+        {
+            let flags = self.held_cg_flags_snapshot();
+            let key_native = key.to_string();
+            match tokio::task::spawn_blocking(move || crate::native::key_up(&key_native, flags))
+                .await
+            {
+                Ok(Ok(res)) => return Ok(res),
+                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                _ => {}
+            }
+        }
+        input::key_up(key).await
+    }
+
+    async fn type_text_inner(&self, text: &str, press_enter: bool) -> CuResult<ExecResult> {
+        #[cfg(target_os = "macos")]
+        {
+            let flags = self.held_cg_flags_snapshot();
+            let text_for_native = text.to_string();
+            match tokio::task::spawn_blocking(move || {
+                crate::native::type_text(&text_for_native, press_enter, flags)
+            })
+            .await
+            {
+                Ok(Ok(res)) => return Ok(res),
+                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                _ => {}
+            }
+        }
+        input::type_text(text, press_enter).await
+    }
+
+    async fn hotkey_inner(&self, keys: &[String]) -> CuResult<ExecResult> {
+        #[cfg(target_os = "macos")]
+        {
+            let flags = self.held_cg_flags_snapshot();
+            let keys_for_native = keys.to_vec();
+            match tokio::task::spawn_blocking(move || {
+                crate::native::hotkey(&keys_for_native, flags)
+            })
+            .await
+            {
+                Ok(Ok(res)) => return Ok(res),
+                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                _ => {}
+            }
+        }
+        input::hotkey(keys).await
+    }
+}
+
+impl Default for MacOsBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn ok_exec_result() -> ExecResult {
+    ExecResult {
+        status: "ok".to_string(),
+        output: String::new(),
+        error: String::new(),
+        returncode: 0,
+    }
+}
+
+struct DragCancelGuard {
+    completed: bool,
+    button: ClickButton,
+    input_state: Arc<Mutex<InputState>>,
+}
+
+impl Drop for DragCancelGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let flags = if let Ok(mut st) = self.input_state.lock() {
+            st.set_button_up(self.button);
+            crate::native::held_cg_flags(&st)
+        } else {
+            core_graphics::event::CGEventFlags::CGEventFlagNull
+        };
+        #[cfg(not(target_os = "macos"))]
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_button_up(self.button);
+        }
+        let button = self.button;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                #[cfg(target_os = "macos")]
+                if let Ok(Ok(_)) = tokio::task::spawn_blocking(move || {
+                    crate::native::mouse_up_current(button, flags)
+                })
+                .await
+                {
+                    return;
+                }
+                let _ = input::mouse_up(0, 0, button).await;
+            });
+        }
+    }
+}
+
+struct KeyCancelGuard {
+    completed: bool,
+    key: String,
+    input_state: Arc<Mutex<InputState>>,
+}
+
+impl Drop for KeyCancelGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let flags = if let Ok(mut st) = self.input_state.lock() {
+            st.set_key_up(&self.key);
+            crate::native::held_cg_flags(&st)
+        } else {
+            core_graphics::event::CGEventFlags::CGEventFlagNull
+        };
+        #[cfg(not(target_os = "macos"))]
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_key_up(&self.key);
+        }
+        let key = std::mem::take(&mut self.key);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                #[cfg(target_os = "macos")]
+                {
+                    let key_native = key.clone();
+                    if let Ok(Ok(_)) = tokio::task::spawn_blocking(move || {
+                        crate::native::key_up(&key_native, flags)
+                    })
+                    .await
+                    {
+                        return;
+                    }
+                }
+                let _ = input::key_up(&key).await;
+            });
+        }
     }
 }
 
@@ -82,10 +391,13 @@ impl InputInjector for MacOsBackend {
     ) -> BoxFuture<'_, CuResult<ExecResult>> {
         Box::pin(async move {
             input::validate_coords(x, y)?;
+            let _guard = self.input_lock.lock().await;
             #[cfg(target_os = "macos")]
             {
+                let held_buttons = self.held_buttons_snapshot();
+                let flags = self.held_cg_flags_snapshot();
                 match tokio::task::spawn_blocking(move || {
-                    crate::native::click(x, y, button, double)
+                    crate::native::click(x, y, button, double, &held_buttons, flags)
                 })
                 .await
                 {
@@ -106,20 +418,51 @@ impl InputInjector for MacOsBackend {
                     "text to type must not contain NUL bytes".to_string(),
                 ));
             }
-            #[cfg(target_os = "macos")]
-            {
-                let text_for_native = text.clone();
-                match tokio::task::spawn_blocking(move || {
-                    crate::native::type_text(&text_for_native, press_enter)
-                })
-                .await
-                {
-                    Ok(Ok(res)) => return Ok(res),
-                    Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
-                    _ => {}
-                }
+            let _guard = self.input_lock.lock().await;
+            self.type_text_inner(&text, press_enter).await
+        })
+    }
+
+    fn type_text_with_mode(
+        &self,
+        text: &str,
+        press_enter: bool,
+        mode: TypeMode,
+        restore_clipboard: bool,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let text = text.to_string();
+        Box::pin(async move {
+            if text.contains('\0') {
+                return Err(CuError::InvalidInput(
+                    "text to type must not contain NUL bytes".to_string(),
+                ));
             }
-            input::type_text(&text, press_enter).await
+            let _guard = self.input_lock.lock().await;
+            if mode != TypeMode::Clipboard {
+                return self.type_text_inner(&text, press_enter).await;
+            }
+            if text.is_empty() && !press_enter {
+                return Ok(ok_exec_result());
+            }
+            let prev = if restore_clipboard {
+                input::get_clipboard().await
+            } else {
+                None
+            };
+            input::set_clipboard(text.as_bytes()).await?;
+            let paste_res = self
+                .hotkey_inner(&["cmd".to_string(), "v".to_string()])
+                .await;
+            let final_res = if paste_res.is_ok() && press_enter {
+                self.hotkey_inner(&["return".to_string()]).await
+            } else {
+                paste_res
+            };
+            if let Some(prev_bytes) = prev {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = input::set_clipboard(&prev_bytes).await;
+            }
+            final_res
         })
     }
 
@@ -127,18 +470,8 @@ impl InputInjector for MacOsBackend {
         let keys = keys.to_vec();
         Box::pin(async move {
             input::validate_hotkey(&keys)?;
-            #[cfg(target_os = "macos")]
-            {
-                let keys_for_native = keys.clone();
-                match tokio::task::spawn_blocking(move || crate::native::hotkey(&keys_for_native))
-                    .await
-                {
-                    Ok(Ok(res)) => return Ok(res),
-                    Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
-                    _ => {}
-                }
-            }
-            input::hotkey(&keys).await
+            let _guard = self.input_lock.lock().await;
+            self.hotkey_inner(&keys).await
         })
     }
 
@@ -152,9 +485,15 @@ impl InputInjector for MacOsBackend {
                     input::MAX_SCROLL_CLICKS
                 )));
             }
+            let _guard = self.input_lock.lock().await;
             #[cfg(target_os = "macos")]
             {
-                match tokio::task::spawn_blocking(move || crate::native::scroll(x, y, clicks)).await
+                let held_buttons = self.held_buttons_snapshot();
+                let flags = self.held_cg_flags_snapshot();
+                match tokio::task::spawn_blocking(move || {
+                    crate::native::scroll(x, y, clicks, &held_buttons, flags)
+                })
+                .await
                 {
                     Ok(Ok(res)) => return Ok(res),
                     Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
@@ -162,6 +501,179 @@ impl InputInjector for MacOsBackend {
                 }
             }
             input::scroll(x, y, clicks).await
+        })
+    }
+
+    fn mouse_move(&self, x: i32, y: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            input::validate_coords(x, y)?;
+            let _guard = self.input_lock.lock().await;
+            self.mouse_move_inner(x, y).await
+        })
+    }
+
+    fn mouse_move_rel(&self, dx: i32, dy: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            input::validate_coords(dx, dy)?;
+            let _guard = self.input_lock.lock().await;
+            let held_buttons = self.held_buttons_snapshot();
+            #[cfg(target_os = "macos")]
+            {
+                let flags = self.held_cg_flags_snapshot();
+                let buttons_native = held_buttons.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::native::mouse_move_rel(dx, dy, &buttons_native, flags)
+                })
+                .await
+                {
+                    Ok(Ok(res)) => return Ok(res),
+                    Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                    _ => {}
+                }
+            }
+            input::mouse_move_rel(dx, dy, held_buttons.first().copied()).await
+        })
+    }
+
+    fn mouse_down(
+        &self,
+        x: i32,
+        y: i32,
+        button: ClickButton,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            input::validate_coords(x, y)?;
+            let _guard = self.input_lock.lock().await;
+            self.mouse_down_inner(x, y, button).await
+        })
+    }
+
+    fn mouse_up(&self, x: i32, y: i32, button: ClickButton) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            input::validate_coords(x, y)?;
+            let _guard = self.input_lock.lock().await;
+            self.mouse_up_inner(x, y, button).await
+        })
+    }
+
+    fn mouse_drag(
+        &self,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: ClickButton,
+        duration_ms: u32,
+        steps: u16,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            input::validate_coords(from_x, from_y)?;
+            input::validate_coords(to_x, to_y)?;
+            let _guard = self.input_lock.lock().await;
+            self.mouse_down_inner(from_x, from_y, button).await?;
+            let mut cancel_guard = DragCancelGuard {
+                completed: false,
+                button,
+                input_state: Arc::clone(&self.input_state),
+            };
+
+            let steps = steps.max(1);
+            let step_delay = if duration_ms > 0 {
+                Duration::from_millis(u64::from(duration_ms)) / u32::from(steps)
+            } else {
+                Duration::ZERO
+            };
+
+            for step in 1..=steps {
+                if !step_delay.is_zero() {
+                    tokio::time::sleep(step_delay).await;
+                }
+                let (ix, iy) = if step == steps {
+                    (to_x, to_y)
+                } else {
+                    let t = f64::from(step) / f64::from(steps);
+                    (
+                        (f64::from(from_x) + f64::from(to_x - from_x) * t).round() as i32,
+                        (f64::from(from_y) + f64::from(to_y - from_y) * t).round() as i32,
+                    )
+                };
+                self.mouse_move_inner(ix, iy).await?;
+            }
+
+            let res = self.mouse_up_inner(to_x, to_y, button).await?;
+            cancel_guard.completed = true;
+            Ok(res)
+        })
+    }
+
+    fn key_press(&self, key: &str, hold_ms: u32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let key = key.to_string();
+        Box::pin(async move {
+            let _ = input::validate_key(&key)?;
+            let _guard = self.input_lock.lock().await;
+            self.key_down_inner(&key).await?;
+            let mut cancel_guard = KeyCancelGuard {
+                completed: false,
+                key: key.clone(),
+                input_state: Arc::clone(&self.input_state),
+            };
+            if hold_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(u64::from(hold_ms))).await;
+            }
+            let res = self.key_up_inner(&key).await?;
+            cancel_guard.completed = true;
+            Ok(res)
+        })
+    }
+
+    fn key_down(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let key = key.to_string();
+        Box::pin(async move {
+            let _ = input::validate_key(&key)?;
+            let _guard = self.input_lock.lock().await;
+            self.key_down_inner(&key).await
+        })
+    }
+
+    fn key_up(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let key = key.to_string();
+        Box::pin(async move {
+            let _ = input::validate_key(&key)?;
+            let _guard = self.input_lock.lock().await;
+            self.key_up_inner(&key).await
+        })
+    }
+
+    fn release_all_inputs(&self) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            let _guard = self.input_lock.lock().await;
+            let (buttons, keys) = match self.input_state.lock() {
+                Ok(mut st) => st.take_all_held(),
+                Err(_) => {
+                    return Err(CuError::Backend(
+                        "macOS input state mutex poisoned".to_string(),
+                    ));
+                }
+            };
+            let mut first_err: Option<CuError> = None;
+            for button in buttons {
+                if let Err(err) = self.mouse_up_current_inner(button).await
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            for key in keys.into_iter().rev() {
+                if let Err(err) = self.key_up_inner(&key).await
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok(ok_exec_result())
         })
     }
 }
@@ -189,6 +701,8 @@ mod tests {
     #[test]
     fn implements_all_cu_traits() {
         assert_traits::<MacOsBackend>();
+        let backend = MacOsBackend::default();
+        let _cloned = backend.clone();
     }
 
     #[tokio::test]

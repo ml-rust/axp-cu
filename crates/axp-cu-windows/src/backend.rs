@@ -1,19 +1,295 @@
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, CursorState, ExecResult,
-    InputInjector, RawFrame, ScreenCapture, Screenshot, ShellExecutor, WindowInfo,
+    InputInjector, InputState, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
+    WindowInfo,
 };
 
 use crate::{a11y, capture, input, shell};
 
 /// Native Windows desktop backend using PowerShell, Win32 input APIs, and UI Automation.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct WindowsBackend;
+#[derive(Clone)]
+pub struct WindowsBackend {
+    input_lock: Arc<tokio::sync::Mutex<()>>,
+    input_state: Arc<Mutex<InputState>>,
+    #[cfg(target_os = "windows")]
+    enigo: Arc<Mutex<Option<enigo::Enigo>>>,
+}
+
+impl fmt::Debug for WindowsBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowsBackend").finish_non_exhaustive()
+    }
+}
 
 impl WindowsBackend {
     /// Creates a new native Windows backend.
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self {
+            input_lock: Arc::new(tokio::sync::Mutex::new(())),
+            input_state: Arc::new(Mutex::new(InputState::default())),
+            #[cfg(target_os = "windows")]
+            enigo: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn record_button_down(&self, button: ClickButton) {
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_button_down(button);
+        }
+    }
+
+    fn record_button_up(&self, button: ClickButton) {
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_button_up(button);
+        }
+    }
+
+    fn record_key_down(&self, key: &str) {
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_key_down(key);
+        }
+    }
+
+    fn record_key_up(&self, key: &str) {
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_key_up(key);
+        }
+    }
+
+    async fn mouse_move_inner(&self, x: i32, y: i32) -> CuResult<ExecResult> {
+        #[cfg(target_os = "windows")]
+        {
+            let enigo = Arc::clone(&self.enigo);
+            match tokio::task::spawn_blocking(move || crate::native::mouse_move(&enigo, x, y)).await
+            {
+                Ok(Ok(res)) => return Ok(res),
+                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                _ => {}
+            }
+        }
+        input::mouse_move(x, y).await
+    }
+
+    async fn mouse_down_inner(&self, x: i32, y: i32, button: ClickButton) -> CuResult<ExecResult> {
+        #[cfg(target_os = "windows")]
+        {
+            let enigo = Arc::clone(&self.enigo);
+            match tokio::task::spawn_blocking(move || {
+                crate::native::mouse_down(&enigo, x, y, button)
+            })
+            .await
+            {
+                Ok(Ok(res)) => {
+                    self.record_button_down(button);
+                    return Ok(res);
+                }
+                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                _ => {}
+            }
+        }
+        let res = input::mouse_down(x, y, button).await?;
+        self.record_button_down(button);
+        Ok(res)
+    }
+
+    async fn mouse_up_inner(&self, x: i32, y: i32, button: ClickButton) -> CuResult<ExecResult> {
+        #[cfg(target_os = "windows")]
+        {
+            let enigo = Arc::clone(&self.enigo);
+            match tokio::task::spawn_blocking(move || crate::native::mouse_up(&enigo, x, y, button))
+                .await
+            {
+                Ok(Ok(res)) => {
+                    self.record_button_up(button);
+                    return Ok(res);
+                }
+                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                _ => {}
+            }
+        }
+        let res = input::mouse_up(x, y, button).await?;
+        self.record_button_up(button);
+        Ok(res)
+    }
+
+    async fn mouse_up_current_inner(&self, button: ClickButton) -> CuResult<ExecResult> {
+        #[cfg(target_os = "windows")]
+        {
+            let enigo = Arc::clone(&self.enigo);
+            match tokio::task::spawn_blocking(move || {
+                crate::native::mouse_up_current(&enigo, button)
+            })
+            .await
+            {
+                Ok(Ok(res)) => {
+                    self.record_button_up(button);
+                    return Ok(res);
+                }
+                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                _ => {}
+            }
+        }
+        let res = input::mouse_up_current(button).await?;
+        self.record_button_up(button);
+        Ok(res)
+    }
+
+    async fn key_down_inner(&self, key: &str) -> CuResult<ExecResult> {
+        #[cfg(target_os = "windows")]
+        {
+            let enigo = Arc::clone(&self.enigo);
+            let key_native = key.to_string();
+            match tokio::task::spawn_blocking(move || crate::native::key_down(&enigo, &key_native))
+                .await
+            {
+                Ok(Ok(res)) => {
+                    self.record_key_down(key);
+                    return Ok(res);
+                }
+                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                _ => {}
+            }
+        }
+        let res = input::key_down(key).await?;
+        self.record_key_down(key);
+        Ok(res)
+    }
+
+    async fn key_up_inner(&self, key: &str) -> CuResult<ExecResult> {
+        #[cfg(target_os = "windows")]
+        {
+            let enigo = Arc::clone(&self.enigo);
+            let key_native = key.to_string();
+            match tokio::task::spawn_blocking(move || crate::native::key_up(&enigo, &key_native))
+                .await
+            {
+                Ok(Ok(res)) => {
+                    self.record_key_up(key);
+                    return Ok(res);
+                }
+                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                _ => {}
+            }
+        }
+        let res = input::key_up(key).await?;
+        self.record_key_up(key);
+        Ok(res)
+    }
+
+    async fn type_text_inner(&self, text: &str, press_enter: bool) -> CuResult<ExecResult> {
+        #[cfg(target_os = "windows")]
+        {
+            let enigo = Arc::clone(&self.enigo);
+            let text_for_native = text.to_string();
+            match tokio::task::spawn_blocking(move || {
+                crate::native::type_text(&enigo, &text_for_native, press_enter)
+            })
+            .await
+            {
+                Ok(Ok(res)) => return Ok(res),
+                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                _ => {}
+            }
+        }
+        input::type_text(text, press_enter).await
+    }
+}
+
+impl Default for WindowsBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn ok_exec_result() -> ExecResult {
+    ExecResult {
+        status: "ok".to_string(),
+        output: String::new(),
+        error: String::new(),
+        returncode: 0,
+    }
+}
+
+fn is_keys_ascii(text: &str) -> bool {
+    text.chars()
+        .all(|c| matches!(c, ' '..='~' | '\n' | '\r' | '\t'))
+}
+
+struct DragCancelGuard {
+    completed: bool,
+    button: ClickButton,
+    input_state: Arc<Mutex<InputState>>,
+    #[cfg(target_os = "windows")]
+    enigo: Arc<Mutex<Option<enigo::Enigo>>>,
+}
+
+impl Drop for DragCancelGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_button_up(self.button);
+        }
+        let button = self.button;
+        #[cfg(target_os = "windows")]
+        let enigo = Arc::clone(&self.enigo);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                #[cfg(target_os = "windows")]
+                if let Ok(Ok(_)) = tokio::task::spawn_blocking(move || {
+                    crate::native::mouse_up_current(&enigo, button)
+                })
+                .await
+                {
+                    return;
+                }
+                let _ = input::mouse_up_current(button).await;
+            });
+        }
+    }
+}
+
+struct KeyCancelGuard {
+    completed: bool,
+    key: String,
+    input_state: Arc<Mutex<InputState>>,
+    #[cfg(target_os = "windows")]
+    enigo: Arc<Mutex<Option<enigo::Enigo>>>,
+}
+
+impl Drop for KeyCancelGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_key_up(&self.key);
+        }
+        let key = std::mem::take(&mut self.key);
+        #[cfg(target_os = "windows")]
+        let enigo = Arc::clone(&self.enigo);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                #[cfg(target_os = "windows")]
+                {
+                    let key_native = key.clone();
+                    if let Ok(Ok(_)) = tokio::task::spawn_blocking(move || {
+                        crate::native::key_up(&enigo, &key_native)
+                    })
+                    .await
+                    {
+                        return;
+                    }
+                }
+                let _ = input::key_up(&key).await;
+            });
+        }
     }
 }
 
@@ -51,7 +327,10 @@ impl ScreenCapture for WindowsBackend {
         Box::pin(async move {
             #[cfg(target_os = "windows")]
             {
-                if let Ok(res) = tokio::task::spawn_blocking(crate::native::cursor_state).await {
+                let enigo = Arc::clone(&self.enigo);
+                if let Ok(res) =
+                    tokio::task::spawn_blocking(move || crate::native::cursor_state(&enigo)).await
+                {
                     return res;
                 }
             }
@@ -82,10 +361,12 @@ impl InputInjector for WindowsBackend {
     ) -> BoxFuture<'_, CuResult<ExecResult>> {
         Box::pin(async move {
             input::validate_coords(x, y)?;
+            let _guard = self.input_lock.lock().await;
             #[cfg(target_os = "windows")]
             {
+                let enigo = Arc::clone(&self.enigo);
                 match tokio::task::spawn_blocking(move || {
-                    crate::native::click(x, y, button, double)
+                    crate::native::click(&enigo, x, y, button, double)
                 })
                 .await
                 {
@@ -106,20 +387,36 @@ impl InputInjector for WindowsBackend {
                     "text must not contain NUL bytes".to_string(),
                 ));
             }
-            #[cfg(target_os = "windows")]
-            {
-                let text_for_native = text.clone();
-                match tokio::task::spawn_blocking(move || {
-                    crate::native::type_text(&text_for_native, press_enter)
-                })
-                .await
-                {
-                    Ok(Ok(res)) => return Ok(res),
-                    Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
-                    _ => {}
-                }
+            let _guard = self.input_lock.lock().await;
+            self.type_text_inner(&text, press_enter).await
+        })
+    }
+
+    fn type_text_with_mode(
+        &self,
+        text: &str,
+        press_enter: bool,
+        mode: TypeMode,
+        restore_clipboard: bool,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let text = text.to_string();
+        Box::pin(async move {
+            if text.contains('\0') {
+                return Err(CuError::InvalidInput(
+                    "text must not contain NUL bytes".to_string(),
+                ));
             }
-            input::type_text(&text, press_enter).await
+            let use_clipboard = match mode {
+                TypeMode::Keys => false,
+                TypeMode::Clipboard => true,
+                TypeMode::Auto => !is_keys_ascii(&text),
+            };
+            let _guard = self.input_lock.lock().await;
+            if use_clipboard {
+                input::type_text_clipboard(&text, press_enter, restore_clipboard).await
+            } else {
+                self.type_text_inner(&text, press_enter).await
+            }
         })
     }
 
@@ -127,11 +424,15 @@ impl InputInjector for WindowsBackend {
         let keys = keys.to_vec();
         Box::pin(async move {
             input::validate_hotkey_keys(&keys)?;
+            let _guard = self.input_lock.lock().await;
             #[cfg(target_os = "windows")]
             {
+                let enigo = Arc::clone(&self.enigo);
                 let keys_for_native = keys.clone();
-                match tokio::task::spawn_blocking(move || crate::native::hotkey(&keys_for_native))
-                    .await
+                match tokio::task::spawn_blocking(move || {
+                    crate::native::hotkey(&enigo, &keys_for_native)
+                })
+                .await
                 {
                     Ok(Ok(res)) => return Ok(res),
                     Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
@@ -152,9 +453,14 @@ impl InputInjector for WindowsBackend {
                     input::MAX_SCROLL_CLICKS
                 )));
             }
+            let _guard = self.input_lock.lock().await;
             #[cfg(target_os = "windows")]
             {
-                match tokio::task::spawn_blocking(move || crate::native::scroll(x, y, clicks)).await
+                let enigo = Arc::clone(&self.enigo);
+                match tokio::task::spawn_blocking(move || {
+                    crate::native::scroll(&enigo, x, y, clicks)
+                })
+                .await
                 {
                     Ok(Ok(res)) => return Ok(res),
                     Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
@@ -162,6 +468,181 @@ impl InputInjector for WindowsBackend {
                 }
             }
             input::scroll(x, y, clicks).await
+        })
+    }
+
+    fn mouse_move(&self, x: i32, y: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            input::validate_coords(x, y)?;
+            let _guard = self.input_lock.lock().await;
+            self.mouse_move_inner(x, y).await
+        })
+    }
+
+    fn mouse_move_rel(&self, dx: i32, dy: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            input::validate_coords(dx, dy)?;
+            let _guard = self.input_lock.lock().await;
+            #[cfg(target_os = "windows")]
+            {
+                let enigo = Arc::clone(&self.enigo);
+                match tokio::task::spawn_blocking(move || {
+                    crate::native::mouse_move_rel(&enigo, dx, dy)
+                })
+                .await
+                {
+                    Ok(Ok(res)) => return Ok(res),
+                    Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                    _ => {}
+                }
+            }
+            input::mouse_move_rel(dx, dy).await
+        })
+    }
+
+    fn mouse_down(
+        &self,
+        x: i32,
+        y: i32,
+        button: ClickButton,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            input::validate_coords(x, y)?;
+            let _guard = self.input_lock.lock().await;
+            self.mouse_down_inner(x, y, button).await
+        })
+    }
+
+    fn mouse_up(&self, x: i32, y: i32, button: ClickButton) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            input::validate_coords(x, y)?;
+            let _guard = self.input_lock.lock().await;
+            self.mouse_up_inner(x, y, button).await
+        })
+    }
+
+    fn mouse_drag(
+        &self,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: ClickButton,
+        duration_ms: u32,
+        steps: u16,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            input::validate_coords(from_x, from_y)?;
+            input::validate_coords(to_x, to_y)?;
+            let _guard = self.input_lock.lock().await;
+            self.mouse_down_inner(from_x, from_y, button).await?;
+            let mut cancel_guard = DragCancelGuard {
+                completed: false,
+                button,
+                input_state: Arc::clone(&self.input_state),
+                #[cfg(target_os = "windows")]
+                enigo: Arc::clone(&self.enigo),
+            };
+
+            let steps = steps.max(1);
+            let step_delay = if duration_ms > 0 {
+                Duration::from_millis(u64::from(duration_ms)) / u32::from(steps)
+            } else {
+                Duration::ZERO
+            };
+
+            for step in 1..=steps {
+                if !step_delay.is_zero() {
+                    tokio::time::sleep(step_delay).await;
+                }
+                let (ix, iy) = if step == steps {
+                    (to_x, to_y)
+                } else {
+                    let t = f64::from(step) / f64::from(steps);
+                    (
+                        (f64::from(from_x) + f64::from(to_x - from_x) * t).round() as i32,
+                        (f64::from(from_y) + f64::from(to_y - from_y) * t).round() as i32,
+                    )
+                };
+                self.mouse_move_inner(ix, iy).await?;
+            }
+
+            let res = self.mouse_up_inner(to_x, to_y, button).await?;
+            cancel_guard.completed = true;
+            Ok(res)
+        })
+    }
+
+    fn key_press(&self, key: &str, hold_ms: u32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let key = key.to_string();
+        Box::pin(async move {
+            let _ = input::map_windows_vk(&key)?;
+            let _guard = self.input_lock.lock().await;
+            self.key_down_inner(&key).await?;
+            let mut cancel_guard = KeyCancelGuard {
+                completed: false,
+                key: key.clone(),
+                input_state: Arc::clone(&self.input_state),
+                #[cfg(target_os = "windows")]
+                enigo: Arc::clone(&self.enigo),
+            };
+            if hold_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(u64::from(hold_ms))).await;
+            }
+            let res = self.key_up_inner(&key).await?;
+            cancel_guard.completed = true;
+            Ok(res)
+        })
+    }
+
+    fn key_down(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let key = key.to_string();
+        Box::pin(async move {
+            let _ = input::map_windows_vk(&key)?;
+            let _guard = self.input_lock.lock().await;
+            self.key_down_inner(&key).await
+        })
+    }
+
+    fn key_up(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let key = key.to_string();
+        Box::pin(async move {
+            let _ = input::map_windows_vk(&key)?;
+            let _guard = self.input_lock.lock().await;
+            self.key_up_inner(&key).await
+        })
+    }
+
+    fn release_all_inputs(&self) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            let _guard = self.input_lock.lock().await;
+            let (buttons, keys) = match self.input_state.lock() {
+                Ok(mut st) => st.take_all_held(),
+                Err(_) => {
+                    return Err(CuError::Backend(
+                        "Windows input state mutex poisoned".to_string(),
+                    ));
+                }
+            };
+            let mut first_err: Option<CuError> = None;
+            for button in buttons {
+                if let Err(err) = self.mouse_up_current_inner(button).await
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            for key in keys.into_iter().rev() {
+                if let Err(err) = self.key_up_inner(&key).await
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok(ok_exec_result())
         })
     }
 }
@@ -185,7 +666,8 @@ mod tests {
 
     #[test]
     fn constructs_windows_backend() {
-        let _ = WindowsBackend::new();
+        let backend = WindowsBackend::default();
+        let _cloned = backend.clone();
     }
 
     #[cfg(not(target_os = "windows"))]

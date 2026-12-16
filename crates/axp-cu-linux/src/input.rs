@@ -1,6 +1,8 @@
+use std::process::Stdio;
 use std::time::Duration;
 
 use axp_cu_core::{ClickButton, CuError, CuResult, ExecResult};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::capture::DisplayServer;
@@ -303,6 +305,16 @@ pub fn build_type_args(
     text: &str,
     press_enter: bool,
 ) -> CuResult<Vec<Vec<String>>> {
+    build_type_args_with_modifiers(session, text, press_enter, true)
+}
+
+/// Builds argument vectors for typing `text`, optionally omitting `--clearmodifiers`.
+pub fn build_type_args_with_modifiers(
+    session: DisplayServer,
+    text: &str,
+    press_enter: bool,
+    clear_modifiers: bool,
+) -> CuResult<Vec<Vec<String>>> {
     if text.is_empty() {
         return Err(CuError::InvalidInput(
             "text to type must not be empty".to_string(),
@@ -316,20 +328,24 @@ pub fn build_type_args(
 
     match session {
         DisplayServer::X11 => {
-            let mut cmds = vec![vec![
-                "type".to_string(),
-                "--clearmodifiers".to_string(),
+            let mut type_cmd = vec!["type".to_string()];
+            if clear_modifiers {
+                type_cmd.push("--clearmodifiers".to_string());
+            }
+            type_cmd.extend([
                 "--delay".to_string(),
                 "12".to_string(),
                 "--".to_string(),
                 text.to_string(),
-            ]];
+            ]);
+            let mut cmds = vec![type_cmd];
             if press_enter {
-                cmds.push(vec![
-                    "key".to_string(),
-                    "--clearmodifiers".to_string(),
-                    "Return".to_string(),
-                ]);
+                let mut enter_cmd = vec!["key".to_string()];
+                if clear_modifiers {
+                    enter_cmd.push("--clearmodifiers".to_string());
+                }
+                enter_cmd.push("Return".to_string());
+                cmds.push(enter_cmd);
             }
             Ok(cmds)
         }
@@ -349,6 +365,15 @@ pub fn build_type_args(
 
 /// Builds argument vectors for `xdotool` (X11) or `ydotool` (Wayland) to press a key chord.
 pub fn build_hotkey_args(session: DisplayServer, keys: &[String]) -> CuResult<Vec<Vec<String>>> {
+    build_hotkey_args_with_modifiers(session, keys, true)
+}
+
+/// Builds argument vectors for pressing a key chord, optionally omitting `--clearmodifiers`.
+pub fn build_hotkey_args_with_modifiers(
+    session: DisplayServer,
+    keys: &[String],
+    clear_modifiers: bool,
+) -> CuResult<Vec<Vec<String>>> {
     if keys.is_empty() {
         return Err(CuError::InvalidInput(
             "hotkey requires at least one key".to_string(),
@@ -361,11 +386,12 @@ pub fn build_hotkey_args(session: DisplayServer, keys: &[String]) -> CuResult<Ve
             for key in keys {
                 normalized.push(normalize_x11_key(key)?);
             }
-            Ok(vec![vec![
-                "key".to_string(),
-                "--clearmodifiers".to_string(),
-                normalized.join("+"),
-            ]])
+            let mut cmd = vec!["key".to_string()];
+            if clear_modifiers {
+                cmd.push("--clearmodifiers".to_string());
+            }
+            cmd.push(normalized.join("+"));
+            Ok(vec![cmd])
         }
         DisplayServer::Wayland => {
             let mut codes = Vec::with_capacity(keys.len());
@@ -383,6 +409,160 @@ pub fn build_hotkey_args(session: DisplayServer, keys: &[String]) -> CuResult<Ve
             Ok(vec![args])
         }
     }
+}
+
+fn xdotool_button_str(button: ClickButton) -> &'static str {
+    match button {
+        ClickButton::Left => "1",
+        ClickButton::Middle => "2",
+        ClickButton::Right => "3",
+    }
+}
+
+fn ydotool_button_hex(button: ClickButton, down: bool) -> &'static str {
+    match (button, down) {
+        (ClickButton::Left, true) => "0x40",
+        (ClickButton::Right, true) => "0x41",
+        (ClickButton::Middle, true) => "0x42",
+        (ClickButton::Left, false) => "0x80",
+        (ClickButton::Right, false) => "0x81",
+        (ClickButton::Middle, false) => "0x82",
+    }
+}
+
+/// Builds argument vectors to move the pointer to absolute `(x, y)`.
+pub fn build_mouse_move_args(session: DisplayServer, x: i32, y: i32) -> CuResult<Vec<Vec<String>>> {
+    validate_coords(x, y)?;
+    let xs = x.to_string();
+    let ys = y.to_string();
+    Ok(match session {
+        DisplayServer::X11 => vec![vec!["mousemove".into(), "--sync".into(), xs, ys]],
+        DisplayServer::Wayland => vec![vec![
+            "mousemove".into(),
+            "--absolute".into(),
+            "-x".into(),
+            xs,
+            "-y".into(),
+            ys,
+        ]],
+    })
+}
+
+/// Builds argument vectors for relative pointer motion `(dx, dy)`.
+pub fn build_mouse_move_rel_args(
+    session: DisplayServer,
+    dx: i32,
+    dy: i32,
+) -> CuResult<Vec<Vec<String>>> {
+    validate_coords(dx, dy)?;
+    let dxs = dx.to_string();
+    let dys = dy.to_string();
+    Ok(match session {
+        DisplayServer::X11 => vec![vec!["mousemove_relative".into(), "--".into(), dxs, dys]],
+        DisplayServer::Wayland => {
+            vec![vec!["mousemove".into(), "-x".into(), dxs, "-y".into(), dys]]
+        }
+    })
+}
+
+/// Builds argument vectors to move to `(x, y)` and press `button`.
+pub fn build_mouse_down_args(
+    session: DisplayServer,
+    x: i32,
+    y: i32,
+    button: ClickButton,
+) -> CuResult<Vec<Vec<String>>> {
+    validate_coords(x, y)?;
+    let xs = x.to_string();
+    let ys = y.to_string();
+    Ok(match session {
+        DisplayServer::X11 => vec![vec![
+            "mousemove".into(),
+            "--sync".into(),
+            xs,
+            ys,
+            "mousedown".into(),
+            xdotool_button_str(button).into(),
+        ]],
+        DisplayServer::Wayland => vec![
+            vec![
+                "mousemove".into(),
+                "--absolute".into(),
+                "-x".into(),
+                xs,
+                "-y".into(),
+                ys,
+            ],
+            vec!["click".into(), ydotool_button_hex(button, true).into()],
+        ],
+    })
+}
+
+/// Builds argument vectors to move to `(x, y)` and release `button`.
+pub fn build_mouse_up_args(
+    session: DisplayServer,
+    x: i32,
+    y: i32,
+    button: ClickButton,
+) -> CuResult<Vec<Vec<String>>> {
+    validate_coords(x, y)?;
+    let xs = x.to_string();
+    let ys = y.to_string();
+    Ok(match session {
+        DisplayServer::X11 => vec![vec![
+            "mousemove".into(),
+            "--sync".into(),
+            xs,
+            ys,
+            "mouseup".into(),
+            xdotool_button_str(button).into(),
+        ]],
+        DisplayServer::Wayland => vec![
+            vec![
+                "mousemove".into(),
+                "--absolute".into(),
+                "-x".into(),
+                xs,
+                "-y".into(),
+                ys,
+            ],
+            vec!["click".into(), ydotool_button_hex(button, false).into()],
+        ],
+    })
+}
+
+/// Builds argument vectors to release `button` at the current pointer location.
+pub fn build_mouse_up_current_args(
+    session: DisplayServer,
+    button: ClickButton,
+) -> CuResult<Vec<Vec<String>>> {
+    Ok(match session {
+        DisplayServer::X11 => vec![vec!["mouseup".into(), xdotool_button_str(button).into()]],
+        DisplayServer::Wayland => vec![vec![
+            "click".into(),
+            ydotool_button_hex(button, false).into(),
+        ]],
+    })
+}
+
+/// Builds argument vectors to press and hold `key`.
+pub fn build_key_down_args(session: DisplayServer, key: &str) -> CuResult<Vec<Vec<String>>> {
+    Ok(match session {
+        DisplayServer::X11 => vec![vec!["keydown".into(), normalize_x11_key(key)?]],
+        DisplayServer::Wayland => {
+            vec![vec!["key".into(), format!("{}:1", key_to_evdev_code(key)?)]]
+        }
+    })
+}
+
+/// Builds argument vectors to release `key`.
+pub fn build_key_up_args(session: DisplayServer, key: &str) -> CuResult<Vec<Vec<String>>> {
+    Ok(match session {
+        DisplayServer::X11 => vec![vec!["keyup".into(), normalize_x11_key(key)?]],
+        DisplayServer::Wayland => {
+            vec![vec!["key".into(), format!("{}:0", key_to_evdev_code(key)?)]]
+        }
+    })
 }
 
 /// Builds argument vectors for `xdotool` (X11) or `ydotool` (Wayland) to scroll at `(x, y)`.
@@ -483,6 +663,63 @@ pub async fn execute_input_commands(
         error: combined_err,
         returncode: 0,
     })
+}
+
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Writes `bytes` into the system clipboard (`xclip` on X11, `wl-copy` on Wayland).
+///
+/// Spawns without `kill_on_drop` and with null stdout/stderr so background selection
+/// owners can detach cleanly after reading stdin.
+pub async fn set_clipboard(session: DisplayServer, bytes: &[u8]) -> CuResult<()> {
+    let (tool, args): (&str, &[&str]) = match session {
+        DisplayServer::X11 => ("xclip", &["-selection", "clipboard", "-i"]),
+        DisplayServer::Wayland => ("wl-copy", &[]),
+    };
+
+    let mut child = Command::new(tool)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| CuError::Backend(format!("failed to spawn {tool}: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(bytes)
+            .await
+            .map_err(|e| CuError::Backend(format!("failed to write to {tool} stdin: {e}")))?;
+        drop(stdin);
+    }
+
+    let status = tokio::time::timeout(CLIPBOARD_TIMEOUT, child.wait())
+        .await
+        .map_err(|_| CuError::Backend(format!("{tool} timed out after 2s")))?
+        .map_err(|e| CuError::Backend(format!("{tool} wait failed: {e}")))?;
+
+    if !status.success() {
+        return Err(CuError::Backend(format!("{tool} exited with {status}")));
+    }
+    Ok(())
+}
+
+/// Best-effort read of the current system clipboard contents.
+pub async fn get_clipboard(session: DisplayServer) -> Option<Vec<u8>> {
+    let (tool, args): (&str, &[&str]) = match session {
+        DisplayServer::X11 => ("xclip", &["-selection", "clipboard", "-o"]),
+        DisplayServer::Wayland => ("wl-paste", &["-n"]),
+    };
+    let fut = Command::new(tool).args(args).kill_on_drop(true).output();
+    let out = tokio::time::timeout(Duration::from_secs(1), fut)
+        .await
+        .ok()?
+        .ok()?;
+    if out.status.success() {
+        Some(out.stdout)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -624,5 +861,52 @@ mod tests {
         );
 
         assert!(build_scroll_args(DisplayServer::X11, 50, 60, 1_001).is_err());
+    }
+
+    #[test]
+    fn omits_clearmodifiers_when_held_modifiers_present() {
+        let keys = vec!["ctrl".to_string(), "c".to_string()];
+        assert_eq!(
+            build_hotkey_args_with_modifiers(DisplayServer::X11, &keys, false).unwrap(),
+            vec![vec!["key", "Control_L+c"]]
+        );
+        assert_eq!(
+            build_type_args_with_modifiers(DisplayServer::X11, "hi", true, false).unwrap(),
+            vec![
+                vec!["type", "--delay", "12", "--", "hi"],
+                vec!["key", "Return"],
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_relative_move_and_button_key_hold_args() {
+        assert_eq!(
+            build_mouse_move_rel_args(DisplayServer::X11, -15, 25).unwrap(),
+            vec![vec!["mousemove_relative", "--", "-15", "25"]]
+        );
+        assert_eq!(
+            build_mouse_move_rel_args(DisplayServer::Wayland, -15, 25).unwrap(),
+            vec![vec!["mousemove", "-x", "-15", "-y", "25"]]
+        );
+        assert_eq!(
+            build_mouse_down_args(DisplayServer::X11, 10, 20, ClickButton::Right).unwrap(),
+            vec![vec!["mousemove", "--sync", "10", "20", "mousedown", "3"]]
+        );
+        assert_eq!(
+            build_mouse_up_args(DisplayServer::Wayland, 10, 20, ClickButton::Left).unwrap(),
+            vec![
+                vec!["mousemove", "--absolute", "-x", "10", "-y", "20"],
+                vec!["click", "0x80"],
+            ]
+        );
+        assert_eq!(
+            build_key_down_args(DisplayServer::X11, "shift").unwrap(),
+            vec![vec!["keydown", "Shift_L"]]
+        );
+        assert_eq!(
+            build_key_up_args(DisplayServer::Wayland, "shift").unwrap(),
+            vec![vec!["key", "42:0"]]
+        );
     }
 }

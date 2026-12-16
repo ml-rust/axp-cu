@@ -1,19 +1,25 @@
 use std::fmt;
-#[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, CursorState, ExecResult,
-    InputInjector, RawFrame, ScreenCapture, Screenshot, ShellExecutor, WindowInfo,
+    InputInjector, InputState, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
+    WindowInfo,
 };
 
 use crate::a11y::read_a11y_tree;
 #[cfg(target_os = "linux")]
 use crate::capture::encode_raw_frame_png;
 use crate::capture::{DisplayServer, capture_screen, detect_display_server};
+#[cfg(target_os = "linux")]
+use crate::input::key_to_evdev_code;
 use crate::input::{
-    MAX_SCROLL_CLICKS, build_click_args, build_hotkey_args, build_scroll_args, build_type_args,
-    execute_input_commands, normalize_x11_key, validate_coords,
+    MAX_SCROLL_CLICKS, build_click_args, build_hotkey_args_with_modifiers, build_key_down_args,
+    build_key_up_args, build_mouse_down_args, build_mouse_move_args, build_mouse_move_rel_args,
+    build_mouse_up_args, build_mouse_up_current_args, build_scroll_args,
+    build_type_args_with_modifiers, execute_input_commands, get_clipboard, normalize_x11_key,
+    set_clipboard, validate_coords,
 };
 use crate::shell::exec_local_shell;
 
@@ -21,6 +27,8 @@ use crate::shell::exec_local_shell;
 #[derive(Clone)]
 pub struct LinuxBackend {
     session: DisplayServer,
+    input_lock: Arc<tokio::sync::Mutex<()>>,
+    input_state: Arc<Mutex<InputState>>,
     #[cfg(target_os = "linux")]
     x11: Arc<Mutex<Option<crate::x11::X11Client>>>,
 }
@@ -45,6 +53,8 @@ impl LinuxBackend {
     pub fn with_session(session: DisplayServer) -> Self {
         Self {
             session,
+            input_lock: Arc::new(tokio::sync::Mutex::new(())),
+            input_state: Arc::new(Mutex::new(InputState::default())),
             #[cfg(target_os = "linux")]
             x11: Arc::new(Mutex::new(None)),
         }
@@ -56,11 +66,42 @@ impl LinuxBackend {
         self.session
     }
 
+    fn has_held_modifiers(&self) -> bool {
+        self.input_state
+            .lock()
+            .map(|st| st.has_held_modifiers())
+            .unwrap_or(false)
+    }
+
+    fn record_button_down(&self, button: ClickButton) {
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_button_down(button);
+        }
+    }
+
+    fn record_button_up(&self, button: ClickButton) {
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_button_up(button);
+        }
+    }
+
+    fn record_key_down(&self, key: &str) {
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_key_down(key);
+        }
+    }
+
+    fn record_key_up(&self, key: &str) {
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_key_up(key);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     async fn run_x11<T, F>(&self, op: F) -> CuResult<T>
     where
         T: Send + 'static,
-        F: FnOnce(&crate::x11::X11Client) -> CuResult<T> + Send + 'static,
+        F: FnOnce(&mut crate::x11::X11Client) -> CuResult<T> + Send + 'static,
     {
         let slot = Arc::clone(&self.x11);
         tokio::task::spawn_blocking(move || {
@@ -70,7 +111,7 @@ impl LinuxBackend {
             if guard.is_none() {
                 *guard = Some(crate::x11::X11Client::connect()?);
             }
-            let result = match guard.as_ref() {
+            let result = match guard.as_mut() {
                 Some(client) => op(client),
                 None => Err(CuError::Backend(
                     "X11 client missing after connect".to_string(),
@@ -83,6 +124,271 @@ impl LinuxBackend {
         })
         .await
         .map_err(|err| CuError::Backend(format!("X11 worker task failed: {err}")))?
+    }
+
+    async fn mouse_move_inner(&self, x: i32, y: i32, sync: bool) -> CuResult<ExecResult> {
+        let session = self.session;
+        #[cfg(target_os = "linux")]
+        if session == DisplayServer::X11 {
+            match self
+                .run_x11(move |c| {
+                    if sync {
+                        c.mouse_move(x, y)
+                    } else {
+                        c.flush_motion(x, y)?;
+                        Ok(ok_exec_result())
+                    }
+                })
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(err @ CuError::InvalidInput(_)) => return Err(err),
+                Err(_) => {}
+            }
+        }
+        let cmds = build_mouse_move_args(session, x, y)?;
+        execute_input_commands(session, cmds).await
+    }
+
+    async fn mouse_down_inner(&self, x: i32, y: i32, button: ClickButton) -> CuResult<ExecResult> {
+        let session = self.session;
+        #[cfg(target_os = "linux")]
+        if session == DisplayServer::X11 {
+            match self.run_x11(move |c| c.mouse_down(x, y, button)).await {
+                Ok(res) => {
+                    self.record_button_down(button);
+                    return Ok(res);
+                }
+                Err(err @ CuError::InvalidInput(_)) => return Err(err),
+                Err(_) => {}
+            }
+        }
+        let cmds = build_mouse_down_args(session, x, y, button)?;
+        let res = execute_input_commands(session, cmds).await?;
+        self.record_button_down(button);
+        Ok(res)
+    }
+
+    async fn mouse_up_inner(&self, x: i32, y: i32, button: ClickButton) -> CuResult<ExecResult> {
+        let session = self.session;
+        #[cfg(target_os = "linux")]
+        if session == DisplayServer::X11 {
+            match self.run_x11(move |c| c.mouse_up(x, y, button)).await {
+                Ok(res) => {
+                    self.record_button_up(button);
+                    return Ok(res);
+                }
+                Err(err @ CuError::InvalidInput(_)) => return Err(err),
+                Err(_) => {}
+            }
+        }
+        let cmds = build_mouse_up_args(session, x, y, button)?;
+        let res = execute_input_commands(session, cmds).await?;
+        self.record_button_up(button);
+        Ok(res)
+    }
+
+    async fn mouse_up_current_inner(&self, button: ClickButton) -> CuResult<ExecResult> {
+        let session = self.session;
+        #[cfg(target_os = "linux")]
+        if session == DisplayServer::X11 {
+            match self.run_x11(move |c| c.mouse_up_current(button)).await {
+                Ok(res) => {
+                    self.record_button_up(button);
+                    return Ok(res);
+                }
+                Err(err @ CuError::InvalidInput(_)) => return Err(err),
+                Err(_) => {}
+            }
+        }
+        let cmds = build_mouse_up_current_args(session, button)?;
+        let res = execute_input_commands(session, cmds).await?;
+        self.record_button_up(button);
+        Ok(res)
+    }
+
+    async fn key_down_inner(&self, key: &str) -> CuResult<ExecResult> {
+        let session = self.session;
+        #[cfg(target_os = "linux")]
+        if session == DisplayServer::X11 {
+            let key_for_x11 = key.to_string();
+            match self.run_x11(move |c| c.key_down(&key_for_x11)).await {
+                Ok(res) => {
+                    self.record_key_down(key);
+                    return Ok(res);
+                }
+                Err(err @ CuError::InvalidInput(_)) => return Err(err),
+                Err(_) => {}
+            }
+        }
+        let cmds = build_key_down_args(session, key)?;
+        let res = execute_input_commands(session, cmds).await?;
+        self.record_key_down(key);
+        Ok(res)
+    }
+
+    async fn key_up_inner(&self, key: &str) -> CuResult<ExecResult> {
+        let session = self.session;
+        #[cfg(target_os = "linux")]
+        if session == DisplayServer::X11 {
+            let key_for_x11 = key.to_string();
+            match self.run_x11(move |c| c.key_up(&key_for_x11)).await {
+                Ok(res) => {
+                    self.record_key_up(key);
+                    return Ok(res);
+                }
+                Err(err @ CuError::InvalidInput(_)) => return Err(err),
+                Err(_) => {}
+            }
+        }
+        let cmds = build_key_up_args(session, key)?;
+        let res = execute_input_commands(session, cmds).await?;
+        self.record_key_up(key);
+        Ok(res)
+    }
+
+    async fn type_text_inner(&self, text: &str, press_enter: bool) -> CuResult<ExecResult> {
+        let session = self.session;
+        #[cfg(target_os = "linux")]
+        if session == DisplayServer::X11 {
+            let text_for_x11 = text.to_string();
+            match self
+                .run_x11(move |c| c.type_text(&text_for_x11, press_enter))
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(err @ CuError::InvalidInput(_)) => return Err(err),
+                Err(_) => {}
+            }
+        }
+        let clear_modifiers = !self.has_held_modifiers();
+        let cmds = build_type_args_with_modifiers(session, text, press_enter, clear_modifiers)?;
+        execute_input_commands(session, cmds).await
+    }
+
+    async fn hotkey_inner(&self, keys: &[String]) -> CuResult<ExecResult> {
+        let session = self.session;
+        #[cfg(target_os = "linux")]
+        if session == DisplayServer::X11 {
+            let keys_for_x11 = keys.to_vec();
+            match self.run_x11(move |c| c.hotkey(&keys_for_x11)).await {
+                Ok(res) => return Ok(res),
+                Err(err @ CuError::InvalidInput(_)) => return Err(err),
+                Err(_) => {}
+            }
+        }
+        let clear_modifiers = !self.has_held_modifiers();
+        let cmds = build_hotkey_args_with_modifiers(session, keys, clear_modifiers)?;
+        execute_input_commands(session, cmds).await
+    }
+}
+
+fn ok_exec_result() -> ExecResult {
+    ExecResult {
+        status: "ok".to_string(),
+        output: String::new(),
+        error: String::new(),
+        returncode: 0,
+    }
+}
+
+fn is_keys_ascii(text: &str) -> bool {
+    text.chars()
+        .all(|c| matches!(c, ' '..='~' | '\n' | '\r' | '\t'))
+}
+
+struct DragCancelGuard {
+    completed: bool,
+    button: ClickButton,
+    session: DisplayServer,
+    input_state: Arc<Mutex<InputState>>,
+    #[cfg(target_os = "linux")]
+    x11: Arc<Mutex<Option<crate::x11::X11Client>>>,
+}
+
+impl Drop for DragCancelGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_button_up(self.button);
+        }
+        let button = self.button;
+        let session = self.session;
+        #[cfg(target_os = "linux")]
+        let x11 = Arc::clone(&self.x11);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                #[cfg(target_os = "linux")]
+                if session == DisplayServer::X11 {
+                    let released = tokio::task::spawn_blocking(move || {
+                        if let Ok(mut guard) = x11.lock()
+                            && let Some(client) = guard.as_mut()
+                        {
+                            return client.mouse_up_current(button).is_ok();
+                        }
+                        false
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if released {
+                        return;
+                    }
+                }
+                if let Ok(cmds) = build_mouse_up_current_args(session, button) {
+                    let _ = execute_input_commands(session, cmds).await;
+                }
+            });
+        }
+    }
+}
+
+struct KeyCancelGuard {
+    completed: bool,
+    key: String,
+    session: DisplayServer,
+    input_state: Arc<Mutex<InputState>>,
+    #[cfg(target_os = "linux")]
+    x11: Arc<Mutex<Option<crate::x11::X11Client>>>,
+}
+
+impl Drop for KeyCancelGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Ok(mut st) = self.input_state.lock() {
+            st.set_key_up(&self.key);
+        }
+        let key = std::mem::take(&mut self.key);
+        let session = self.session;
+        #[cfg(target_os = "linux")]
+        let x11 = Arc::clone(&self.x11);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                #[cfg(target_os = "linux")]
+                if session == DisplayServer::X11 {
+                    let key_x11 = key.clone();
+                    let released = tokio::task::spawn_blocking(move || {
+                        if let Ok(mut guard) = x11.lock()
+                            && let Some(client) = guard.as_mut()
+                        {
+                            return client.key_up(&key_x11).is_ok();
+                        }
+                        false
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if released {
+                        return;
+                    }
+                }
+                if let Ok(cmds) = build_key_up_args(session, &key) {
+                    let _ = execute_input_commands(session, cmds).await;
+                }
+            });
+        }
     }
 }
 
@@ -116,16 +422,29 @@ fn validate_scroll(x: i32, y: i32, clicks: i32) -> CuResult<()> {
     Ok(())
 }
 
+fn validate_key(session: DisplayServer, key: &str) -> CuResult<()> {
+    match session {
+        DisplayServer::X11 => {
+            let _ = normalize_x11_key(key)?;
+        }
+        DisplayServer::Wayland => {
+            #[cfg(target_os = "linux")]
+            let _ = key_to_evdev_code(key)?;
+            #[cfg(not(target_os = "linux"))]
+            let _ = normalize_x11_key(key)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_hotkey(session: DisplayServer, keys: &[String]) -> CuResult<()> {
     if keys.is_empty() {
         return Err(CuError::InvalidInput(
             "hotkey requires at least one key".to_string(),
         ));
     }
-    if session == DisplayServer::X11 {
-        for key in keys {
-            let _ = normalize_x11_key(key)?;
-        }
+    for key in keys {
+        validate_key(session, key)?;
     }
     Ok(())
 }
@@ -191,6 +510,7 @@ impl InputInjector for LinuxBackend {
         let session = self.session;
         Box::pin(async move {
             validate_coords(x, y)?;
+            let _guard = self.input_lock.lock().await;
             #[cfg(target_os = "linux")]
             if session == DisplayServer::X11 {
                 match self.run_x11(move |c| c.click(x, y, button, double)).await {
@@ -205,24 +525,53 @@ impl InputInjector for LinuxBackend {
     }
 
     fn type_text(&self, text: &str, press_enter: bool) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let text = text.to_string();
+        Box::pin(async move {
+            validate_type_text(&text)?;
+            let _guard = self.input_lock.lock().await;
+            self.type_text_inner(&text, press_enter).await
+        })
+    }
+
+    fn type_text_with_mode(
+        &self,
+        text: &str,
+        press_enter: bool,
+        mode: TypeMode,
+        restore_clipboard: bool,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
         let session = self.session;
         let text = text.to_string();
         Box::pin(async move {
             validate_type_text(&text)?;
-            #[cfg(target_os = "linux")]
-            if session == DisplayServer::X11 {
-                let text_for_x11 = text.clone();
-                match self
-                    .run_x11(move |c| c.type_text(&text_for_x11, press_enter))
-                    .await
-                {
-                    Ok(res) => return Ok(res),
-                    Err(err @ CuError::InvalidInput(_)) => return Err(err),
-                    Err(_) => {}
-                }
+            let use_clipboard = match mode {
+                TypeMode::Keys => false,
+                TypeMode::Clipboard => true,
+                TypeMode::Auto => !is_keys_ascii(&text),
+            };
+            let _guard = self.input_lock.lock().await;
+            if !use_clipboard {
+                return self.type_text_inner(&text, press_enter).await;
             }
-            let cmds = build_type_args(session, &text, press_enter)?;
-            execute_input_commands(session, cmds).await
+            let prev = if restore_clipboard {
+                get_clipboard(session).await
+            } else {
+                None
+            };
+            set_clipboard(session, text.as_bytes()).await?;
+            let paste_res = self
+                .hotkey_inner(&["ctrl".to_string(), "v".to_string()])
+                .await;
+            let final_res = if paste_res.is_ok() && press_enter {
+                self.hotkey_inner(&["Return".to_string()]).await
+            } else {
+                paste_res
+            };
+            if let Some(prev_bytes) = prev {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = set_clipboard(session, &prev_bytes).await;
+            }
+            final_res
         })
     }
 
@@ -231,17 +580,8 @@ impl InputInjector for LinuxBackend {
         let keys = keys.to_vec();
         Box::pin(async move {
             validate_hotkey(session, &keys)?;
-            #[cfg(target_os = "linux")]
-            if session == DisplayServer::X11 {
-                let keys_for_x11 = keys.clone();
-                match self.run_x11(move |c| c.hotkey(&keys_for_x11)).await {
-                    Ok(res) => return Ok(res),
-                    Err(err @ CuError::InvalidInput(_)) => return Err(err),
-                    Err(_) => {}
-                }
-            }
-            let cmds = build_hotkey_args(session, &keys)?;
-            execute_input_commands(session, cmds).await
+            let _guard = self.input_lock.lock().await;
+            self.hotkey_inner(&keys).await
         })
     }
 
@@ -249,6 +589,7 @@ impl InputInjector for LinuxBackend {
         let session = self.session;
         Box::pin(async move {
             validate_scroll(x, y, clicks)?;
+            let _guard = self.input_lock.lock().await;
             #[cfg(target_os = "linux")]
             if session == DisplayServer::X11 {
                 match self.run_x11(move |c| c.scroll(x, y, clicks)).await {
@@ -259,6 +600,185 @@ impl InputInjector for LinuxBackend {
             }
             let cmds = build_scroll_args(session, x, y, clicks)?;
             execute_input_commands(session, cmds).await
+        })
+    }
+
+    fn mouse_move(&self, x: i32, y: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            validate_coords(x, y)?;
+            let _guard = self.input_lock.lock().await;
+            self.mouse_move_inner(x, y, true).await
+        })
+    }
+
+    fn mouse_move_rel(&self, dx: i32, dy: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let session = self.session;
+        Box::pin(async move {
+            validate_coords(dx, dy)?;
+            let _guard = self.input_lock.lock().await;
+            #[cfg(target_os = "linux")]
+            if session == DisplayServer::X11 {
+                match self.run_x11(move |c| c.mouse_move_rel(dx, dy)).await {
+                    Ok(res) => return Ok(res),
+                    Err(err @ CuError::InvalidInput(_)) => return Err(err),
+                    Err(_) => {}
+                }
+            }
+            let cmds = build_mouse_move_rel_args(session, dx, dy)?;
+            execute_input_commands(session, cmds).await
+        })
+    }
+
+    fn mouse_down(
+        &self,
+        x: i32,
+        y: i32,
+        button: ClickButton,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            validate_coords(x, y)?;
+            let _guard = self.input_lock.lock().await;
+            self.mouse_down_inner(x, y, button).await
+        })
+    }
+
+    fn mouse_up(&self, x: i32, y: i32, button: ClickButton) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            validate_coords(x, y)?;
+            let _guard = self.input_lock.lock().await;
+            self.mouse_up_inner(x, y, button).await
+        })
+    }
+
+    fn mouse_drag(
+        &self,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: ClickButton,
+        duration_ms: u32,
+        steps: u16,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let session = self.session;
+        Box::pin(async move {
+            validate_coords(from_x, from_y)?;
+            validate_coords(to_x, to_y)?;
+            let _guard = self.input_lock.lock().await;
+            self.mouse_down_inner(from_x, from_y, button).await?;
+            let mut cancel_guard = DragCancelGuard {
+                completed: false,
+                button,
+                session,
+                input_state: Arc::clone(&self.input_state),
+                #[cfg(target_os = "linux")]
+                x11: Arc::clone(&self.x11),
+            };
+
+            let steps = steps.max(1);
+            let step_delay = if duration_ms > 0 {
+                Duration::from_millis(u64::from(duration_ms)) / u32::from(steps)
+            } else {
+                Duration::ZERO
+            };
+
+            for step in 1..=steps {
+                if !step_delay.is_zero() {
+                    tokio::time::sleep(step_delay).await;
+                }
+                let (ix, iy) = if step == steps {
+                    (to_x, to_y)
+                } else {
+                    let t = f64::from(step) / f64::from(steps);
+                    (
+                        (f64::from(from_x) + f64::from(to_x - from_x) * t).round() as i32,
+                        (f64::from(from_y) + f64::from(to_y - from_y) * t).round() as i32,
+                    )
+                };
+                self.mouse_move_inner(ix, iy, false).await?;
+            }
+
+            let res = self.mouse_up_inner(to_x, to_y, button).await?;
+            cancel_guard.completed = true;
+            Ok(res)
+        })
+    }
+
+    fn key_press(&self, key: &str, hold_ms: u32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let session = self.session;
+        let key = key.to_string();
+        Box::pin(async move {
+            validate_key(session, &key)?;
+            let _guard = self.input_lock.lock().await;
+            if hold_ms == 0 {
+                return self.hotkey_inner(&[key]).await;
+            }
+            self.key_down_inner(&key).await?;
+            let mut cancel_guard = KeyCancelGuard {
+                completed: false,
+                key: key.clone(),
+                session,
+                input_state: Arc::clone(&self.input_state),
+                #[cfg(target_os = "linux")]
+                x11: Arc::clone(&self.x11),
+            };
+            tokio::time::sleep(Duration::from_millis(u64::from(hold_ms))).await;
+            let res = self.key_up_inner(&key).await?;
+            cancel_guard.completed = true;
+            Ok(res)
+        })
+    }
+
+    fn key_down(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let session = self.session;
+        let key = key.to_string();
+        Box::pin(async move {
+            validate_key(session, &key)?;
+            let _guard = self.input_lock.lock().await;
+            self.key_down_inner(&key).await
+        })
+    }
+
+    fn key_up(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let session = self.session;
+        let key = key.to_string();
+        Box::pin(async move {
+            validate_key(session, &key)?;
+            let _guard = self.input_lock.lock().await;
+            self.key_up_inner(&key).await
+        })
+    }
+
+    fn release_all_inputs(&self) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            let _guard = self.input_lock.lock().await;
+            let (buttons, keys) = match self.input_state.lock() {
+                Ok(mut st) => st.take_all_held(),
+                Err(_) => {
+                    return Err(CuError::Backend(
+                        "Linux input state mutex poisoned".to_string(),
+                    ));
+                }
+            };
+            let mut first_err: Option<CuError> = None;
+            for button in buttons {
+                if let Err(err) = self.mouse_up_current_inner(button).await
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            for key in keys.into_iter().rev() {
+                if let Err(err) = self.key_up_inner(&key).await
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok(ok_exec_result())
         })
     }
 }

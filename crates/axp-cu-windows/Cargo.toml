@@ -17,7 +17,7 @@ base64 = { workspace = true }
 image = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["process", "sync", "time"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 enigo = "0.6"

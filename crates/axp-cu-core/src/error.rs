@@ -11,6 +11,8 @@ pub enum CuError {
     InvalidInput(String),
     #[error("backend error: {0}")]
     Backend(String),
+    #[error("unsupported operation: {0}")]
+    Unsupported(String),
 }
 
 /// Convenience result alias for computer-use operations.

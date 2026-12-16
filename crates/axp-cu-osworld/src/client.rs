@@ -1,8 +1,9 @@
 use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
 
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, ExecResult, InputInjector,
-    ScreenCapture, Screenshot, ShellExecutor,
+    InputState, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
 };
 use serde_json::{Value, json};
 
@@ -164,11 +165,138 @@ fn python_str_literal(s: &str) -> String {
     out
 }
 
-fn is_valid_pyautogui_key(key: &str) -> bool {
-    if key.len() == 1 {
-        return key.as_bytes()[0].is_ascii_graphic();
+fn normalize_pyautogui_key(key: &str) -> CuResult<String> {
+    if key == " " {
+        return Ok("space".to_string());
     }
-    PYAUTOGUI_NAMED_KEYS.contains(&key)
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(CuError::InvalidInput(
+            "pyautogui key name must not be empty".to_string(),
+        ));
+    }
+    if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_graphic() {
+        return Ok(trimmed.to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "control" | "control_l" | "lctrl" | "ctrl_l" => "ctrl",
+        "control_r" | "rctrl" | "ctrl_r" => "ctrlright",
+        "shift_l" | "lshift" => "shift",
+        "shift_r" | "rshift" => "shiftright",
+        "alt_l" | "lalt" | "option_l" => "alt",
+        "alt_r" | "ralt" | "option_r" => "altright",
+        "meta" | "super" | "super_l" | "meta_l" | "cmd" | "windows" => "win",
+        "super_r" | "meta_r" => "winright",
+        "page_up" => "pageup",
+        "page_down" => "pagedown",
+        "caps_lock" => "capslock",
+        "num_lock" => "numlock",
+        "scroll_lock" => "scrolllock",
+        "print_screen" => "printscreen",
+        "back" => "backspace",
+        other if PYAUTOGUI_NAMED_KEYS.contains(&other) => other,
+        _ => {
+            return Err(CuError::InvalidInput(format!(
+                "invalid pyautogui key name: {key:?}"
+            )));
+        }
+    };
+    Ok(mapped.to_string())
+}
+
+fn is_keys_ascii(text: &str) -> bool {
+    text.chars()
+        .all(|c| matches!(c, ' '..='~' | '\n' | '\r' | '\t'))
+}
+
+fn build_mouse_drag_script(
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    button: ClickButton,
+    duration_ms: u32,
+    steps: u16,
+) -> String {
+    let btn_lit = python_str_literal(button.as_str());
+    let steps = steps.max(1);
+    if steps == 1 {
+        let dur_sec = f64::from(duration_ms) / 1000.0;
+        return format!(
+            "pyautogui.moveTo(x={from_x}, y={from_y})\n\
+             pyautogui.mouseDown(x={from_x}, y={from_y}, button={btn_lit})\n\
+             try:\n\
+             \x20   pyautogui.moveTo(x={to_x}, y={to_y}, duration={dur_sec:.3})\n\
+             finally:\n\
+             \x20   pyautogui.mouseUp(x={to_x}, y={to_y}, button={btn_lit})"
+        );
+    }
+    let step_delay = f64::from(duration_ms) / 1000.0 / f64::from(steps);
+    format!(
+        "import time\n\
+         pyautogui.moveTo(x={from_x}, y={from_y})\n\
+         pyautogui.mouseDown(x={from_x}, y={from_y}, button={btn_lit})\n\
+         try:\n\
+         \x20   for _i in range(1, {steps} + 1):\n\
+         \x20       _t = _i / {steps}\n\
+         \x20       _ix = round({from_x} + ({to_x} - {from_x}) * _t)\n\
+         \x20       _iy = round({from_y} + ({to_y} - {from_y}) * _t)\n\
+         \x20       if {step_delay:.6} > 0:\n\
+         \x20           time.sleep({step_delay:.6})\n\
+         \x20       pyautogui.moveTo(x=_ix, y=_iy)\n\
+         finally:\n\
+         \x20   pyautogui.mouseUp(x={to_x}, y={to_y}, button={btn_lit})"
+    )
+}
+
+fn build_key_press_script(py_key: &str, hold_ms: u32) -> String {
+    let key_lit = python_str_literal(py_key);
+    if hold_ms == 0 {
+        return format!("pyautogui.press({key_lit})");
+    }
+    let hold_sec = f64::from(hold_ms) / 1000.0;
+    format!(
+        "import time\n\
+         pyautogui.keyDown({key_lit})\n\
+         try:\n\
+         \x20   time.sleep({hold_sec:.6})\n\
+         finally:\n\
+         \x20   pyautogui.keyUp({key_lit})"
+    )
+}
+
+fn build_clipboard_type_script(text: &str, press_enter: bool, restore_clipboard: bool) -> String {
+    let text_lit = python_str_literal(text);
+    let enter_py = if press_enter { "True" } else { "False" };
+    let restore_py = if restore_clipboard { "True" } else { "False" };
+    format!(
+        "import shutil, subprocess, time\n\
+         _txt = {text_lit}\n\
+         if shutil.which('xclip'):\n\
+         \x20   _prev = None\n\
+         \x20   if {restore_py}:\n\
+         \x20       try:\n\
+         \x20           _r = subprocess.run(['xclip', '-selection', 'clipboard', '-o'], capture_output=True, timeout=1)\n\
+         \x20           if _r.returncode == 0:\n\
+         \x20               _prev = _r.stdout\n\
+         \x20       except Exception:\n\
+         \x20           pass\n\
+         \x20   subprocess.run(['xclip', '-selection', 'clipboard', '-i'], input=_txt.encode('utf-8'), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=True)\n\
+         \x20   pyautogui.hotkey('ctrl', 'v')\n\
+         \x20   if {enter_py}:\n\
+         \x20       pyautogui.press('enter')\n\
+         \x20   if _prev is not None:\n\
+         \x20       time.sleep(0.05)\n\
+         \x20       try:\n\
+         \x20           subprocess.run(['xclip', '-selection', 'clipboard', '-i'], input=_prev, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)\n\
+         \x20       except Exception:\n\
+         \x20           pass\n\
+         else:\n\
+         \x20   pyautogui.write(_txt, interval=0.02)\n\
+         \x20   if {enter_py}:\n\
+         \x20       pyautogui.press('enter')"
+    )
 }
 
 fn validate_coords(x: i32, y: i32) -> CuResult<()> {
@@ -185,6 +313,7 @@ fn validate_coords(x: i32, y: i32) -> CuResult<()> {
 pub struct OsWorldBackend {
     vm_url: String,
     client: reqwest::Client,
+    input_state: Arc<Mutex<InputState>>,
 }
 
 impl OsWorldBackend {
@@ -203,11 +332,12 @@ impl OsWorldBackend {
         Ok(Self {
             vm_url: trimmed.to_string(),
             client: build_client()?,
+            input_state: Arc::new(Mutex::new(InputState::default())),
         })
     }
 
     fn py_execute_payload(py_code: &str) -> Value {
-        let full = format!("import pyautogui; pyautogui.FAILSAFE = False; {py_code}");
+        let full = format!("import pyautogui\npyautogui.FAILSAFE = False\n{py_code}");
         json!({
             "command": ["python", "-c", full],
             "shell": false
@@ -259,6 +389,34 @@ impl InputInjector for OsWorldBackend {
         })
     }
 
+    fn type_text_with_mode(
+        &self,
+        text: &str,
+        press_enter: bool,
+        mode: TypeMode,
+        restore_clipboard: bool,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let text = text.to_string();
+        Box::pin(async move {
+            if text.contains('\0') {
+                return Err(CuError::InvalidInput(
+                    "text must not contain NUL bytes".to_string(),
+                ));
+            }
+            let use_clipboard = match mode {
+                TypeMode::Keys => false,
+                TypeMode::Clipboard => true,
+                TypeMode::Auto => !is_keys_ascii(&text),
+            };
+            if !use_clipboard {
+                return self.type_text(&text, press_enter).await;
+            }
+            let code = build_clipboard_type_script(&text, press_enter, restore_clipboard);
+            let payload = Self::py_execute_payload(&code);
+            post_execute(&self.client, &self.vm_url, &payload).await
+        })
+    }
+
     fn hotkey(&self, keys: &[String]) -> BoxFuture<'_, CuResult<ExecResult>> {
         let keys = keys.to_vec();
         Box::pin(async move {
@@ -269,12 +427,8 @@ impl InputInjector for OsWorldBackend {
             }
             let mut args = Vec::with_capacity(keys.len());
             for k in &keys {
-                if !is_valid_pyautogui_key(k) {
-                    return Err(CuError::InvalidInput(format!(
-                        "invalid pyautogui key name: {k:?}"
-                    )));
-                }
-                args.push(python_str_literal(k));
+                let py_key = normalize_pyautogui_key(k)?;
+                args.push(python_str_literal(&py_key));
             }
             let code = format!("pyautogui.hotkey({})", args.join(", "));
             let payload = Self::py_execute_payload(&code);
@@ -291,6 +445,161 @@ impl InputInjector for OsWorldBackend {
                 )));
             }
             let code = format!("pyautogui.scroll({clicks}, x={x}, y={y})");
+            let payload = Self::py_execute_payload(&code);
+            post_execute(&self.client, &self.vm_url, &payload).await
+        })
+    }
+
+    fn mouse_move(&self, x: i32, y: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            validate_coords(x, y)?;
+            let code = format!("pyautogui.moveTo(x={x}, y={y})");
+            let payload = Self::py_execute_payload(&code);
+            post_execute(&self.client, &self.vm_url, &payload).await
+        })
+    }
+
+    fn mouse_move_rel(&self, dx: i32, dy: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            validate_coords(dx, dy)?;
+            let code = format!("pyautogui.moveRel(xOffset={dx}, yOffset={dy})");
+            let payload = Self::py_execute_payload(&code);
+            post_execute(&self.client, &self.vm_url, &payload).await
+        })
+    }
+
+    fn mouse_down(
+        &self,
+        x: i32,
+        y: i32,
+        button: ClickButton,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            validate_coords(x, y)?;
+            let btn_lit = python_str_literal(button.as_str());
+            let code = format!("pyautogui.mouseDown(x={x}, y={y}, button={btn_lit})");
+            let payload = Self::py_execute_payload(&code);
+            let res = post_execute(&self.client, &self.vm_url, &payload).await?;
+            if let Ok(mut st) = self.input_state.lock() {
+                st.set_button_down(button);
+            }
+            Ok(res)
+        })
+    }
+
+    fn mouse_up(&self, x: i32, y: i32, button: ClickButton) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            validate_coords(x, y)?;
+            let btn_lit = python_str_literal(button.as_str());
+            let code = format!("pyautogui.mouseUp(x={x}, y={y}, button={btn_lit})");
+            let payload = Self::py_execute_payload(&code);
+            let res = post_execute(&self.client, &self.vm_url, &payload).await?;
+            if let Ok(mut st) = self.input_state.lock() {
+                st.set_button_up(button);
+            }
+            Ok(res)
+        })
+    }
+
+    fn mouse_drag(
+        &self,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: ClickButton,
+        duration_ms: u32,
+        steps: u16,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            validate_coords(from_x, from_y)?;
+            validate_coords(to_x, to_y)?;
+            let code =
+                build_mouse_drag_script(from_x, from_y, to_x, to_y, button, duration_ms, steps);
+            let payload = Self::py_execute_payload(&code);
+            post_execute(&self.client, &self.vm_url, &payload).await
+        })
+    }
+
+    fn key_press(&self, key: &str, hold_ms: u32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let key = key.to_string();
+        Box::pin(async move {
+            let py_key = normalize_pyautogui_key(&key)?;
+            let code = build_key_press_script(&py_key, hold_ms);
+            let payload = Self::py_execute_payload(&code);
+            post_execute(&self.client, &self.vm_url, &payload).await
+        })
+    }
+
+    fn key_down(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let key = key.to_string();
+        Box::pin(async move {
+            let py_key = normalize_pyautogui_key(&key)?;
+            let key_lit = python_str_literal(&py_key);
+            let code = format!("pyautogui.keyDown({key_lit})");
+            let payload = Self::py_execute_payload(&code);
+            let res = post_execute(&self.client, &self.vm_url, &payload).await?;
+            if let Ok(mut st) = self.input_state.lock() {
+                st.set_key_down(&key);
+            }
+            Ok(res)
+        })
+    }
+
+    fn key_up(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let key = key.to_string();
+        Box::pin(async move {
+            let py_key = normalize_pyautogui_key(&key)?;
+            let key_lit = python_str_literal(&py_key);
+            let code = format!("pyautogui.keyUp({key_lit})");
+            let payload = Self::py_execute_payload(&code);
+            let res = post_execute(&self.client, &self.vm_url, &payload).await?;
+            if let Ok(mut st) = self.input_state.lock() {
+                st.set_key_up(&key);
+            }
+            Ok(res)
+        })
+    }
+
+    fn release_all_inputs(&self) -> BoxFuture<'_, CuResult<ExecResult>> {
+        Box::pin(async move {
+            let (buttons, keys) = match self.input_state.lock() {
+                Ok(mut st) => st.take_all_held(),
+                Err(_) => {
+                    return Err(CuError::Backend(
+                        "OSWorld input state mutex poisoned".to_string(),
+                    ));
+                }
+            };
+            if buttons.is_empty() && keys.is_empty() {
+                return Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                });
+            }
+            let mut lines = Vec::with_capacity(buttons.len() + keys.len());
+            for button in buttons {
+                lines.push(format!(
+                    "pyautogui.mouseUp(button={})",
+                    python_str_literal(button.as_str())
+                ));
+            }
+            for key in keys.into_iter().rev() {
+                if let Ok(py_key) = normalize_pyautogui_key(&key) {
+                    lines.push(format!("pyautogui.keyUp({})", python_str_literal(&py_key)));
+                }
+            }
+            if lines.is_empty() {
+                return Ok(ExecResult {
+                    status: "ok".to_string(),
+                    output: String::new(),
+                    error: String::new(),
+                    returncode: 0,
+                });
+            }
+            let code = lines.join("\n");
             let payload = Self::py_execute_payload(&code);
             post_execute(&self.client, &self.vm_url, &payload).await
         })
@@ -321,5 +630,35 @@ impl ShellExecutor for OsWorldBackend {
             });
             post_execute(&self.client, &self.vm_url, &payload).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_pyautogui_keys_and_builds_atomic_scripts() {
+        assert_eq!(normalize_pyautogui_key("Control_L").unwrap(), "ctrl");
+        assert_eq!(normalize_pyautogui_key("Shift_R").unwrap(), "shiftright");
+        assert_eq!(normalize_pyautogui_key("Meta").unwrap(), "win");
+        assert_eq!(normalize_pyautogui_key(" ").unwrap(), "space");
+        assert_eq!(normalize_pyautogui_key("a").unwrap(), "a");
+        assert!(normalize_pyautogui_key("bad key").is_err());
+
+        let drag = build_mouse_drag_script(10, 20, 110, 220, ClickButton::Left, 200, 5);
+        assert!(drag.contains("pyautogui.mouseDown(x=10, y=20, button=\"left\")"));
+        assert!(drag.contains("finally:"));
+        assert!(drag.contains("pyautogui.mouseUp(x=110, y=220, button=\"left\")"));
+
+        let hold = build_key_press_script("w", 150);
+        assert!(hold.contains("pyautogui.keyDown(\"w\")"));
+        assert!(hold.contains("time.sleep(0.150000)"));
+        assert!(hold.contains("pyautogui.keyUp(\"w\")"));
+
+        let clip = build_clipboard_type_script("café 🚀", true, true);
+        assert!(clip.contains("shutil.which('xclip')"));
+        assert!(clip.contains("pyautogui.hotkey('ctrl', 'v')"));
+        assert!(clip.contains("pyautogui.write(_txt, interval=0.02)"));
     }
 }
