@@ -6,6 +6,14 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-16
+
+### Added
+- **Multi-monitor enumeration and targeted capture.** Added `MonitorInfo` and `ScreenCapture::{list_monitors, capture_monitor, capture_monitor_raw}` across Linux (X11 RandR and Wayland), macOS, Windows, OSWorld, and `HostBackend`, plus `desktop://monitors`, `screen_monitors`, and `GET /media/screen.jpg?monitor=<id>` (isolated from the primary frame cache) in `axp-cu-server`.
+- **Event-driven OS accessibility push.** Added `A11yEvent`, `A11yEventKind`, `A11yEventSubscription`, and `A11yReader::subscribe_a11y_events` with native Linux D-Bus AT-SPI2 signal subscriptions (`zbus`, zero new crates) and native Windows UI Automation focus-change listeners on the dedicated MTA worker thread.
+- **Server-side debounced accessibility push.** `axp-cu-server` now subscribes to OS accessibility events on startup and proactively refreshes `A11yCache` (with 120 ms trailing debounce and 450 ms post-refresh self-trigger cooldown) so `/ws/session` clients receive live UI updates even when changes happen outside AXP actions.
+- **Wayland capture, window management, and `ydotool` hardening on Linux.** Added KDE `spectacle` and GNOME `gnome-screenshot` fallbacks using private `0700` temp directories, pure-Wayland `list_windows` / `focus_window` support for Hyprland and Sway with strict window-ID validation, and `check_permissions()` diagnostics for world-writable `/tmp/.ydotool_socket` and incompatible `ydotool 0.1.x`.
+
 ## [0.10.0] - 2026-12-16
 
 ### Added
@@ -146,7 +154,8 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Desktop input.** The Windows, macOS, and Linux backends check input before passing it to platform tools.
 - **Protocol routes.** JPEG endpoints use `/media/*`. JSON-RPC commands use `/`.
 
-[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/ml-rust/axp-cu/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/ml-rust/axp-cu/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/ml-rust/axp-cu/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/ml-rust/axp-cu/compare/v0.7.0...v0.8.0
