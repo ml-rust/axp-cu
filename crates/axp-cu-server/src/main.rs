@@ -11,6 +11,7 @@ mod provider;
 mod state;
 #[cfg(feature = "video-h264")]
 mod video;
+mod ws;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -124,8 +125,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let app_state = AppState::with_runtime(runtime).try_with_policy(policy)?;
+    let ws_state = ws::WsSessionState {
+        app_state: app_state.clone(),
+        media_cache: Arc::clone(&media_cache),
+        a11y_cache: Arc::clone(&a11y_cache),
+        backend: Arc::clone(&backend),
+    };
     let router = axp_transport::build_router(app_state.clone())
-        .merge(media::media_router(Arc::clone(&media_cache)));
+        .merge(media::media_router(Arc::clone(&media_cache)))
+        .merge(ws::ws_router(ws_state));
 
     let listener = TcpListener::bind(args.listen).await?;
     eprintln!(

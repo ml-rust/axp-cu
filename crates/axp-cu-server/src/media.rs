@@ -182,12 +182,14 @@ pub struct MediaCache<B> {
     invalidation_gen: AtomicU64,
     encoded_jpeg: Mutex<VecDeque<EncodedJpegEntry>>,
     supports_raw: AtomicBool,
+    frame_tx: tokio::sync::watch::Sender<Option<Arc<CachedFrame>>>,
 }
 
 impl<B> MediaCache<B> {
     /// Creates a new empty cache backed by `backend`.
     #[must_use]
     pub fn new(backend: Arc<B>) -> Self {
+        let (frame_tx, _) = tokio::sync::watch::channel(None);
         Self {
             backend,
             refresh_lock: tokio::sync::Mutex::new(()),
@@ -202,7 +204,14 @@ impl<B> MediaCache<B> {
             invalidation_gen: AtomicU64::new(1),
             encoded_jpeg: Mutex::new(VecDeque::with_capacity(MAX_ENCODED_JPEG_CACHE)),
             supports_raw: AtomicBool::new(true),
+            frame_tx,
         }
+    }
+
+    /// Subscribes to raw decoded frame updates upstream of per-client encoding.
+    #[must_use]
+    pub fn subscribe_frames(&self) -> tokio::sync::watch::Receiver<Option<Arc<CachedFrame>>> {
+        self.frame_tx.subscribe()
     }
 
     /// Returns the JPEG-encoded bytes for `(frame.seq, q, max_w)`, reusing the
@@ -854,6 +863,7 @@ impl<B: ScreenCapture + Send + Sync + 'static> MediaCache<B> {
 
         state.history_bytes = state.history_bytes.saturating_add(rgb_len);
         state.history.push_back(frame.clone());
+        let _ = self.frame_tx.send(Some(Arc::new(frame.clone())));
         while state.history.len() > MIN_HISTORY_FRAMES && state.history_bytes > MAX_HISTORY_BYTES {
             if let Some(evicted) = state.history.pop_front() {
                 state.history_bytes = state.history_bytes.saturating_sub(evicted.rgb.len());

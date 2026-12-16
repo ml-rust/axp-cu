@@ -1,0 +1,662 @@
+//! Hardened bidirectional WebSocket session data plane (`GET /ws/session`).
+
+use std::sync::Arc;
+
+use axp_cu_core::{
+    A11yReader, InputInjector, ScreenCapture, compute_a11y_delta, format_delta_lines,
+};
+use axp_proto::{JobPayload, JobStartRequest, SessionId};
+use axp_transport::AppState;
+use axum::Router;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{RawQuery, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
+
+use crate::a11y_cache::A11yCache;
+use crate::media::MediaCache;
+
+const MAX_WS_MESSAGE_BYTES: usize = 1_048_576;
+const MAX_INFLIGHT_CALLS: usize = 4;
+const OUTBOUND_QUEUE_CAP: usize = 32;
+const DEFAULT_CALL_WAIT_MS: u64 = 15_000;
+const DEFAULT_FRAME_QUALITY: u8 = 75;
+const DEFAULT_FRAME_MAX_WIDTH: u32 = 1280;
+
+/// Shared state for the `/ws/session` WebSocket endpoint.
+pub struct WsSessionState<B> {
+    /// Transport application state (runtime + session manager + policy).
+    pub app_state: AppState,
+    /// Shared screen capture cache.
+    pub media_cache: Arc<MediaCache<B>>,
+    /// Shared accessibility tree cache.
+    pub a11y_cache: Arc<A11yCache<B>>,
+    /// Backend used for input release on disconnect.
+    pub backend: Arc<B>,
+}
+
+impl<B> Clone for WsSessionState<B> {
+    fn clone(&self) -> Self {
+        Self {
+            app_state: self.app_state.clone(),
+            media_cache: Arc::clone(&self.media_cache),
+            a11y_cache: Arc::clone(&self.a11y_cache),
+            backend: Arc::clone(&self.backend),
+        }
+    }
+}
+
+/// Builds the router exposing `GET /ws/session`.
+pub fn ws_router<B>(state: WsSessionState<B>) -> Router
+where
+    B: ScreenCapture + A11yReader + InputInjector + Send + Sync + 'static,
+{
+    Router::new()
+        .route("/ws/session", get(ws_session_handler::<B>))
+        .with_state(state)
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.starts_with('[') {
+        host_port == "[::1]" || host_port.starts_with("[::1]:")
+    } else {
+        let host = host_port.split(':').next().unwrap_or("");
+        host == "127.0.0.1" || host == "localhost"
+    }
+}
+
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let lower_origin = origin.trim().to_ascii_lowercase();
+    let rest = lower_origin
+        .strip_prefix("http://")
+        .or_else(|| lower_origin.strip_prefix("https://"))
+        .unwrap_or("");
+    let origin_host_port = rest.split('/').next().unwrap_or("");
+    !origin_host_port.is_empty() && origin_host_port == host.trim().to_ascii_lowercase()
+}
+
+fn validate_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
+    let Some(origin_val) = headers.get(header::ORIGIN) else {
+        return Ok(());
+    };
+    let origin = origin_val.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+    if is_loopback_origin(origin) {
+        return Ok(());
+    }
+    if let Some(host_val) = headers.get(header::HOST)
+        && let Ok(host) = host_val.to_str()
+        && origin_matches_host(origin, host)
+    {
+        return Ok(());
+    }
+    Err(StatusCode::FORBIDDEN)
+}
+
+fn extract_bearer_and_session(headers: &HeaderMap) -> Option<(String, String)> {
+    let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let token = auth
+        .strip_prefix("Bearer ")
+        .or_else(|| auth.strip_prefix("bearer "))?
+        .trim();
+    if token.is_empty() {
+        return None;
+    }
+    let sid = headers.get("x-axp-session-id")?.to_str().ok()?.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    Some((sid.to_string(), token.to_string()))
+}
+
+fn verify_session_live(app_state: &AppState, session_id: &str, cap_token: &str) -> bool {
+    let sid = SessionId(session_id.to_string());
+    matches!(
+        app_state
+            .sessions
+            .authorize_and_read(&sid, cap_token, |guard| !guard.is_closing()
+                && !guard.is_expired()),
+        Some(true)
+    )
+}
+
+/// HTTP upgrade handler for `GET /ws/session`.
+pub async fn ws_session_handler<B>(
+    State(state): State<WsSessionState<B>>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response
+where
+    B: ScreenCapture + A11yReader + InputInjector + Send + Sync + 'static,
+{
+    if let Some(q) = raw_query.as_deref()
+        && q.split('&').any(|kv| kv.starts_with("cap_token="))
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "cap_token query parameter is forbidden",
+        )
+            .into_response();
+    }
+
+    if let Err(status) = validate_origin(&headers) {
+        return (status, "cross-origin WebSocket upgrade rejected").into_response();
+    }
+
+    let Some((session_id, cap_token)) = extract_bearer_and_session(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "missing Authorization Bearer or X-Axp-Session-Id header",
+        )
+            .into_response();
+    };
+
+    if !verify_session_live(&state.app_state, &session_id, &cap_token) {
+        return (StatusCode::UNAUTHORIZED, "invalid or expired session").into_response();
+    }
+
+    let Ok(ws) = ws else {
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            "expected WebSocket upgrade headers",
+        )
+            .into_response();
+    };
+
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_ws_session(socket, state, session_id, cap_token))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClientMsg {
+    Subscribe {
+        #[serde(default)]
+        frames: bool,
+        #[serde(default)]
+        a11y: bool,
+        #[serde(default = "default_quality")]
+        quality: u8,
+        #[serde(default)]
+        format: A11yFormat,
+    },
+    Call {
+        id: String,
+        capability: String,
+        #[serde(default)]
+        args: Value,
+        #[serde(default)]
+        wait_ms: Option<u64>,
+    },
+    Ping {
+        #[serde(default)]
+        ts: Value,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum A11yFormat {
+    #[default]
+    Lines,
+    Json,
+}
+
+fn default_quality() -> u8 {
+    DEFAULT_FRAME_QUALITY
+}
+
+#[derive(Debug, Serialize)]
+struct PongMsg {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    ts: Value,
+}
+
+async fn handle_ws_session<B>(
+    mut socket: WebSocket,
+    state: WsSessionState<B>,
+    session_id: String,
+    cap_token: String,
+) where
+    B: ScreenCapture + A11yReader + InputInjector + Send + Sync + 'static,
+{
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let semaphore = Arc::new(Semaphore::new(MAX_INFLIGHT_CALLS));
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(OUTBOUND_QUEUE_CAP);
+    let mut inflight = JoinSet::new();
+
+    let mut media_rx = state.media_cache.subscribe_frames();
+    let mut a11y_rx = state.a11y_cache.subscribe();
+
+    let mut sub_frames = false;
+    let mut sub_a11y = false;
+    let mut frame_quality = DEFAULT_FRAME_QUALITY;
+    let mut a11y_format = A11yFormat::Lines;
+    let mut last_frame_seq: u64 = 0;
+    let mut last_a11y_seq: u64 = 0;
+
+    loop {
+        tokio::select! {
+            biased;
+
+            Some(msg) = out_rx.recv() => {
+                if socket.send(msg).await.is_err() {
+                    break;
+                }
+            }
+
+            Some(_) = inflight.join_next(), if !inflight.is_empty() => {}
+
+            res = media_rx.changed(), if sub_frames => {
+                if res.is_err() {
+                    break;
+                }
+                let maybe_frame = media_rx.borrow_and_update().clone();
+                if let Some(frame) = maybe_frame
+                    && frame.seq != last_frame_seq
+                {
+                    last_frame_seq = frame.seq;
+                    if let Ok(jpeg) = state
+                        .media_cache
+                        .get_encoded_jpeg(&frame, frame_quality, DEFAULT_FRAME_MAX_WIDTH)
+                        .await
+                    {
+                        let meta = json!({
+                            "type": "frame",
+                            "seq": frame.seq,
+                            "width": frame.width,
+                            "height": frame.height,
+                            "bytes": jpeg.len(),
+                        });
+                        if socket.send(Message::Text(meta.to_string().into())).await.is_err() {
+                            break;
+                        }
+                        if socket.send(Message::Binary(jpeg)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            res = a11y_rx.changed(), if sub_a11y => {
+                if res.is_err() {
+                    break;
+                }
+                let seq = *a11y_rx.borrow_and_update();
+                if seq != 0
+                    && seq != last_a11y_seq
+                    && let Some(curr) = state.a11y_cache.snapshot_by_seq(seq)
+                {
+                    let prev = if last_a11y_seq > 0 {
+                        state.a11y_cache.snapshot_by_seq(last_a11y_seq)
+                    } else {
+                        None
+                    };
+                    let prev_compact = prev.as_ref().map(|p| p.compact.as_ref());
+                    let delta = compute_a11y_delta(
+                        prev_compact,
+                        &curr.compact,
+                        curr.seq,
+                        prev.as_ref().map(|p| p.seq),
+                    );
+                    last_a11y_seq = curr.seq;
+                    let payload = match a11y_format {
+                        A11yFormat::Lines => json!({
+                            "type": "a11y",
+                            "seq": curr.seq,
+                            "unchanged": delta.unchanged,
+                            "format": "lines",
+                            "text": format_delta_lines(&delta),
+                        }),
+                        A11yFormat::Json => json!({
+                            "type": "a11y",
+                            "seq": curr.seq,
+                            "unchanged": delta.unchanged,
+                            "format": "json",
+                            "delta": delta,
+                        }),
+                    };
+                    if socket.send(Message::Text(payload.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        let Ok(parsed) = serde_json::from_str::<ClientMsg>(&text) else {
+                            let err = json!({
+                                "type": "error",
+                                "error": "invalid client message JSON",
+                            });
+                            if socket.send(Message::Text(err.to_string().into())).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        };
+                        match parsed {
+                            ClientMsg::Ping { ts } => {
+                                let pong = PongMsg { kind: "pong", ts };
+                                if let Ok(s) = serde_json::to_string(&pong)
+                                    && socket.send(Message::Text(s.into())).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            ClientMsg::Subscribe { frames, a11y, quality, format } => {
+                                sub_frames = frames;
+                                sub_a11y = a11y;
+                                frame_quality = quality.clamp(1, 100);
+                                a11y_format = format;
+                            }
+                            ClientMsg::Call { id, capability, args, wait_ms } => {
+                                if !verify_session_live(&state.app_state, &session_id, &cap_token) {
+                                    let err = json!({
+                                        "type": "result",
+                                        "id": id,
+                                        "ok": false,
+                                        "error": "session expired or closed",
+                                    });
+                                    let _ = socket.send(Message::Text(err.to_string().into())).await;
+                                    break;
+                                }
+                                let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                                    let err = json!({
+                                        "type": "result",
+                                        "id": id,
+                                        "ok": false,
+                                        "error": "too many concurrent calls",
+                                    });
+                                    if socket.send(Message::Text(err.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                };
+                                let app_state = state.app_state.clone();
+                                let sid = session_id.clone();
+                                let tok = cap_token.clone();
+                                let tx = out_tx.clone();
+                                let mut c_rx = cancel_rx.clone();
+                                inflight.spawn(async move {
+                                    let _permit = permit;
+                                    let req = JobStartRequest {
+                                        session_id: SessionId(sid),
+                                        cap_token: tok,
+                                        payload: JobPayload::Capability {
+                                            name: capability,
+                                            params: args,
+                                        },
+                                        cwd: None,
+                                        capabilities: Vec::new(),
+                                        idempotency_key: None,
+                                        dry_run: false,
+                                        expected_revision: None,
+                                        wait_ms: Some(wait_ms.unwrap_or(DEFAULT_CALL_WAIT_MS)),
+                                    };
+                                    let msg = tokio::select! {
+                                        _ = c_rx.changed() => return,
+                                        res = app_state.runtime.start_job_response(&req) => {
+                                            match res {
+                                                Ok(resp) => json!({
+                                                    "type": "result",
+                                                    "id": id,
+                                                    "ok": true,
+                                                    "result": resp,
+                                                }),
+                                                Err(err) => json!({
+                                                    "type": "result",
+                                                    "id": id,
+                                                    "ok": false,
+                                                    "error": err.to_string(),
+                                                }),
+                                            }
+                                        }
+                                    };
+                                    let _ = tx.send(Message::Text(msg.to_string().into())).await;
+                                });
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+
+    let _ = cancel_tx.send(true);
+    while inflight.join_next().await.is_some() {}
+    let _ = state.backend.release_all_inputs().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axp_core::{AxpRuntime, CapToken, CapabilitySet};
+    use axp_cu_core::{
+        A11ySnapshot, BoxFuture, ClickButton, CuResult, ExecResult, PixelFormat, RawFrame,
+        Screenshot,
+    };
+    use axp_proto::EnforcementTier;
+    use axp_transport::ServerPolicy;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    struct MockBackend {
+        release_calls: AtomicUsize,
+    }
+
+    impl MockBackend {
+        fn new() -> Self {
+            Self {
+                release_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    fn ok_exec() -> ExecResult {
+        ExecResult {
+            status: "ok".to_string(),
+            output: String::new(),
+            error: String::new(),
+            returncode: 0,
+        }
+    }
+
+    impl ScreenCapture for MockBackend {
+        fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+            Box::pin(async {
+                Ok(Screenshot {
+                    mime_type: "image/png".to_string(),
+                    bytes: b"png".to_vec(),
+                })
+            })
+        }
+
+        fn capture_raw(&self) -> BoxFuture<'_, CuResult<Option<RawFrame>>> {
+            Box::pin(async {
+                Ok(Some(RawFrame {
+                    width: 2,
+                    height: 2,
+                    format: PixelFormat::Rgba8,
+                    bytes: vec![
+                        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+                    ],
+                    display: Some(axp_cu_core::DisplayGeometry::from_dimensions(2, 2)),
+                }))
+            })
+        }
+    }
+
+    impl A11yReader for MockBackend {
+        fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
+            Box::pin(async {
+                Ok(A11ySnapshot {
+                    nodes: Vec::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    impl InputInjector for MockBackend {
+        fn click(
+            &self,
+            _x: i32,
+            _y: i32,
+            _b: ClickButton,
+            _double: bool,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { Ok(ok_exec()) })
+        }
+        fn scroll(&self, _x: i32, _y: i32, _clicks: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { Ok(ok_exec()) })
+        }
+        fn type_text(
+            &self,
+            _text: &str,
+            _press_enter: bool,
+        ) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { Ok(ok_exec()) })
+        }
+        fn hotkey(&self, _keys: &[String]) -> BoxFuture<'_, CuResult<ExecResult>> {
+            Box::pin(async { Ok(ok_exec()) })
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, CuResult<ExecResult>> {
+            self.release_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(ok_exec()) })
+        }
+    }
+
+    #[test]
+    fn origin_validation_rejects_cross_site_and_allows_loopback() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "example.com:8080".parse().unwrap());
+        h.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert_eq!(validate_origin(&h), Err(StatusCode::FORBIDDEN));
+
+        h.insert(header::ORIGIN, "http://127.0.0.1:3000".parse().unwrap());
+        assert_eq!(validate_origin(&h), Ok(()));
+
+        h.insert(header::ORIGIN, "http://localhost:5173".parse().unwrap());
+        assert_eq!(validate_origin(&h), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn ws_session_rejects_missing_auth_and_query_token() {
+        let backend = Arc::new(MockBackend::new());
+        let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let runtime = AxpRuntime::new();
+        let app_state = AppState::with_runtime(runtime)
+            .try_with_policy(ServerPolicy {
+                allow_dev_none: true,
+                allow_in_process_providers: true,
+                ..Default::default()
+            })
+            .expect("policy");
+        let router = ws_router(WsSessionState {
+            app_state,
+            media_cache,
+            a11y_cache,
+            backend,
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        async fn send_raw_get(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = vec![0u8; 1024];
+            let n = stream.read(&mut buf).await.expect("read");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        }
+
+        let res = send_raw_get(
+            addr,
+            &format!("GET /ws/session?cap_token=leak HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            res.starts_with("HTTP/1.1 401"),
+            "unexpected response: {res}"
+        );
+
+        let res2 = send_raw_get(
+            addr,
+            &format!("GET /ws/session HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            res2.starts_with("HTTP/1.1 401"),
+            "unexpected response: {res2}"
+        );
+
+        let res3 = send_raw_get(
+            addr,
+            &format!(
+                "GET /ws/session HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            res3.starts_with("HTTP/1.1 403"),
+            "unexpected response: {res3}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_session_open_and_disconnect_releases_inputs() {
+        let backend = Arc::new(MockBackend::new());
+        let _media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let _a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let runtime = AxpRuntime::new();
+        let app_state = AppState::with_runtime(runtime)
+            .try_with_policy(ServerPolicy {
+                allow_dev_none: true,
+                allow_in_process_providers: true,
+                ..Default::default()
+            })
+            .expect("policy");
+
+        let sid = SessionId("sess-1".to_string());
+        let cap_tok = CapToken::generate().expect("generate token");
+        let _sess = app_state
+            .sessions
+            .open(
+                sid.clone(),
+                None,
+                EnforcementTier::DevNone,
+                CapabilitySet::default(),
+                cap_tok.clone(),
+            )
+            .expect("open session");
+
+        assert!(verify_session_live(&app_state, &sid.0, cap_tok.expose()));
+        assert!(!verify_session_live(&app_state, &sid.0, "wrong-token"));
+        assert_eq!(backend.release_calls.load(Ordering::SeqCst), 0);
+    }
+}

@@ -37,6 +37,7 @@ pub struct A11yCache<B> {
     state: RwLock<A11yCacheState>,
     invalidation_gen: AtomicU64,
     filter: A11yFilter,
+    seq_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl<B> A11yCache<B> {
@@ -49,6 +50,7 @@ impl<B> A11yCache<B> {
     /// Creates a new empty accessibility cache backed by `backend` with a custom [`A11yFilter`].
     #[must_use]
     pub fn with_filter(backend: Arc<B>, filter: A11yFilter) -> Self {
+        let (seq_tx, _) = tokio::sync::watch::channel(0);
         Self {
             backend,
             refresh_lock: tokio::sync::Mutex::new(()),
@@ -59,7 +61,14 @@ impl<B> A11yCache<B> {
             }),
             invalidation_gen: AtomicU64::new(1),
             filter,
+            seq_tx,
         }
+    }
+
+    /// Subscribes to sequence number updates whenever a new accessibility snapshot is published.
+    #[must_use]
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.seq_tx.subscribe()
     }
 
     fn fresh_snapshot(&self, target_gen: u64) -> Option<CachedA11y> {
@@ -157,6 +166,8 @@ impl<B: A11yReader + Send + Sync + 'static> A11yCache<B> {
             state.history.pop_front();
         }
         state.history.push_back(entry.clone());
+        drop(state);
+        let _ = self.seq_tx.send(seq);
         Ok(entry)
     }
 }
