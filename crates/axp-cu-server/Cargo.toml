@@ -19,6 +19,8 @@ path = "src/main.rs"
 default = ["plugin-office", "plugin-browser"]
 plugin-office = ["dep:axp-cu-plugin-office"]
 plugin-browser = ["dep:axp-cu-plugin-browser"]
+plugin-voice = ["dep:axp-cu-plugin-voice"]
+video-h264 = ["dep:h264r"]
 
 [dependencies]
 axp-core = { workspace = true }
@@ -29,6 +31,8 @@ axp-cu-osworld = { workspace = true }
 axp-cu-windows = { workspace = true }
 axp-cu-plugin-office = { workspace = true, optional = true }
 axp-cu-plugin-browser = { workspace = true, optional = true }
+axp-cu-plugin-voice = { workspace = true, optional = true }
+h264r = { version = "0.2", default-features = false, features = ["encoder"], optional = true }
 axp-proto = { workspace = true }
 axp-transport = { workspace = true }
 axum = { workspace = true }

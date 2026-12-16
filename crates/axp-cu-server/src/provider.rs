@@ -592,7 +592,11 @@ fn require_keys(args: &Value) -> Result<Vec<String>, AxpError> {
 /// whitespace and deduplicating repeated entries.
 pub fn build_plugin_registry(names: &[String]) -> Result<PluginRegistry, String> {
     #[cfg_attr(
-        not(any(feature = "plugin-office", feature = "plugin-browser")),
+        not(any(
+            feature = "plugin-office",
+            feature = "plugin-browser",
+            feature = "plugin-voice"
+        )),
         allow(unused_mut)
     )]
     let mut registry = PluginRegistry::new();
@@ -602,7 +606,8 @@ pub fn build_plugin_registry(names: &[String]) -> Result<PluginRegistry, String>
         let name = raw_name.trim().to_ascii_lowercase();
         if name.is_empty() {
             return Err(
-                "plugin name must not be empty; supported plugins: office, browser".to_string(),
+                "plugin name must not be empty; supported plugins: office, browser, voice"
+                    .to_string(),
             );
         }
         if !seen.insert(name.clone()) {
@@ -639,9 +644,24 @@ pub fn build_plugin_registry(names: &[String]) -> Result<PluginRegistry, String>
                     );
                 }
             }
+            "voice" => {
+                #[cfg(feature = "plugin-voice")]
+                {
+                    registry
+                        .register(Arc::new(axp_cu_plugin_voice::VoicePlugin))
+                        .map_err(|e| format!("failed to register plugin 'voice': {e}"))?;
+                }
+                #[cfg(not(feature = "plugin-voice"))]
+                {
+                    return Err(
+                        "plugin 'voice' requested but axp-cu-server was built without feature 'plugin-voice'"
+                            .to_string(),
+                    );
+                }
+            }
             other => {
                 return Err(format!(
-                    "unknown plugin '{other}'; supported plugins: office, browser"
+                    "unknown plugin '{other}'; supported plugins: office, browser, voice"
                 ));
             }
         }
@@ -2278,6 +2298,40 @@ mod tests {
         axp_registry
             .register(Arc::new(provider))
             .expect("all 16 capabilities pass AXP DescriptionQuality");
+    }
+
+    #[cfg(feature = "plugin-voice")]
+    #[test]
+    fn build_plugin_registry_voice_mounts_and_passes_description_quality() {
+        let registry = build_plugin_registry(&["voice".into()]).expect("voice plugin registry");
+        assert_eq!(registry.plugins().len(), 1);
+
+        let provider = build_cu_provider_with_plugins(Arc::new(Dummy), &registry)
+            .expect("provider with voice plugin builds");
+        let caps: Vec<String> = provider
+            .index()
+            .expect("provider index")
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(caps.len(), CORE_CAPABILITIES.len() + 5);
+        for expected in [
+            "voice_inspect_audio",
+            "voice_resample",
+            "voice_transcribe",
+            "voice_speak",
+            "voice_vad",
+        ] {
+            assert!(
+                caps.iter().any(|c| c == expected),
+                "missing expected capability {expected}"
+            );
+        }
+
+        let mut axp_registry = axp_core::ProviderRegistry::new();
+        axp_registry
+            .register(Arc::new(provider))
+            .expect("all voice capabilities pass AXP DescriptionQuality");
     }
 
     #[cfg(feature = "plugin-office")]

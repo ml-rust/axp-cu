@@ -56,6 +56,7 @@ struct StreamQuery {
     max_w: Option<u32>,
     fps: Option<u8>,
     dedup: Option<u8>,
+    codec: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1265,8 +1266,35 @@ async fn stream_handler<B: ScreenCapture + Send + Sync + 'static>(
             .clamp(1, MAX_STREAM_FPS),
     );
     let dedup = query.dedup.unwrap_or(1) != 0;
+    let codec = query
+        .codec
+        .as_deref()
+        .unwrap_or("jpeg")
+        .trim()
+        .to_ascii_lowercase();
 
-    ws.on_upgrade(move |socket| handle_stream(socket, cache, q, max_w, fps, dedup))
+    match codec.as_str() {
+        "jpeg" => ws.on_upgrade(move |socket| handle_stream(socket, cache, q, max_w, fps, dedup)),
+        "h264" => {
+            #[cfg(feature = "video-h264")]
+            {
+                ws.on_upgrade(move |socket| handle_stream_h264(socket, cache, fps, dedup))
+            }
+            #[cfg(not(feature = "video-h264"))]
+            {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "codec 'h264' requested, but axp-cu-server was built without the 'video-h264' feature",
+                )
+                    .into_response()
+            }
+        }
+        other => (
+            StatusCode::BAD_REQUEST,
+            format!("unsupported stream codec '{other}'; expected 'jpeg' or 'h264'"),
+        )
+            .into_response(),
+    }
 }
 
 fn parse_coord_space(raw: Option<&str>) -> Result<CoordSpace, String> {
@@ -1552,6 +1580,48 @@ async fn handle_stream<B: ScreenCapture + Send + Sync + 'static>(
                     continue;
                 };
                 if socket.send(Message::Binary((*jpeg).clone().into())).await.is_err() {
+                    break;
+                }
+                last_seq = Some(seq);
+            }
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "video-h264")]
+async fn handle_stream_h264<B: ScreenCapture + Send + Sync + 'static>(
+    mut socket: WebSocket,
+    cache: Arc<MediaCache<B>>,
+    fps: u64,
+    dedup: bool,
+) {
+    let period = Duration::from_millis((1000 / fps).max(1));
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let mut encoder = crate::video::H264StreamEncoder::new();
+    let mut last_seq: Option<u64> = None;
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let Ok(frame) = cache.refresh_force().await else {
+                    continue;
+                };
+                if dedup && last_seq == Some(frame.seq) {
+                    continue;
+                }
+                let seq = frame.seq;
+                let Ok(pkt) = encoder.encode_frame(&frame) else {
+                    continue;
+                };
+                if !pkt.is_empty() && socket.send(Message::Binary(pkt.into())).await.is_err() {
                     break;
                 }
                 last_seq = Some(seq);

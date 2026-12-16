@@ -38,6 +38,7 @@ axp-cu-osworld = { version = "0.3.1", path = "crates/axp-cu-osworld" }
 axp-cu-windows = { version = "0.3.1", path = "crates/axp-cu-windows" }
 axp-cu-plugin-office = { version = "0.3.1", path = "plugins/office" }
 axp-cu-plugin-browser = { version = "0.3.1", path = "plugins/browser" }
+axp-cu-plugin-voice = { version = "0.3.1", path = "plugins/voice" }
 
 
 [workspace.lints.clippy]

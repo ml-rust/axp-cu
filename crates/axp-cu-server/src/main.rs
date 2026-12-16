@@ -9,6 +9,8 @@ mod doctor;
 mod media;
 mod provider;
 mod state;
+#[cfg(feature = "video-h264")]
+mod video;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
