@@ -407,19 +407,32 @@ fn sanitize_line_value(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
-            '\n' | '\r' => out.push(' '),
+            '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\t' => out.push(' '),
             other => out.push(other),
         }
     }
     out
 }
 
+fn sanitize_role(role: &str) -> String {
+    role.chars()
+        .map(|ch| {
+            if ch.is_whitespace() || ch.is_control() {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
 fn format_node_line(node: &CompactA11yNode) -> String {
     use std::fmt::Write as _;
 
     let mut line = String::new();
-    let _ = write!(line, "{} {}", node.id, node.role);
+    let _ = write!(line, "{} {}", node.id, sanitize_role(&node.role));
     if !node.name.is_empty() {
         let _ = write!(line, " \"{}\"", sanitize_line_value(&node.name));
     }
@@ -887,6 +900,30 @@ mod tests {
             vec![
                 "#seq=1 base=none unchanged=false full=true +1 ~0 -0",
                 "n1 push-button \"OK\" [1,2,3,4]",
+            ]
+        );
+    }
+
+    #[test]
+    fn format_lines_escapes_backslashes_and_sanitizes_role() {
+        let snap = CompactA11ySnapshot {
+            total_nodes: 1,
+            truncated: false,
+            nodes: vec![CompactA11yNode {
+                id: "n1".to_string(),
+                role: "push\nbutton\t1".to_string(),
+                name: r"C:\Users\".to_string(),
+                text: "a\\b\t\"c\"\nd".to_string(),
+                bounds: [0, 0, 10, 10],
+            }],
+        };
+        let out = format_compact_lines(&snap);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "#total=1 kept=1 truncated=false",
+                r#"n1 push_button_1 "C:\\Users\\" [0,0,10,10] v="a\\b \"c\" d""#,
             ]
         );
     }

@@ -80,7 +80,7 @@ curl -fsS "http://127.0.0.1:7878/media/screen.jpg?q=75&max_w=1280" -o screen.jpg
 5. Check input by calling `ui_type` with test text in a focused scratch editor.
 
 
-See [docs/API.md](docs/API.md) for full JSON-RPC payloads, WebSocket streaming, and CLI flags.
+See [docs/API.md](docs/API.md) for full JSON-RPC payloads, `GET /ws/session` multiplexed sessions, WebSocket streaming, and CLI flags.
 
 ## Platforms
 

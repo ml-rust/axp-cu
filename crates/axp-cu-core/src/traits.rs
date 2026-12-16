@@ -119,7 +119,8 @@ pub trait InputInjector: Send + Sync {
             let mut move_err: Option<CuError> = None;
             for pt in &points[1..] {
                 if per_seg_ms > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(u64::from(per_seg_ms)));
+                    tokio::time::sleep(std::time::Duration::from_millis(u64::from(per_seg_ms)))
+                        .await;
                 }
                 if let Err(err) = self.mouse_move(pt.0, pt.1).await {
                     move_err = Some(err);

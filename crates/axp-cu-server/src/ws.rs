@@ -71,6 +71,9 @@ fn is_loopback_origin(origin: &str) -> bool {
         return false;
     };
     let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.contains('@') {
+        return false;
+    }
     if host_port.starts_with('[') {
         host_port == "[::1]" || host_port.starts_with("[::1]:")
     } else {
@@ -86,7 +89,9 @@ fn origin_matches_host(origin: &str, host: &str) -> bool {
         .or_else(|| lower_origin.strip_prefix("https://"))
         .unwrap_or("");
     let origin_host_port = rest.split('/').next().unwrap_or("");
-    !origin_host_port.is_empty() && origin_host_port == host.trim().to_ascii_lowercase()
+    !origin_host_port.is_empty()
+        && !origin_host_port.contains('@')
+        && origin_host_port == host.trim().to_ascii_lowercase()
 }
 
 fn validate_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -108,10 +113,10 @@ fn validate_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
 
 fn extract_bearer_and_session(headers: &HeaderMap) -> Option<(String, String)> {
     let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let token = auth
-        .strip_prefix("Bearer ")
-        .or_else(|| auth.strip_prefix("bearer "))?
-        .trim();
+    if auth.len() < 7 || !auth[..7].eq_ignore_ascii_case("bearer ") {
+        return None;
+    }
+    let token = auth[7..].trim();
     if token.is_empty() {
         return None;
     }
@@ -144,7 +149,11 @@ where
     B: ScreenCapture + A11yReader + InputInjector + Send + Sync + 'static,
 {
     if let Some(q) = raw_query.as_deref()
-        && q.split('&').any(|kv| kv.starts_with("cap_token="))
+        && q.split('&').any(|kv| {
+            let key = kv.split('=').next().unwrap_or("");
+            let norm = key.to_ascii_lowercase().replace("%5f", "_");
+            norm == "cap_token" || norm == "token"
+        })
     {
         return (
             StatusCode::UNAUTHORIZED,
@@ -277,11 +286,26 @@ async fn handle_ws_session<B>(
                         .get_encoded_jpeg(&frame, frame_quality, DEFAULT_FRAME_MAX_WIDTH)
                         .await
                     {
+                        let (served_w, served_h) = if DEFAULT_FRAME_MAX_WIDTH > 0
+                            && frame.width > DEFAULT_FRAME_MAX_WIDTH
+                        {
+                            let new_h = ((f64::from(frame.height)
+                                * f64::from(DEFAULT_FRAME_MAX_WIDTH))
+                                / f64::from(frame.width))
+                            .round()
+                            .max(1.0) as u32;
+                            (DEFAULT_FRAME_MAX_WIDTH, new_h)
+                        } else {
+                            (frame.width, frame.height)
+                        };
+                        state
+                            .media_cache
+                            .record_served_dims(frame.seq, served_w, served_h);
                         let meta = json!({
                             "type": "frame",
                             "seq": frame.seq,
-                            "width": frame.width,
-                            "height": frame.height,
+                            "width": served_w,
+                            "height": served_h,
                             "bytes": jpeg.len(),
                         });
                         if socket.send(Message::Text(meta.to_string().into())).await.is_err() {
@@ -658,5 +682,69 @@ mod tests {
         assert!(verify_session_live(&app_state, &sid.0, cap_tok.expose()));
         assert!(!verify_session_live(&app_state, &sid.0, "wrong-token"));
         assert_eq!(backend.release_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn ws_rejects_userinfo_origin_and_query_tokens_and_accepts_case_insensitive_bearer() {
+        use axum::http::HeaderValue;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://[::1]:8080@evil.com"),
+        );
+        assert_eq!(validate_origin(&headers), Err(StatusCode::FORBIDDEN));
+
+        let mut bearer_headers = HeaderMap::new();
+        bearer_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("BEARER tok-123"),
+        );
+        bearer_headers.insert("x-axp-session-id", HeaderValue::from_static("sess-1"));
+        assert_eq!(
+            extract_bearer_and_session(&bearer_headers),
+            Some(("sess-1".to_string(), "tok-123".to_string()))
+        );
+
+        let backend = Arc::new(MockBackend::new());
+        let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let runtime = AxpRuntime::new();
+        let app_state = AppState::with_runtime(runtime)
+            .try_with_policy(ServerPolicy {
+                allow_dev_none: true,
+                allow_in_process_providers: true,
+                ..Default::default()
+            })
+            .expect("policy");
+        let state = WsSessionState {
+            app_state,
+            media_cache,
+            a11y_cache,
+            backend,
+        };
+        let app = ws_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        for q in ["?CAP_TOKEN=x", "?token=x", "?cap%5ftoken=x"] {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let req =
+                format!("GET /ws/session{q} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.expect("read");
+            let res = String::from_utf8_lossy(&buf);
+            assert!(
+                res.starts_with("HTTP/1.1 401"),
+                "expected 401 for {q}, got: {res}"
+            );
+        }
     }
 }

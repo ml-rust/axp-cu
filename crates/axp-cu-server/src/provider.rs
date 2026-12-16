@@ -241,11 +241,38 @@ async fn resolve_pointer_target<B: ScreenCapture + Send + Sync + 'static>(
                     "`image_width` and `image_height` are required for `image` coord_space when no prior observed image dimensions exist",
                 ));
             }
+            let display = frame
+                .display
+                .unwrap_or_else(|| DisplayGeometry::from_dimensions(frame.width, frame.height));
+            let (input_x, input_y, check_x, check_y, check_space) = if q.coord_space
+                == CoordSpace::WindowNorm
+            {
+                let win = backend
+                    .active_window()
+                    .await
+                    .map_err(map_cu_err)?
+                    .ok_or_else(|| invalid_params("no active window available for window_norm"))?;
+                let (ix, iy) = axp_cu_core::map_window_norm_to_input(q.x, q.y, &win, &display)
+                    .map_err(map_cu_err)?;
+                (
+                    ix,
+                    iy,
+                    f64::from(ix),
+                    f64::from(iy),
+                    match display.input_space {
+                        axp_cu_core::InputCoordSpace::LogicalPoints => CoordSpace::Logical,
+                        axp_cu_core::InputCoordSpace::PhysicalPixels => CoordSpace::Physical,
+                    },
+                )
+            } else {
+                let (ix, iy) = display.to_input_coords(q.x, q.y, q.coord_space, effective_dims);
+                (ix, iy, q.x, q.y, q.coord_space)
+            };
             if c.is_region_stale_in_space(
                 seq,
-                q.x,
-                q.y,
-                q.coord_space,
+                check_x,
+                check_y,
+                check_space,
                 effective_dims,
                 q.stale_mode,
             ) {
@@ -254,11 +281,6 @@ async fn resolve_pointer_target<B: ScreenCapture + Send + Sync + 'static>(
                     q.x, q.y
                 )));
             }
-            let display = frame
-                .display
-                .unwrap_or_else(|| DisplayGeometry::from_dimensions(frame.width, frame.height));
-            let (input_x, input_y) =
-                display.to_input_coords(q.x, q.y, q.coord_space, effective_dims);
             return Ok((
                 PointerTarget {
                     input_x,
@@ -301,19 +323,6 @@ async fn resolve_pointer_target<B: ScreenCapture + Send + Sync + 'static>(
                     "`image_width` and `image_height` are required for `image` coord_space when no prior observed image dimensions exist",
                 ));
             }
-            if c.is_region_stale_in_space(
-                seq,
-                q.x,
-                q.y,
-                q.coord_space,
-                effective_dims,
-                q.stale_mode,
-            ) {
-                return Err(invalid_params(format!(
-                    "stale_target: screen region around ({}, {}) changed since frame_seq {seq}",
-                    q.x, q.y
-                )));
-            }
             let pre_frame = if q.verify_visual {
                 Some(c.capture_pre_frame_for_verify().await.map_err(map_cu_err)?)
             } else {
@@ -323,12 +332,47 @@ async fn resolve_pointer_target<B: ScreenCapture + Send + Sync + 'static>(
             let display = ref_frame.display.unwrap_or_else(|| {
                 DisplayGeometry::from_dimensions(ref_frame.width, ref_frame.height)
             });
-            let (input_x, input_y) =
-                display.to_input_coords(q.x, q.y, q.coord_space, effective_dims);
+            let (input_x, input_y, check_x, check_y, check_space) = if q.coord_space
+                == CoordSpace::WindowNorm
+            {
+                let win = backend
+                    .active_window()
+                    .await
+                    .map_err(map_cu_err)?
+                    .ok_or_else(|| invalid_params("no active window available for window_norm"))?;
+                let (ix, iy) = axp_cu_core::map_window_norm_to_input(q.x, q.y, &win, &display)
+                    .map_err(map_cu_err)?;
+                (
+                    ix,
+                    iy,
+                    f64::from(ix),
+                    f64::from(iy),
+                    match display.input_space {
+                        axp_cu_core::InputCoordSpace::LogicalPoints => CoordSpace::Logical,
+                        axp_cu_core::InputCoordSpace::PhysicalPixels => CoordSpace::Physical,
+                    },
+                )
+            } else {
+                let (ix, iy) = display.to_input_coords(q.x, q.y, q.coord_space, effective_dims);
+                (ix, iy, q.x, q.y, q.coord_space)
+            };
+            if c.is_region_stale_in_space(
+                seq,
+                check_x,
+                check_y,
+                check_space,
+                effective_dims,
+                q.stale_mode,
+            ) {
+                return Err(invalid_params(format!(
+                    "stale_target: screen region around ({}, {}) changed since frame_seq {seq}",
+                    q.x, q.y
+                )));
+            }
             let target_px = display.to_frame_pixel(
-                q.x,
-                q.y,
-                q.coord_space,
+                check_x,
+                check_y,
+                check_space,
                 ref_frame.width,
                 ref_frame.height,
                 effective_dims,
@@ -363,11 +407,32 @@ async fn resolve_pointer_target<B: ScreenCapture + Send + Sync + 'static>(
         let display = frame
             .display
             .unwrap_or_else(|| DisplayGeometry::from_dimensions(frame.width, frame.height));
-        let (input_x, input_y) = display.to_input_coords(q.x, q.y, q.coord_space, effective_dims);
+        let (input_x, input_y, px_x, px_y, px_space) = if q.coord_space == CoordSpace::WindowNorm {
+            let win = backend
+                .active_window()
+                .await
+                .map_err(map_cu_err)?
+                .ok_or_else(|| invalid_params("no active window available for window_norm"))?;
+            let (ix, iy) = axp_cu_core::map_window_norm_to_input(q.x, q.y, &win, &display)
+                .map_err(map_cu_err)?;
+            (
+                ix,
+                iy,
+                f64::from(ix),
+                f64::from(iy),
+                match display.input_space {
+                    axp_cu_core::InputCoordSpace::LogicalPoints => CoordSpace::Logical,
+                    axp_cu_core::InputCoordSpace::PhysicalPixels => CoordSpace::Physical,
+                },
+            )
+        } else {
+            let (ix, iy) = display.to_input_coords(q.x, q.y, q.coord_space, effective_dims);
+            (ix, iy, q.x, q.y, q.coord_space)
+        };
         let target_px = display.to_frame_pixel(
-            q.x,
-            q.y,
-            q.coord_space,
+            px_x,
+            px_y,
+            px_space,
             frame.width,
             frame.height,
             effective_dims,
@@ -387,6 +452,26 @@ async fn resolve_pointer_target<B: ScreenCapture + Send + Sync + 'static>(
     if q.coord_space == CoordSpace::Norm1000 {
         return Err(invalid_params(
             "`norm1000` coord_space requires an active screen cache",
+        ));
+    }
+    if q.coord_space == CoordSpace::WindowNorm {
+        let win = backend
+            .active_window()
+            .await
+            .map_err(map_cu_err)?
+            .ok_or_else(|| invalid_params("no active window available for window_norm"))?;
+        let display = DisplayGeometry::from_dimensions(1920, 1080);
+        let (input_x, input_y) =
+            axp_cu_core::map_window_norm_to_input(q.x, q.y, &win, &display).map_err(map_cu_err)?;
+        return Ok((
+            PointerTarget {
+                input_x,
+                input_y,
+                target_px: None,
+                pre_frame: None,
+                effective_dims: q.img_dims,
+            },
+            None,
         ));
     }
     if q.coord_space == CoordSpace::Image {
@@ -452,8 +537,8 @@ async fn render_diff_crop_on_frame(
         y: f64::from(uy),
         w: f64::from(uw),
         h: f64::from(uh),
-        coord_space: CoordSpace::Physical,
-        img_dims: None,
+        coord_space: CoordSpace::Image,
+        img_dims: Some((frame.width, frame.height)),
         grid: false,
         format: CropFormat::Png,
     };
@@ -817,13 +902,13 @@ where
         builder = builder.capability(
             "ui_click",
             "Click at screen coordinates (x, y) on the desktop",
-            "ui_click(x: number, y: number, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, double?: boolean, frame_seq?: integer, stale_mode?: string, hover_ms?: integer, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer, echo_crop?: boolean) -> object",
+            "ui_click(x: number, y: number, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, double?: boolean, frame_seq?: integer, stale_mode?: string, hover_ms?: integer, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer, echo_crop?: boolean, diff_crop?: boolean) -> object",
             json!({
                 "type": "object",
                 "properties": {
                     "x": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
                     "y": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
-                    "coord_space": { "type": "string", "enum": ["logical", "physical", "norm1000", "image"] },
+                    "coord_space": { "type": "string", "enum": ["logical", "physical", "norm1000", "image", "window_norm"] },
                     "image_width": { "type": "integer", "minimum": 1 },
                     "image_height": { "type": "integer", "minimum": 1 },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
@@ -834,7 +919,8 @@ where
                     "verify_visual": { "type": "boolean" },
                     "settle_ms": { "type": "integer", "minimum": 0, "maximum": MAX_SETTLE_MS },
                     "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS },
-                    "echo_crop": { "type": "boolean" }
+                    "echo_crop": { "type": "boolean" },
+                    "diff_crop": { "type": "boolean" }
                 },
                 "required": ["x", "y"]
             }),
@@ -1292,7 +1378,7 @@ where
         builder = builder.capability(
             "ui_mouse_drag",
             "Drag the mouse from (from_x, from_y) to (to_x, to_y)",
-            "ui_mouse_drag(from_x: number, from_y: number, to_x: number, to_y: number, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, duration_ms?: integer, steps?: integer, frame_seq?: integer, stale_mode?: string, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer, echo_crop?: boolean) -> object",
+            "ui_mouse_drag(from_x: number, from_y: number, to_x: number, to_y: number, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, duration_ms?: integer, steps?: integer, frame_seq?: integer, stale_mode?: string, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer, echo_crop?: boolean, diff_crop?: boolean) -> object",
             json!({
                 "type": "object",
                 "properties": {
@@ -1300,7 +1386,7 @@ where
                     "from_y": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
                     "to_x": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
                     "to_y": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
-                    "coord_space": { "type": "string", "enum": ["logical", "physical", "norm1000", "image"] },
+                    "coord_space": { "type": "string", "enum": ["logical", "physical", "norm1000", "image", "window_norm"] },
                     "image_width": { "type": "integer", "minimum": 1 },
                     "image_height": { "type": "integer", "minimum": 1 },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
@@ -1311,7 +1397,8 @@ where
                     "verify_visual": { "type": "boolean" },
                     "settle_ms": { "type": "integer", "minimum": 0, "maximum": MAX_SETTLE_MS },
                     "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS },
-                    "echo_crop": { "type": "boolean" }
+                    "echo_crop": { "type": "boolean" },
+                    "diff_crop": { "type": "boolean" }
                 },
                 "required": ["from_x", "from_y", "to_x", "to_y"]
             }),
@@ -1448,7 +1535,7 @@ where
                     "frame_seq": { "type": "integer", "minimum": 1 },
                     "stale_mode": { "type": "string", "enum": ["structural", "strict", "off"] },
                     "verify_visual": { "type": "boolean" },
-                    "settle_ms": { "type": "integer", "minimum": 0, "maximum": 1500 },
+                    "settle_ms": { "type": "integer", "minimum": 0, "maximum": MAX_SETTLE_MS },
                     "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": 5000 },
                     "diff_crop": { "type": "boolean" }
                 },
@@ -1458,7 +1545,11 @@ where
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
                 let ac = ac.clone();
+                let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
+                    if is_dry_run {
+                        return dry_run_output("ui_drag_path", args);
+                    }
                     let raw_pts = args
                         .get("points")
                         .and_then(Value::as_array)
@@ -1483,6 +1574,19 @@ where
                     }
 
                     let coord_space = optional_coord_space(args)?;
+                    if coord_space != CoordSpace::WindowNorm {
+                        for (idx, &(px, py)) in parsed_pts.iter().enumerate() {
+                            if !px.is_finite()
+                                || !py.is_finite()
+                                || !(-32_768.0..=32_767.0).contains(&px)
+                                || !(-32_768.0..=32_767.0).contains(&py)
+                            {
+                                return Err(invalid_params(format!(
+                                    "points[{idx}] coordinates must be finite and in [-32768, 32767], got ({px}, {py})"
+                                )));
+                            }
+                        }
+                    }
                     let img_dims = optional_img_dims(args)?;
                     let button = match optional_str(args, "button")? {
                         Some(raw) => raw.parse::<ClickButton>().map_err(map_cu_err)?,
@@ -1490,6 +1594,8 @@ where
                     };
                     let duration_ms = optional_u64_range(args, "duration_ms", 0, 10_000)?
                         .unwrap_or(300) as u32;
+                    let frame_seq = optional_u64(args, "frame_seq")?;
+                    let stale_mode = optional_stale_mode(args)?;
                     let verify_visual = optional_bool(args, "verify_visual")?.unwrap_or(false);
                     let settle_ms = optional_u64_range(args, "settle_ms", 0, MAX_SETTLE_MS)?
                         .unwrap_or(DEFAULT_SETTLE_MS);
@@ -1527,7 +1633,7 @@ where
                                 invalid_params("no active window available for window_norm")
                             })?;
                         let mut out = Vec::with_capacity(parsed_pts.len());
-                        for (px, py) in parsed_pts {
+                        for &(px, py) in &parsed_pts {
                             out.push(
                                 axp_cu_core::map_window_norm_to_input(px, py, &win, &display)
                                     .map_err(map_cu_err)?,
@@ -1547,20 +1653,52 @@ where
                             ));
                         }
                         parsed_pts
-                            .into_iter()
+                            .iter()
+                            .copied()
                             .map(|(px, py)| {
                                 display.to_input_coords(px, py, coord_space, effective_dims)
                             })
                             .collect()
                     };
 
-                    if ctx.dry_run {
-                        return InProcessOutput::json(&ExecResult {
-                            status: "dry_run".to_string(),
-                            output: format!("dry_run: ui_drag_path {} waypoints", mapped_pts.len()),
-                            error: String::new(),
-                            returncode: 0,
-                        });
+                    if let (Some(seq), Some(c), Some(f)) =
+                        (frame_seq, active_cache.as_ref(), frame.as_ref())
+                    {
+                        let effective_dims = img_dims
+                            .or_else(|| c.frame_meta_by_seq(seq).and_then(|m| m.last_served_dims))
+                            .or_else(|| {
+                                c.frame_meta_by_seq(f.seq).and_then(|m| m.last_served_dims)
+                            });
+                        let (check_x, check_y, check_space) =
+                            if coord_space == CoordSpace::WindowNorm {
+                                (
+                                    f64::from(mapped_pts[0].0),
+                                    f64::from(mapped_pts[0].1),
+                                    match display.input_space {
+                                        axp_cu_core::InputCoordSpace::LogicalPoints => {
+                                            CoordSpace::Logical
+                                        }
+                                        axp_cu_core::InputCoordSpace::PhysicalPixels => {
+                                            CoordSpace::Physical
+                                        }
+                                    },
+                                )
+                            } else {
+                                (parsed_pts[0].0, parsed_pts[0].1, coord_space)
+                            };
+                        if c.is_region_stale_in_space(
+                            seq,
+                            check_x,
+                            check_y,
+                            check_space,
+                            effective_dims,
+                            stale_mode,
+                        ) {
+                            return Err(invalid_params(format!(
+                                "stale_target: screen region around ({}, {}) changed since frame_seq {seq}",
+                                parsed_pts[0].0, parsed_pts[0].1
+                            )));
+                        }
                     }
 
                     let exec = b
@@ -1760,14 +1898,14 @@ where
         builder = builder.capability(
             "ui_scroll",
             "Scroll at screen coordinates (x, y)",
-            "ui_scroll(x: number, y: number, clicks: integer, coord_space?: string, image_width?: integer, image_height?: integer, frame_seq?: integer, stale_mode?: string, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer, echo_crop?: boolean) -> object",
+            "ui_scroll(x: number, y: number, clicks: integer, coord_space?: string, image_width?: integer, image_height?: integer, frame_seq?: integer, stale_mode?: string, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer, echo_crop?: boolean, diff_crop?: boolean) -> object",
             json!({
                 "type": "object",
                 "properties": {
                     "x": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
                     "y": { "type": "number", "minimum": -32_768, "maximum": 32_767 },
                     "clicks": { "type": "integer", "minimum": MIN_SCROLL_CLICKS, "maximum": MAX_SCROLL_CLICKS },
-                    "coord_space": { "type": "string", "enum": ["logical", "physical", "norm1000", "image"] },
+                    "coord_space": { "type": "string", "enum": ["logical", "physical", "norm1000", "image", "window_norm"] },
                     "image_width": { "type": "integer", "minimum": 1 },
                     "image_height": { "type": "integer", "minimum": 1 },
                     "frame_seq": { "type": "integer", "minimum": 0 },
@@ -1775,7 +1913,8 @@ where
                     "verify_visual": { "type": "boolean" },
                     "settle_ms": { "type": "integer", "minimum": 0, "maximum": MAX_SETTLE_MS },
                     "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS },
-                    "echo_crop": { "type": "boolean" }
+                    "echo_crop": { "type": "boolean" },
+                    "diff_crop": { "type": "boolean" }
                 },
                 "required": ["x", "y", "clicks"]
             }),
@@ -3546,6 +3685,7 @@ mod tests {
             .expect("ui_drag_path should succeed")
             .result
             .expect("json");
-        assert_eq!(res["status"], json!("dry_run"));
+        assert_eq!(res["dry_run"], json!(true));
+        assert_eq!(res["planned"]["capability"], json!("ui_drag_path"));
     }
 }

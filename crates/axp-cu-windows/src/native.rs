@@ -113,27 +113,38 @@ pub(crate) fn active_window() -> CuResult<Option<WindowInfo>> {
 
     let windows =
         Window::all().map_err(|err| CuError::Backend(format!("xcap Window::all failed: {err}")))?;
-    let info = windows
-        .into_iter()
-        .find(|w| !w.is_minimized().unwrap_or(false) && w.title().is_ok_and(|t| !t.is_empty()))
-        .map(|w| {
-            let title = w.title().unwrap_or_default();
-            let bounds = match (w.x(), w.y(), w.width(), w.height()) {
-                (Ok(x), Ok(y), Ok(width), Ok(height)) => Some(Rect {
-                    x,
-                    y,
-                    width,
-                    height,
-                }),
-                _ => None,
-            };
-            WindowInfo {
-                title,
-                bounds,
-                focused: w.is_focused().unwrap_or(false),
-                coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
-            }
-        });
+    let mut fallback = None;
+    let mut selected = None;
+    for w in windows {
+        if w.is_minimized().unwrap_or(false) {
+            continue;
+        }
+        if w.is_focused().unwrap_or(false) {
+            selected = Some(w);
+            break;
+        }
+        if fallback.is_none() && w.title().is_ok_and(|t| !t.is_empty()) {
+            fallback = Some(w);
+        }
+    }
+    let info = selected.or(fallback).map(|w| {
+        let title = w.title().unwrap_or_default();
+        let bounds = match (w.x(), w.y(), w.width(), w.height()) {
+            (Ok(x), Ok(y), Ok(width), Ok(height)) => Some(Rect {
+                x,
+                y,
+                width,
+                height,
+            }),
+            _ => None,
+        };
+        WindowInfo {
+            title,
+            bounds,
+            focused: w.is_focused().unwrap_or(false),
+            coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
+        }
+    });
 
     if let Ok(mut guard) = WINDOW_CACHE.lock() {
         *guard = Some((Instant::now(), info.clone()));
