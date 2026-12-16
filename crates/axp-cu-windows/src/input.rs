@@ -148,6 +148,46 @@ pub fn build_type_ps(text: &str, press_enter: bool) -> String {
     )
 }
 
+fn is_windows_modifier(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "ctrl"
+            | "control"
+            | "primary"
+            | "lctrl"
+            | "rctrl"
+            | "ctrl_l"
+            | "ctrl_r"
+            | "control_l"
+            | "control_r"
+            | "alt"
+            | "lalt"
+            | "ralt"
+            | "alt_l"
+            | "alt_r"
+            | "option"
+            | "opt"
+            | "altgr"
+            | "altgraph"
+            | "shift"
+            | "lshift"
+            | "rshift"
+            | "shift_l"
+            | "shift_r"
+            | "win"
+            | "windows"
+            | "meta"
+            | "super"
+            | "cmd"
+            | "command"
+            | "os"
+            | "super_l"
+            | "super_r"
+            | "meta_l"
+            | "meta_r"
+    )
+}
+
 fn map_sendkeys_token(key: &str) -> CuResult<(&'static str, Option<String>)> {
     if key == " " {
         return Ok(("", Some(" ".to_string())));
@@ -161,9 +201,12 @@ fn map_sendkeys_token(key: &str) -> CuResult<(&'static str, Option<String>)> {
 
     let lower = trimmed.to_ascii_lowercase();
     let modifier = match lower.as_str() {
-        "ctrl" | "control" | "lctrl" | "rctrl" => Some("^"),
-        "alt" | "lalt" | "ralt" => Some("%"),
-        "shift" | "lshift" | "rshift" => Some("+"),
+        "ctrl" | "control" | "primary" | "lctrl" | "rctrl" | "ctrl_l" | "ctrl_r" | "control_l"
+        | "control_r" => Some("^"),
+        "alt" | "lalt" | "ralt" | "alt_l" | "alt_r" | "option" | "opt" | "altgr" | "altgraph" => {
+            Some("%")
+        }
+        "shift" | "lshift" | "rshift" | "shift_l" | "shift_r" => Some("+"),
         _ => None,
     };
     if let Some(m) = modifier {
@@ -171,25 +214,26 @@ fn map_sendkeys_token(key: &str) -> CuResult<(&'static str, Option<String>)> {
     }
 
     let named = match lower.as_str() {
-        "enter" | "return" => Some("{ENTER}".to_string()),
+        "enter" | "return" | "kp_enter" => Some("{ENTER}".to_string()),
         "tab" => Some("{TAB}".to_string()),
         "esc" | "escape" => Some("{ESC}".to_string()),
-        "backspace" | "back" => Some("{BACKSPACE}".to_string()),
+        "backspace" | "back" | "bs" => Some("{BACKSPACE}".to_string()),
         "delete" | "del" => Some("{DELETE}".to_string()),
         "insert" | "ins" => Some("{INSERT}".to_string()),
         "home" => Some("{HOME}".to_string()),
         "end" => Some("{END}".to_string()),
-        "pageup" | "page_up" | "pgup" => Some("{PGUP}".to_string()),
-        "pagedown" | "page_down" | "pgdn" => Some("{PGDN}".to_string()),
-        "up" => Some("{UP}".to_string()),
-        "down" => Some("{DOWN}".to_string()),
-        "left" => Some("{LEFT}".to_string()),
-        "right" => Some("{RIGHT}".to_string()),
+        "pageup" | "page_up" | "pgup" | "prior" => Some("{PGUP}".to_string()),
+        "pagedown" | "page_down" | "pgdn" | "next" => Some("{PGDN}".to_string()),
+        "up" | "arrowup" => Some("{UP}".to_string()),
+        "down" | "arrowdown" => Some("{DOWN}".to_string()),
+        "left" | "arrowleft" => Some("{LEFT}".to_string()),
+        "right" | "arrowright" => Some("{RIGHT}".to_string()),
         "space" | "spacebar" => Some(" ".to_string()),
         "capslock" | "caps_lock" => Some("{CAPSLOCK}".to_string()),
         "numlock" | "num_lock" => Some("{NUMLOCK}".to_string()),
         "scrolllock" | "scroll_lock" => Some("{SCROLLLOCK}".to_string()),
-        "printscreen" | "prtsc" | "print_screen" => Some("{PRTSC}".to_string()),
+        "printscreen" | "prtsc" | "print_screen" | "print" => Some("{PRTSC}".to_string()),
+        "pause" | "break" => Some("{BREAK}".to_string()),
         "f1" => Some("{F1}".to_string()),
         "f2" => Some("{F2}".to_string()),
         "f3" => Some("{F3}".to_string()),
@@ -234,8 +278,17 @@ pub(crate) fn validate_hotkey_keys(keys: &[String]) -> CuResult<()> {
 
     let mut has_target = false;
     for key in keys {
-        let (_, target) = map_sendkeys_token(key)?;
-        if target.is_some() {
+        if key != " " && key.trim().is_empty() {
+            return Err(CuError::InvalidInput(
+                "hotkey key name must not be empty".to_string(),
+            ));
+        }
+        if map_sendkeys_token(key).is_err() && map_windows_vk(key).is_err() {
+            return Err(CuError::InvalidInput(format!(
+                "unsupported Windows hotkey key: {key:?}"
+            )));
+        }
+        if !is_windows_modifier(key) {
             has_target = true;
         }
     }
@@ -262,29 +315,32 @@ pub(crate) fn map_windows_vk(key: &str) -> CuResult<u8> {
     }
     let lower = trimmed.to_ascii_lowercase();
     let vk = match lower.as_str() {
-        "ctrl" | "control" | "lctrl" | "ctrl_l" | "control_l" => 0xA2,
+        "ctrl" | "control" | "primary" | "lctrl" | "ctrl_l" | "control_l" => 0xA2,
         "rctrl" | "ctrl_r" | "control_r" => 0xA3,
         "shift" | "lshift" | "shift_l" => 0xA0,
         "rshift" | "shift_r" => 0xA1,
         "alt" | "lalt" | "alt_l" | "option" | "opt" => 0xA4,
-        "ralt" | "alt_r" => 0xA5,
-        "win" | "windows" | "meta" | "super" | "cmd" | "command" | "super_l" | "meta_l" => 0x5B,
+        "ralt" | "alt_r" | "altgr" | "altgraph" => 0xA5,
+        "win" | "windows" | "meta" | "super" | "cmd" | "command" | "os" | "super_l" | "meta_l" => {
+            0x5B
+        }
         "super_r" | "meta_r" => 0x5C,
-        "enter" | "return" => 0x0D,
+        "contextmenu" | "context_menu" | "menu" | "apps" => 0x5D,
+        "enter" | "return" | "kp_enter" => 0x0D,
         "tab" => 0x09,
         "esc" | "escape" => 0x1B,
         "space" | "spacebar" => 0x20,
-        "backspace" | "back" => 0x08,
+        "backspace" | "back" | "bs" => 0x08,
         "delete" | "del" => 0x2E,
         "insert" | "ins" => 0x2D,
         "home" => 0x24,
         "end" => 0x23,
-        "pageup" | "page_up" | "pgup" => 0x21,
-        "pagedown" | "page_down" | "pgdn" => 0x22,
-        "left" => 0x25,
-        "up" => 0x26,
-        "right" => 0x27,
-        "down" => 0x28,
+        "pageup" | "page_up" | "pgup" | "prior" => 0x21,
+        "pagedown" | "page_down" | "pgdn" | "next" => 0x22,
+        "left" | "arrowleft" => 0x25,
+        "up" | "arrowup" => 0x26,
+        "right" | "arrowright" => 0x27,
+        "down" | "arrowdown" => 0x28,
         "capslock" | "caps_lock" => 0x14,
         "numlock" | "num_lock" => 0x90,
         "scrolllock" | "scroll_lock" => 0x91,
@@ -330,44 +386,61 @@ pub(crate) fn map_windows_vk(key: &str) -> CuResult<u8> {
     Ok(vk)
 }
 
-/// Builds a PowerShell `SendKeys` script for a hotkey combination (e.g. `["ctrl", "c"]`).
+/// Builds a PowerShell `SendKeys` (or `keybd_event` for `Win`/`Meta`/`ContextMenu`) script
+/// for a hotkey combination (e.g. `["ctrl", "c"]`).
 pub fn build_hotkey_ps(keys: &[String]) -> CuResult<String> {
-    if keys.is_empty() {
-        return Err(CuError::InvalidInput(
-            "hotkey requires at least one key".to_string(),
-        ));
-    }
+    validate_hotkey_keys(keys)?;
 
     let mut modifiers = String::new();
     let mut targets = Vec::new();
+    let mut all_sendkeys = true;
     for key in keys {
-        let (mod_prefix, target) = map_sendkeys_token(key)?;
-        if !mod_prefix.is_empty() {
-            modifiers.push_str(mod_prefix);
-        }
-        if let Some(t) = target {
-            targets.push(t);
+        match map_sendkeys_token(key) {
+            Ok((mod_prefix, target)) => {
+                if !mod_prefix.is_empty() {
+                    modifiers.push_str(mod_prefix);
+                }
+                if let Some(t) = target {
+                    targets.push(t);
+                }
+            }
+            Err(_) => {
+                all_sendkeys = false;
+                break;
+            }
         }
     }
 
-    if targets.is_empty() {
-        return Err(CuError::InvalidInput(
-            "hotkey requires at least one non-modifier key".to_string(),
+    if all_sendkeys {
+        let combo = if modifiers.is_empty() {
+            targets.concat()
+        } else if targets.len() == 1 {
+            format!("{modifiers}{}", targets.concat())
+        } else {
+            format!("{modifiers}({})", targets.concat())
+        };
+
+        let ps_literal = escape_ps_single_quoted(&combo);
+        return Ok(format!(
+            "{PS_DPI_PREAMBLE}Add-Type -AssemblyName System.Windows.Forms\n[System.Windows.Forms.SendKeys]::SendWait('{ps_literal}')\n"
         ));
     }
 
-    let combo = if modifiers.is_empty() {
-        targets.concat()
-    } else if targets.len() == 1 {
-        format!("{modifiers}{}", targets.concat())
-    } else {
-        format!("{modifiers}({})", targets.concat())
-    };
-
-    let ps_literal = escape_ps_single_quoted(&combo);
-    Ok(format!(
-        "{PS_DPI_PREAMBLE}Add-Type -AssemblyName System.Windows.Forms\n[System.Windows.Forms.SendKeys]::SendWait('{ps_literal}')\n"
-    ))
+    let mut vks = Vec::with_capacity(keys.len());
+    for key in keys {
+        vks.push(map_windows_vk(key)?);
+    }
+    let mut script = String::from(USER32_KEY_PREAMBLE);
+    for &vk in &vks {
+        let _ = writeln!(script, "[AxpKey]::keybd_event({vk}, 0, 0, [UIntPtr]::Zero)");
+    }
+    for &vk in vks.iter().rev() {
+        let _ = writeln!(
+            script,
+            "[AxpKey]::keybd_event({vk}, 0, 0x0002, [UIntPtr]::Zero)"
+        );
+    }
+    Ok(script)
 }
 
 /// Builds a PowerShell script that moves the cursor to `(x, y)` and scrolls the mouse wheel via `user32.dll`.
@@ -783,5 +856,117 @@ mod tests {
         assert!(clip.contains("Get-Clipboard"));
         assert!(clip.contains("SendWait('^v')"));
         assert!(clip.contains("SendWait('{ENTER}')"));
+    }
+
+    #[test]
+    fn w3c_and_llm_key_parity_for_windows() {
+        let vk_cases = [
+            ("ArrowUp", 0x26),
+            ("arrowdown", 0x28),
+            ("ArrowLeft", 0x25),
+            ("ARROWRIGHT", 0x27),
+            ("Up", 0x26),
+            ("Down", 0x28),
+            ("Left", 0x25),
+            ("Right", 0x27),
+            ("Enter", 0x0D),
+            ("Return", 0x0D),
+            ("Escape", 0x1B),
+            ("Esc", 0x1B),
+            ("Tab", 0x09),
+            ("Backspace", 0x08),
+            ("Delete", 0x2E),
+            ("Del", 0x2E),
+            ("Insert", 0x2D),
+            ("Ins", 0x2D),
+            ("Home", 0x24),
+            ("End", 0x23),
+            ("PageUp", 0x21),
+            ("PageDown", 0x22),
+            (" ", 0x20),
+            ("Space", 0x20),
+            ("Spacebar", 0x20),
+            ("Control", 0xA2),
+            ("Ctrl", 0xA2),
+            ("primary", 0xA2),
+            ("Shift", 0xA0),
+            ("Alt", 0xA4),
+            ("AltGraph", 0xA5),
+            ("Meta", 0x5B),
+            ("Super", 0x5B),
+            ("Win", 0x5B),
+            ("Command", 0x5B),
+            ("Cmd", 0x5B),
+            ("OS", 0x5B),
+            ("CapsLock", 0x14),
+            ("NumLock", 0x90),
+            ("ScrollLock", 0x91),
+            ("PrintScreen", 0x2C),
+            ("Pause", 0x13),
+            ("ContextMenu", 0x5D),
+            ("Menu", 0x5D),
+            ("F1", 0x70),
+            ("F12", 0x7B),
+        ];
+
+        for (input, expected_vk) in vk_cases {
+            assert_eq!(
+                map_windows_vk(input).unwrap(),
+                expected_vk,
+                "VK mismatch for {input:?}"
+            );
+        }
+
+        // SendKeys hotkeys + primary -> Control (^)
+        assert!(
+            build_hotkey_ps(&["primary".into(), "c".into()])
+                .unwrap()
+                .contains("SendWait('^c')")
+        );
+        assert!(
+            build_hotkey_ps(&["Control".into(), "ArrowUp".into()])
+                .unwrap()
+                .contains("SendWait('^{UP}')")
+        );
+        assert!(
+            build_hotkey_ps(&["Escape".into()])
+                .unwrap()
+                .contains("SendWait('{ESC}')")
+        );
+        assert!(
+            build_hotkey_ps(&["Spacebar".into()])
+                .unwrap()
+                .contains("SendWait(' ')")
+        );
+        assert!(
+            build_hotkey_ps(&[" ".into()])
+                .unwrap()
+                .contains("SendWait(' ')")
+        );
+        assert!(
+            build_hotkey_ps(&["PageUp".into()])
+                .unwrap()
+                .contains("SendWait('{PGUP}')")
+        );
+        assert!(
+            build_hotkey_ps(&["PageDown".into()])
+                .unwrap()
+                .contains("SendWait('{PGDN}')")
+        );
+
+        // Meta/Win/OS and ContextMenu fall back to keybd_event via VK codes
+        let meta_r = build_hotkey_ps(&["Meta".into(), "r".into()]).unwrap();
+        assert!(meta_r.contains("keybd_event(91, 0, 0"));
+        assert!(meta_r.contains("keybd_event(82, 0, 0"));
+        assert!(meta_r.contains("keybd_event(91, 0, 0x0002"));
+
+        let ctx = build_hotkey_ps(&["ContextMenu".into()]).unwrap();
+        assert!(ctx.contains("keybd_event(93, 0, 0"));
+        assert!(ctx.contains("keybd_event(93, 0, 0x0002"));
+
+        assert!(validate_hotkey_keys(&["Meta".into()]).is_err());
+        assert!(validate_hotkey_keys(&["OS".into()]).is_err());
+        assert!(validate_hotkey_keys(&["primary".into()]).is_err());
+        assert!(validate_hotkey_keys(&["ContextMenu".into()]).is_ok());
     }
 }

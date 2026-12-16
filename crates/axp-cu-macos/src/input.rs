@@ -33,10 +33,15 @@ fn escape_jxa_string(s: &str) -> String {
 
 fn modifier_flag(key: &str) -> Option<&'static str> {
     match key.trim().to_ascii_lowercase().as_str() {
-        "cmd" | "command" | "meta" | "super" | "win" => Some("$.kCGEventFlagMaskCommand"),
-        "shift" => Some("$.kCGEventFlagMaskShift"),
-        "alt" | "option" | "opt" => Some("$.kCGEventFlagMaskAlternate"),
-        "ctrl" | "control" => Some("$.kCGEventFlagMaskControl"),
+        "cmd" | "command" | "meta" | "super" | "win" | "windows" | "os" | "primary" | "super_l"
+        | "meta_l" | "super_r" | "meta_r" | "rcommand" | "rcmd" => {
+            Some("$.kCGEventFlagMaskCommand")
+        }
+        "shift" | "lshift" | "shift_l" | "rshift" | "shift_r" => Some("$.kCGEventFlagMaskShift"),
+        "alt" | "option" | "opt" | "lalt" | "alt_l" | "ralt" | "alt_r" | "roption" | "altgr"
+        | "altgraph" => Some("$.kCGEventFlagMaskAlternate"),
+        "ctrl" | "control" | "lctrl" | "ctrl_l" | "control_l" | "rctrl" | "ctrl_r"
+        | "control_r" => Some("$.kCGEventFlagMaskControl"),
         _ => None,
     }
 }
@@ -138,10 +143,10 @@ pub(crate) fn map_macos_keycode(key: &str) -> Option<u16> {
         "[" | "bracketleft" => Some(33),
         "i" => Some(34),
         "p" => Some(35),
-        "return" | "enter" => Some(36),
+        "return" | "enter" | "kp_enter" => Some(36),
         "l" => Some(37),
         "j" => Some(38),
-        "'" | "quote" => Some(39),
+        "'" | "quote" | "apostrophe" => Some(39),
         "k" => Some(40),
         ";" | "semicolon" => Some(41),
         "\\" | "backslash" => Some(42),
@@ -151,10 +156,11 @@ pub(crate) fn map_macos_keycode(key: &str) -> Option<u16> {
         "m" => Some(46),
         "." | "period" => Some(47),
         "tab" => Some(48),
-        "space" | " " => Some(49),
+        "space" | "spacebar" | " " => Some(49),
         "`" | "grave" | "backquote" => Some(50),
-        "delete" | "backspace" => Some(51),
+        "backspace" | "bs" | "back" => Some(51),
         "esc" | "escape" => Some(53),
+        "numlock" | "num_lock" | "clear" => Some(71),
         "f5" => Some(96),
         "f6" => Some(97),
         "f7" => Some(98),
@@ -162,27 +168,33 @@ pub(crate) fn map_macos_keycode(key: &str) -> Option<u16> {
         "f8" => Some(100),
         "f9" => Some(101),
         "f11" => Some(103),
+        "printscreen" | "print_screen" | "prtsc" | "print" | "sysrq" | "f13" => Some(105),
+        "scrolllock" | "scroll_lock" | "f14" => Some(107),
         "f10" => Some(109),
+        "contextmenu" | "context_menu" | "menu" | "apps" => Some(110),
         "f12" => Some(111),
+        "pause" | "break" | "f15" => Some(113),
+        "insert" | "ins" | "help" => Some(114),
         "home" => Some(115),
-        "pageup" | "page_up" => Some(116),
-        "forwarddelete" | "del" => Some(117),
+        "pageup" | "page_up" | "pgup" | "prior" => Some(116),
+        "forwarddelete" | "delete" | "del" => Some(117),
         "f4" => Some(118),
         "end" => Some(119),
         "f2" => Some(120),
-        "pagedown" | "page_down" => Some(121),
+        "pagedown" | "page_down" | "pgdn" | "next" => Some(121),
         "f1" => Some(122),
-        "left" => Some(123),
-        "right" => Some(124),
-        "down" => Some(125),
-        "up" => Some(126),
-        "cmd" | "command" | "meta" | "super" | "win" | "super_l" | "meta_l" => Some(55),
+        "left" | "arrowleft" => Some(123),
+        "right" | "arrowright" => Some(124),
+        "down" | "arrowdown" => Some(125),
+        "up" | "arrowup" => Some(126),
+        "cmd" | "command" | "meta" | "super" | "win" | "windows" | "os" | "primary" | "super_l"
+        | "meta_l" => Some(55),
         "super_r" | "meta_r" | "rcommand" | "rcmd" => Some(54),
         "shift" | "lshift" | "shift_l" => Some(56),
         "rshift" | "shift_r" => Some(60),
         "capslock" | "caps_lock" => Some(57),
         "alt" | "option" | "opt" | "lalt" | "alt_l" => Some(58),
-        "ralt" | "alt_r" | "roption" => Some(61),
+        "ralt" | "alt_r" | "roption" | "altgr" | "altgraph" => Some(61),
         "ctrl" | "control" | "lctrl" | "ctrl_l" | "control_l" => Some(59),
         "rctrl" | "ctrl_r" | "control_r" => Some(62),
         _ => None,
@@ -670,6 +682,84 @@ mod tests {
         assert_eq!(emoji_chunks[0], "a".repeat(19));
         assert_eq!(emoji_chunks[1], "🚀✨");
         assert!(emoji_chunks.iter().all(|c| c.encode_utf16().count() <= 20));
+    }
+
+    #[test]
+    fn w3c_and_llm_key_parity_for_macos() {
+        let keycode_cases = [
+            ("ArrowUp", 126),
+            ("arrowdown", 125),
+            ("ArrowLeft", 123),
+            ("ARROWRIGHT", 124),
+            ("Up", 126),
+            ("Down", 125),
+            ("Left", 123),
+            ("Right", 124),
+            ("Enter", 36),
+            ("Return", 36),
+            ("Escape", 53),
+            ("Esc", 53),
+            ("Tab", 48),
+            ("Backspace", 51),
+            ("Delete", 117),
+            ("Del", 117),
+            ("Insert", 114),
+            ("Ins", 114),
+            ("Home", 115),
+            ("End", 119),
+            ("PageUp", 116),
+            ("PageDown", 121),
+            (" ", 49),
+            ("Space", 49),
+            ("Spacebar", 49),
+            ("Control", 59),
+            ("Ctrl", 59),
+            ("Shift", 56),
+            ("Alt", 58),
+            ("AltGraph", 61),
+            ("Meta", 55),
+            ("Super", 55),
+            ("Win", 55),
+            ("Command", 55),
+            ("Cmd", 55),
+            ("OS", 55),
+            ("primary", 55),
+            ("CapsLock", 57),
+            ("NumLock", 71),
+            ("ScrollLock", 107),
+            ("PrintScreen", 105),
+            ("Pause", 113),
+            ("ContextMenu", 110),
+            ("Menu", 110),
+            ("F1", 122),
+            ("F12", 111),
+        ];
+
+        for (input, expected) in keycode_cases {
+            assert_eq!(
+                map_macos_keycode(input),
+                Some(expected),
+                "keycode mismatch for {input:?}"
+            );
+        }
+
+        // primary maps to Command on macOS, while Control maps to Control
+        let primary_copy = build_hotkey_jxa(&["primary".to_string(), "c".to_string()]).unwrap();
+        assert!(primary_copy.contains("kCGEventFlagMaskCommand"));
+        assert!(!primary_copy.contains("kCGEventFlagMaskControl"));
+
+        let ctrl_copy = build_hotkey_jxa(&["Control".to_string(), "c".to_string()]).unwrap();
+        assert!(ctrl_copy.contains("kCGEventFlagMaskControl"));
+
+        let meta_space = build_hotkey_jxa(&["OS".to_string(), "Spacebar".to_string()]).unwrap();
+        assert!(meta_space.contains("kCGEventFlagMaskCommand"));
+        assert!(meta_space.contains("CGEventCreateKeyboardEvent(null, 49, true)"));
+
+        let altgr_a = build_hotkey_jxa(&["AltGraph".to_string(), "a".to_string()]).unwrap();
+        assert!(altgr_a.contains("kCGEventFlagMaskAlternate"));
+
+        assert!(validate_hotkey(&["primary".to_string(), "ArrowUp".to_string()]).is_ok());
+        assert!(validate_hotkey(&["ContextMenu".to_string()]).is_ok());
     }
 
     #[cfg(not(target_os = "macos"))]

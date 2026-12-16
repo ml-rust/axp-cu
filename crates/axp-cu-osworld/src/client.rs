@@ -181,14 +181,18 @@ fn normalize_pyautogui_key(key: &str) -> CuResult<String> {
     }
     let lower = trimmed.to_ascii_lowercase();
     let mapped = match lower.as_str() {
-        "control" | "control_l" | "lctrl" | "ctrl_l" => "ctrl",
+        "control" | "primary" | "control_l" | "lctrl" | "ctrl_l" => "ctrl",
         "control_r" | "rctrl" | "ctrl_r" => "ctrlright",
         "shift_l" | "lshift" => "shift",
         "shift_r" | "rshift" => "shiftright",
-        "alt_l" | "lalt" | "option_l" => "alt",
-        "alt_r" | "ralt" | "option_r" => "altright",
-        "meta" | "super" | "super_l" | "meta_l" | "cmd" | "windows" => "win",
+        "alt_l" | "lalt" | "option_l" | "opt" => "alt",
+        "alt_r" | "ralt" | "option_r" | "altgr" | "altgraph" => "altright",
+        "meta" | "super" | "super_l" | "meta_l" | "cmd" | "command" | "windows" | "os" => "win",
         "super_r" | "meta_r" => "winright",
+        "arrowup" => "up",
+        "arrowdown" => "down",
+        "arrowleft" => "left",
+        "arrowright" => "right",
         "return" | "kp_enter" => "enter",
         "escape" => "esc",
         "spacebar" => "space",
@@ -198,9 +202,10 @@ fn normalize_pyautogui_key(key: &str) -> CuResult<String> {
         "num_lock" => "numlock",
         "scroll_lock" => "scrolllock",
         "print_screen" => "printscreen",
+        "break" => "pause",
         "back" | "bs" => "backspace",
         "ins" => "insert",
-        "menu" => "apps",
+        "contextmenu" | "context_menu" | "menu" => "apps",
         "minus" => "-",
         "equal" | "equals" => "=",
         "plus" => "+",
@@ -812,5 +817,65 @@ mod tests {
         assert!(clip.contains("shutil.which('xclip')"));
         assert!(clip.contains("pyautogui.hotkey('ctrl', 'v')"));
         assert!(clip.contains("pyautogui.write(_txt, interval=0.02)"));
+    }
+
+    #[test]
+    fn w3c_and_llm_key_parity_for_osworld() {
+        let cases = [
+            ("ArrowUp", "up"),
+            ("arrowdown", "down"),
+            ("ArrowLeft", "left"),
+            ("ARROWRIGHT", "right"),
+            ("Up", "up"),
+            ("Down", "down"),
+            ("Left", "left"),
+            ("Right", "right"),
+            ("Enter", "enter"),
+            ("Return", "enter"),
+            ("Escape", "esc"),
+            ("Esc", "esc"),
+            ("Tab", "tab"),
+            ("Backspace", "backspace"),
+            ("Delete", "delete"),
+            ("Del", "del"),
+            ("Insert", "insert"),
+            ("Ins", "insert"),
+            ("Home", "home"),
+            ("End", "end"),
+            ("PageUp", "pageup"),
+            ("PageDown", "pagedown"),
+            (" ", "space"),
+            ("Space", "space"),
+            ("Spacebar", "space"),
+            ("Control", "ctrl"),
+            ("Ctrl", "ctrl"),
+            ("primary", "ctrl"),
+            ("Shift", "shift"),
+            ("Alt", "alt"),
+            ("AltGraph", "altright"),
+            ("Meta", "win"),
+            ("Super", "win"),
+            ("Win", "win"),
+            ("Command", "win"),
+            ("Cmd", "win"),
+            ("OS", "win"),
+            ("CapsLock", "capslock"),
+            ("NumLock", "numlock"),
+            ("ScrollLock", "scrolllock"),
+            ("PrintScreen", "printscreen"),
+            ("Pause", "pause"),
+            ("ContextMenu", "apps"),
+            ("Menu", "apps"),
+            ("F1", "f1"),
+            ("F12", "f12"),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(
+                normalize_pyautogui_key(input).unwrap(),
+                expected,
+                "pyautogui mismatch for {input:?}"
+            );
+        }
     }
 }

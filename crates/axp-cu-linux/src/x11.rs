@@ -945,6 +945,42 @@ mod tests {
     }
 
     #[test]
+    fn w3c_keys_resolve_end_to_end_to_x11_keysyms() {
+        let cases = [
+            ("ArrowUp", 0xFF52),
+            ("ArrowDown", 0xFF54),
+            ("ArrowLeft", 0xFF51),
+            ("ArrowRight", 0xFF53),
+            ("Enter", 0xFF0D),
+            ("Escape", 0xFF1B),
+            ("Spacebar", 0x0020),
+            (" ", 0x0020),
+            ("PageUp", 0xFF55),
+            ("PageDown", 0xFF56),
+            ("ContextMenu", 0xFF67),
+            ("Control", 0xFFE3),
+            ("Meta", 0xFFEB),
+            ("primary", 0xFFE3),
+            ("AltGraph", 0xFFEA),
+            ("OS", 0xFFEB),
+            ("CapsLock", 0xFFE5),
+            ("NumLock", 0xFF7F),
+            ("ScrollLock", 0xFF14),
+            ("PrintScreen", 0xFF61),
+            ("Pause", 0xFF13),
+        ];
+
+        for (raw, expected_sym) in cases {
+            let normalized = crate::input::normalize_x11_key(raw).unwrap();
+            assert_eq!(
+                x11_keysym_from_name(&normalized),
+                Some(expected_sym),
+                "keysym mismatch for {raw:?} (normalized {normalized:?})"
+            );
+        }
+    }
+
+    #[test]
     fn keysym_from_char_handles_ascii_latin1_and_rejects_emoji() {
         assert_eq!(x11_keysym_from_char(' '), Some(0x0020));
         assert_eq!(x11_keysym_from_char('~'), Some(0x007E));

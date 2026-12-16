@@ -51,37 +51,37 @@ pub fn normalize_x11_key(key: &str) -> CuResult<String> {
     }
 
     let mapped = match trimmed.to_ascii_lowercase().as_str() {
-        "ctrl" | "control" | "lctrl" | "ctrl_l" | "control_l" => "Control_L",
+        "ctrl" | "control" | "primary" | "lctrl" | "ctrl_l" | "control_l" => "Control_L",
         "rctrl" | "ctrl_r" | "control_r" => "Control_R",
-        "alt" | "lalt" | "alt_l" => "Alt_L",
-        "ralt" | "alt_r" | "altgr" | "iso_level3_shift" => "Alt_R",
+        "alt" | "lalt" | "alt_l" | "option" | "opt" => "Alt_L",
+        "ralt" | "alt_r" | "altgr" | "altgraph" | "iso_level3_shift" => "Alt_R",
         "shift" | "lshift" | "shift_l" => "Shift_L",
         "rshift" | "shift_r" => "Shift_R",
-        "super" | "win" | "windows" | "meta" | "cmd" | "command" | "super_l" | "meta_l" => {
+        "super" | "win" | "windows" | "meta" | "cmd" | "command" | "os" | "super_l" | "meta_l" => {
             "Super_L"
         }
         "super_r" | "meta_r" => "Super_R",
         "enter" | "return" | "kp_enter" => "Return",
         "esc" | "escape" => "Escape",
         "tab" => "Tab",
-        "space" => "space",
-        "backspace" | "bs" => "BackSpace",
+        "space" | "spacebar" => "space",
+        "backspace" | "bs" | "back" => "BackSpace",
         "del" | "delete" => "Delete",
         "ins" | "insert" => "Insert",
         "home" => "Home",
         "end" => "End",
         "pageup" | "page_up" | "pgup" | "prior" => "Prior",
         "pagedown" | "page_down" | "pgdn" | "next" => "Next",
-        "up" => "Up",
-        "down" => "Down",
-        "left" => "Left",
-        "right" => "Right",
+        "up" | "arrowup" => "Up",
+        "down" | "arrowdown" => "Down",
+        "left" | "arrowleft" => "Left",
+        "right" | "arrowright" => "Right",
         "capslock" | "caps_lock" => "Caps_Lock",
         "numlock" | "num_lock" => "Num_Lock",
         "scrolllock" | "scroll_lock" => "Scroll_Lock",
-        "print" | "printscreen" | "prtsc" | "sysrq" => "Print",
+        "print" | "printscreen" | "print_screen" | "prtsc" | "sysrq" => "Print",
         "pause" | "break" => "Pause",
-        "menu" => "Menu",
+        "menu" | "contextmenu" | "context_menu" => "Menu",
         "f1" => "F1",
         "f2" => "F2",
         "f3" => "F3",
@@ -908,5 +908,70 @@ mod tests {
             build_key_up_args(DisplayServer::Wayland, "shift").unwrap(),
             vec![vec!["key", "42:0"]]
         );
+    }
+
+    #[test]
+    fn w3c_and_llm_key_parity_for_x11_and_wayland() {
+        let cases = [
+            ("ArrowUp", "Up", 103),
+            ("arrowdown", "Down", 108),
+            ("ArrowLeft", "Left", 105),
+            ("ARROWRIGHT", "Right", 106),
+            ("Up", "Up", 103),
+            ("Down", "Down", 108),
+            ("Left", "Left", 105),
+            ("Right", "Right", 106),
+            ("Enter", "Return", 28),
+            ("Return", "Return", 28),
+            ("Escape", "Escape", 1),
+            ("Esc", "Escape", 1),
+            ("Tab", "Tab", 15),
+            ("Backspace", "BackSpace", 14),
+            ("Delete", "Delete", 111),
+            ("Del", "Delete", 111),
+            ("Insert", "Insert", 110),
+            ("Ins", "Insert", 110),
+            ("Home", "Home", 102),
+            ("End", "End", 107),
+            ("PageUp", "Prior", 104),
+            ("PageDown", "Next", 109),
+            (" ", "space", 57),
+            ("Space", "space", 57),
+            ("Spacebar", "space", 57),
+            ("Control", "Control_L", 29),
+            ("Ctrl", "Control_L", 29),
+            ("primary", "Control_L", 29),
+            ("Shift", "Shift_L", 42),
+            ("Alt", "Alt_L", 56),
+            ("AltGraph", "Alt_R", 100),
+            ("Meta", "Super_L", 125),
+            ("Super", "Super_L", 125),
+            ("Win", "Super_L", 125),
+            ("Command", "Super_L", 125),
+            ("Cmd", "Super_L", 125),
+            ("OS", "Super_L", 125),
+            ("CapsLock", "Caps_Lock", 58),
+            ("NumLock", "Num_Lock", 69),
+            ("ScrollLock", "Scroll_Lock", 70),
+            ("PrintScreen", "Print", 99),
+            ("Pause", "Pause", 119),
+            ("ContextMenu", "Menu", 139),
+            ("Menu", "Menu", 139),
+            ("F1", "F1", 59),
+            ("f12", "F12", 88),
+        ];
+
+        for (input, expected_x11, expected_evdev) in cases {
+            assert_eq!(
+                normalize_x11_key(input).unwrap(),
+                expected_x11,
+                "x11 mismatch for {input:?}"
+            );
+            assert_eq!(
+                key_to_evdev_code(input).unwrap(),
+                expected_evdev,
+                "evdev mismatch for {input:?}"
+            );
+        }
     }
 }

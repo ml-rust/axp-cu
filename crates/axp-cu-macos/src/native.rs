@@ -73,14 +73,15 @@ fn new_event_source() -> CuResult<CGEventSource> {
 
 fn modifier_cg_flag(key: &str) -> Option<CGEventFlags> {
     match key.trim().to_ascii_lowercase().as_str() {
-        "cmd" | "command" | "meta" | "super" | "win" | "super_l" | "meta_l" | "super_r"
-        | "meta_r" | "rcommand" | "rcmd" => Some(CGEventFlags::CGEventFlagCommand),
+        "cmd" | "command" | "meta" | "super" | "win" | "windows" | "os" | "primary" | "super_l"
+        | "meta_l" | "super_r" | "meta_r" | "rcommand" | "rcmd" => {
+            Some(CGEventFlags::CGEventFlagCommand)
+        }
         "shift" | "lshift" | "shift_l" | "rshift" | "shift_r" => {
             Some(CGEventFlags::CGEventFlagShift)
         }
-        "alt" | "option" | "opt" | "lalt" | "alt_l" | "ralt" | "alt_r" | "roption" => {
-            Some(CGEventFlags::CGEventFlagAlternate)
-        }
+        "alt" | "option" | "opt" | "lalt" | "alt_l" | "ralt" | "alt_r" | "roption" | "altgr"
+        | "altgraph" => Some(CGEventFlags::CGEventFlagAlternate),
         "ctrl" | "control" | "lctrl" | "ctrl_l" | "control_l" | "rctrl" | "ctrl_r"
         | "control_r" => Some(CGEventFlags::CGEventFlagControl),
         _ => None,
@@ -577,4 +578,37 @@ pub(crate) fn scroll(
     }
 
     Ok(ok_exec_result())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_cg_flag_maps_w3c_and_primary() {
+        assert_eq!(
+            modifier_cg_flag("primary"),
+            Some(CGEventFlags::CGEventFlagCommand)
+        );
+        assert_eq!(
+            modifier_cg_flag("OS"),
+            Some(CGEventFlags::CGEventFlagCommand)
+        );
+        assert_eq!(
+            modifier_cg_flag("Meta"),
+            Some(CGEventFlags::CGEventFlagCommand)
+        );
+        assert_eq!(
+            modifier_cg_flag("Control"),
+            Some(CGEventFlags::CGEventFlagControl)
+        );
+        assert_eq!(
+            modifier_cg_flag("AltGraph"),
+            Some(CGEventFlags::CGEventFlagAlternate)
+        );
+        assert_eq!(
+            modifier_cg_flag("Shift"),
+            Some(CGEventFlags::CGEventFlagShift)
+        );
+    }
 }

@@ -225,11 +225,13 @@ fn map_enigo_key(key: &str) -> CuResult<Key> {
 
     let lower = trimmed.to_ascii_lowercase();
     let mapped = match lower.as_str() {
-        "ctrl" | "control" | "lctrl" | "rctrl" | "ctrl_l" | "ctrl_r" | "control_l"
+        "ctrl" | "control" | "primary" | "lctrl" | "rctrl" | "ctrl_l" | "ctrl_r" | "control_l"
         | "control_r" => Some(Key::Control),
-        "alt" | "lalt" | "ralt" | "alt_l" | "alt_r" | "option" | "opt" => Some(Key::Alt),
+        "alt" | "lalt" | "ralt" | "alt_l" | "alt_r" | "option" | "opt" | "altgr" | "altgraph" => {
+            Some(Key::Alt)
+        }
         "shift" | "lshift" | "rshift" | "shift_l" | "shift_r" => Some(Key::Shift),
-        "win" | "windows" | "meta" | "super" | "cmd" | "command" | "super_l" | "super_r"
+        "win" | "windows" | "meta" | "super" | "cmd" | "command" | "os" | "super_l" | "super_r"
         | "meta_l" | "meta_r" => Some(Key::Meta),
         "enter" | "return" | "kp_enter" => Some(Key::Return),
         "tab" => Some(Key::Tab),
@@ -239,19 +241,19 @@ fn map_enigo_key(key: &str) -> CuResult<Key> {
         "delete" | "del" => Some(Key::Delete),
         "insert" | "ins" => Some(Key::Insert),
         "capslock" | "caps_lock" => Some(Key::CapsLock),
-        "printscreen" | "print_screen" | "print" => Some(Key::PrintScr),
+        "printscreen" | "print_screen" | "prtsc" | "print" => Some(Key::PrintScr),
         "numlock" | "num_lock" => Some(Key::Numlock),
         "scrolllock" | "scroll_lock" => Some(Key::Scroll),
-        "pause" => Some(Key::Pause),
-        "menu" => Some(Key::Apps),
-        "up" => Some(Key::UpArrow),
-        "down" => Some(Key::DownArrow),
-        "left" => Some(Key::LeftArrow),
-        "right" => Some(Key::RightArrow),
+        "pause" | "break" => Some(Key::Pause),
+        "contextmenu" | "context_menu" | "menu" | "apps" => Some(Key::Apps),
+        "up" | "arrowup" => Some(Key::UpArrow),
+        "down" | "arrowdown" => Some(Key::DownArrow),
+        "left" | "arrowleft" => Some(Key::LeftArrow),
+        "right" | "arrowright" => Some(Key::RightArrow),
         "home" => Some(Key::Home),
         "end" => Some(Key::End),
-        "pageup" | "page_up" | "pgup" => Some(Key::PageUp),
-        "pagedown" | "page_down" | "pgdn" => Some(Key::PageDown),
+        "pageup" | "page_up" | "pgup" | "prior" => Some(Key::PageUp),
+        "pagedown" | "page_down" | "pgdn" | "next" => Some(Key::PageDown),
         "minus" => Some(Key::Unicode('-')),
         "equal" | "equals" => Some(Key::Unicode('=')),
         "plus" => Some(Key::Unicode('+')),
@@ -499,5 +501,25 @@ mod tests {
         assert_eq!(map_enigo_key("equals").unwrap(), Key::Unicode('='));
         assert_eq!(map_enigo_key("grave").unwrap(), Key::Unicode('`'));
         assert!(map_enigo_key("   ").is_err());
+    }
+
+    #[test]
+    fn w3c_and_llm_key_parity_for_enigo() {
+        assert_eq!(map_enigo_key("ArrowUp").unwrap(), Key::UpArrow);
+        assert_eq!(map_enigo_key("ArrowDown").unwrap(), Key::DownArrow);
+        assert_eq!(map_enigo_key("ArrowLeft").unwrap(), Key::LeftArrow);
+        assert_eq!(map_enigo_key("ArrowRight").unwrap(), Key::RightArrow);
+        assert_eq!(map_enigo_key("Enter").unwrap(), Key::Return);
+        assert_eq!(map_enigo_key("Escape").unwrap(), Key::Escape);
+        assert_eq!(map_enigo_key("Spacebar").unwrap(), Key::Space);
+        assert_eq!(map_enigo_key(" ").unwrap(), Key::Space);
+        assert_eq!(map_enigo_key("PageUp").unwrap(), Key::PageUp);
+        assert_eq!(map_enigo_key("PageDown").unwrap(), Key::PageDown);
+        assert_eq!(map_enigo_key("ContextMenu").unwrap(), Key::Apps);
+        assert_eq!(map_enigo_key("Control").unwrap(), Key::Control);
+        assert_eq!(map_enigo_key("primary").unwrap(), Key::Control);
+        assert_eq!(map_enigo_key("Meta").unwrap(), Key::Meta);
+        assert_eq!(map_enigo_key("OS").unwrap(), Key::Meta);
+        assert_eq!(map_enigo_key("AltGraph").unwrap(), Key::Alt);
     }
 }
