@@ -797,7 +797,7 @@ pub async fn read_clipboard() -> CuResult<Option<String>> {
                 .output(),
         )
         .await
-        .map_err(|_| CuError::Timeout("Windows clipboard read timed out".to_string()))?
+        .map_err(|_| CuError::Backend("Windows clipboard read timed out".to_string()))?
         .map_err(|e| CuError::Backend(format!("failed to spawn powershell: {e}")))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -835,7 +835,18 @@ pub async fn write_clipboard(text: &str) -> CuResult<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        run_input_script(build_write_clipboard_ps(text)).await?;
+        let res = run_input_script(build_write_clipboard_ps(text)).await?;
+        if res.returncode != 0 {
+            return Err(CuError::Backend(format!(
+                "Windows clipboard write failed (rc={}): {}",
+                res.returncode,
+                if !res.error.is_empty() {
+                    &res.error
+                } else {
+                    &res.output
+                }
+            )));
+        }
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]

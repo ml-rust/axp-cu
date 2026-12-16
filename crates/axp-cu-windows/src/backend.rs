@@ -699,7 +699,8 @@ fn encode_utf16le_base64(s: &str) -> String {
 /// Builds a UTF-16LE base64-encoded PowerShell `-EncodedCommand` payload to focus `pid`.
 #[must_use]
 pub fn build_windows_focus_ps(pid: u32) -> String {
-    let script = format!("(New-Object -ComObject WScript.Shell).AppActivate({pid}) | Out-Null");
+    let script =
+        format!("if (-not (New-Object -ComObject WScript.Shell).AppActivate({pid})) {{ exit 1 }}");
     encode_utf16le_base64(&script)
 }
 
@@ -797,6 +798,7 @@ impl WindowManager for WindowsBackend {
                             "-EncodedCommand",
                             &encoded,
                         ])
+                        .kill_on_drop(true)
                         .output(),
                 )
                 .await

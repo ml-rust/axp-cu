@@ -19,7 +19,7 @@ type InnerBackend = axp_cu_windows::WindowsBackend;
 ///
 /// Wraps [`axp_cu_linux::LinuxBackend`] on Linux, [`axp_cu_macos::MacOsBackend`]
 /// on macOS, or [`axp_cu_windows::WindowsBackend`] on Windows, implementing all
-/// five core computer-use traits without `#[cfg(target_os = ...)]` at call sites.
+/// six core computer-use traits without `#[cfg(target_os = ...)]` at call sites.
 #[derive(Debug, Clone)]
 pub struct HostBackend {
     inner: InnerBackend,

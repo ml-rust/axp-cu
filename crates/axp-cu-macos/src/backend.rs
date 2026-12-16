@@ -695,7 +695,7 @@ impl Clipboard for MacOsBackend {
         Box::pin(async move {
             #[cfg(target_os = "macos")]
             {
-                match input::get_clipboard().await? {
+                match input::get_clipboard().await {
                     Some(bytes) if !bytes.is_empty() => {
                         Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
                     }
@@ -824,6 +824,7 @@ impl WindowManager for MacOsBackend {
                     Duration::from_secs(2),
                     tokio::process::Command::new("osascript")
                         .args(["-e", &script])
+                        .kill_on_drop(true)
                         .output(),
                 )
                 .await

@@ -956,6 +956,7 @@ impl WindowManager for LinuxBackend {
                         Duration::from_secs(2),
                         tokio::process::Command::new("wmctrl")
                             .args(["-ia", wid])
+                            .kill_on_drop(true)
                             .output(),
                     )
                     .await,
@@ -967,6 +968,7 @@ impl WindowManager for LinuxBackend {
                         Duration::from_secs(2),
                         tokio::process::Command::new("xdotool")
                             .args(["windowactivate", "--sync", wid])
+                            .kill_on_drop(true)
                             .output(),
                     )
                     .await

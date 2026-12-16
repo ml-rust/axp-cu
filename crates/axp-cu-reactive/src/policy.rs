@@ -58,11 +58,11 @@ impl PolicyDecision {
     pub fn should_escalate(&self, min_action_prob: f32, max_escalate_prob: f32) -> bool {
         let min_prob = sanitize_prob(min_action_prob);
         let max_esc = sanitize_prob(max_escalate_prob);
-        if self.escalate_prob >= max_esc {
+        if sanitize_prob(self.escalate_prob) >= max_esc {
             return true;
         }
         match self.top_action() {
-            Some(top) => top.probability < min_prob,
+            Some(top) => sanitize_prob(top.probability) < min_prob,
             None => true,
         }
     }

@@ -816,6 +816,17 @@ impl Clipboard for OsWorldBackend {
             let escaped = script.replace('\'', "'\"'\"'");
             let cmd = format!("python3 -c '{escaped}'");
             let res = self.exec_shell(&cmd).await?;
+            if res.returncode != 0 {
+                return Err(CuError::Backend(format!(
+                    "osworld clipboard read failed (rc={}): {}",
+                    res.returncode,
+                    if !res.error.is_empty() {
+                        &res.error
+                    } else {
+                        &res.output
+                    }
+                )));
+            }
             for line in res.output.lines() {
                 if let Some(b64) = line.trim().strip_prefix("B64:") {
                     if b64.is_empty() {
@@ -844,7 +855,18 @@ impl Clipboard for OsWorldBackend {
             let script = build_write_clipboard_script(text);
             let escaped = script.replace('\'', "'\"'\"'");
             let cmd = format!("python3 -c '{escaped}'");
-            self.exec_shell(&cmd).await?;
+            let res = self.exec_shell(&cmd).await?;
+            if res.returncode != 0 {
+                return Err(CuError::Backend(format!(
+                    "osworld clipboard write failed (rc={}): {}",
+                    res.returncode,
+                    if !res.error.is_empty() {
+                        &res.error
+                    } else {
+                        &res.output
+                    }
+                )));
+            }
             Ok(())
         })
     }
@@ -901,6 +923,17 @@ impl WindowManager for OsWorldBackend {
                 &json!({ "command": ["python3", "-c", script] }),
             )
             .await?;
+            if res.returncode != 0 {
+                return Err(CuError::Backend(format!(
+                    "osworld list_windows failed (rc={}): {}",
+                    res.returncode,
+                    if !res.error.is_empty() {
+                        &res.error
+                    } else {
+                        &res.output
+                    }
+                )));
+            }
             let parsed: Vec<Value> = serde_json::from_str(res.output.trim())
                 .map_err(|e| CuError::Backend(format!("failed to parse list_windows JSON: {e}")))?;
             let mut windows = Vec::with_capacity(parsed.len());
@@ -919,10 +952,10 @@ impl WindowManager for OsWorldBackend {
                     .and_then(Value::as_u64)
                     .and_then(|p| u32::try_from(p).ok());
                 let bounds = item.get("bounds").and_then(|b| {
-                    let x = b.get("x").and_then(Value::as_i64)? as i32;
-                    let y = b.get("y").and_then(Value::as_i64)? as i32;
-                    let width = b.get("width").and_then(Value::as_u64)? as u32;
-                    let height = b.get("height").and_then(Value::as_u64)? as u32;
+                    let x = i32::try_from(b.get("x").and_then(Value::as_i64)?).ok()?;
+                    let y = i32::try_from(b.get("y").and_then(Value::as_i64)?).ok()?;
+                    let width = u32::try_from(b.get("width").and_then(Value::as_u64)?).ok()?;
+                    let height = u32::try_from(b.get("height").and_then(Value::as_u64)?).ok()?;
                     Some(Rect {
                         x,
                         y,
@@ -965,12 +998,23 @@ impl WindowManager for OsWorldBackend {
                 .as_deref()
                 .ok_or_else(|| CuError::Backend("matched window has no window_id".to_string()))?;
             let script = build_focus_window_script(wid);
-            post_execute(
+            let res = post_execute(
                 &self.client,
                 &self.vm_url,
                 &json!({ "command": ["python3", "-c", script] }),
             )
             .await?;
+            if res.returncode != 0 {
+                return Err(CuError::Backend(format!(
+                    "osworld focus_window failed (rc={}): {}",
+                    res.returncode,
+                    if !res.error.is_empty() {
+                        &res.error
+                    } else {
+                        &res.output
+                    }
+                )));
+            }
             Ok(matched)
         })
     }
