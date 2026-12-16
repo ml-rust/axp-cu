@@ -4,7 +4,9 @@ use std::fmt::Write as _;
 use std::io::Cursor;
 use std::time::Instant;
 
-use axp_cu_core::{DisplayGeometry, ScreenCapture};
+use axp_cu_core::{
+    DisplayGeometry, PermissionCheck, PermissionReport, PermissionState, ScreenCapture,
+};
 use image::{ImageFormat, ImageReader};
 use serde::Serialize;
 
@@ -55,6 +57,8 @@ pub struct DoctorReport {
     pub capture_probe: CaptureProbeResult,
     /// Platform-specific remediation steps when the probe fails.
     pub remediation_hints: Vec<String>,
+    /// OS permission and prerequisite probe results.
+    pub permissions: PermissionReport,
     /// `true` when the backend probe succeeded.
     pub healthy: bool,
 }
@@ -204,6 +208,38 @@ pub fn remediation_hints_for(backend_label: &str, host_os: &str, capture_ok: boo
     hints
 }
 
+/// Probes OS permissions on `backend`, returning a safe fallback
+/// [`PermissionReport`] if `check_permissions()` fails.
+pub async fn probe_permissions<B: ScreenCapture>(
+    backend: &B,
+    host_os: &str,
+    backend_label: &str,
+) -> PermissionReport {
+    match backend.check_permissions().await {
+        Ok(report) => report,
+        Err(err) => {
+            let check = PermissionCheck::unknown(format!("permission probe failed: {err}"));
+            PermissionReport {
+                host_os: host_os.to_string(),
+                backend: backend_label.to_string(),
+                screen_capture: check.clone(),
+                accessibility: check.clone(),
+                input_injection: check,
+                ready: false,
+            }
+        }
+    }
+}
+
+fn permission_state_label(state: PermissionState) -> &'static str {
+    match state {
+        PermissionState::Granted => "granted",
+        PermissionState::Denied => "denied",
+        PermissionState::Unavailable => "unavailable",
+        PermissionState::Unknown => "unknown",
+    }
+}
+
 /// Formats a [`DoctorReport`] as a concise human-readable summary.
 #[must_use]
 pub fn format_human(report: &DoctorReport) -> String {
@@ -232,6 +268,14 @@ pub fn format_human(report: &DoctorReport) -> String {
         report.enabled_plugins.join(", ")
     };
     let _ = writeln!(out, "  Plugins:  {plugins}");
+    let perms = &report.permissions;
+    let _ = writeln!(
+        out,
+        "  Permissions: Screen={}, Accessibility={}, Input={}",
+        permission_state_label(perms.screen_capture.state),
+        permission_state_label(perms.accessibility.state),
+        permission_state_label(perms.input_injection.state),
+    );
 
     let probe = &report.capture_probe;
     let _ = write!(
@@ -285,6 +329,7 @@ pub async fn run(
     let backend_label = backend.label();
 
     let capture_probe = probe_backend(&backend, backend_label).await;
+    let permissions = probe_permissions(&backend, host_os, backend_label).await;
     let healthy = capture_probe.mode != "error";
     let remediation_hints = remediation_hints_for(backend_label, host_os, healthy);
 
@@ -296,6 +341,7 @@ pub async fn run(
         enabled_plugins: compiled_plugins(),
         capture_probe,
         remediation_hints,
+        permissions,
         healthy,
     };
 
@@ -496,6 +542,54 @@ mod tests {
         assert!(osworld.contains("--vm-url"));
     }
 
+    #[tokio::test]
+    async fn probe_permissions_returns_backend_report_and_handles_err_fallback() {
+        struct PermOkBackend;
+        impl ScreenCapture for PermOkBackend {
+            fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+                Box::pin(async { unreachable!() })
+            }
+
+            fn check_permissions(&self) -> BoxFuture<'_, CuResult<PermissionReport>> {
+                Box::pin(async {
+                    Ok(PermissionReport {
+                        host_os: "macos".into(),
+                        backend: "macos".into(),
+                        screen_capture: PermissionCheck::granted("ok"),
+                        accessibility: PermissionCheck::denied("tcc denied", "enable AX"),
+                        input_injection: PermissionCheck::granted("ok"),
+                        ready: false,
+                    })
+                })
+            }
+        }
+
+        struct PermErrBackend;
+        impl ScreenCapture for PermErrBackend {
+            fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+                Box::pin(async { unreachable!() })
+            }
+
+            fn check_permissions(&self) -> BoxFuture<'_, CuResult<PermissionReport>> {
+                Box::pin(async { Err(CuError::Backend("probe exploded".into())) })
+            }
+        }
+
+        let ok = probe_permissions(&PermOkBackend, "macos", "macos").await;
+        assert_eq!(ok.screen_capture.state, PermissionState::Granted);
+        assert_eq!(ok.accessibility.state, PermissionState::Denied);
+        assert!(!ok.ready);
+
+        let fallback = probe_permissions(&PermErrBackend, "linux", "linux").await;
+        assert_eq!(fallback.host_os, "linux");
+        assert_eq!(fallback.backend, "linux");
+        assert_eq!(fallback.screen_capture.state, PermissionState::Unknown);
+        assert_eq!(fallback.accessibility.state, PermissionState::Unknown);
+        assert_eq!(fallback.input_injection.state, PermissionState::Unknown);
+        assert!(fallback.screen_capture.detail.contains("probe exploded"));
+        assert!(!fallback.ready);
+    }
+
     #[test]
     fn format_human_and_json_serialization() {
         let report = DoctorReport {
@@ -517,6 +611,14 @@ mod tests {
                 error: Some("linux screen capture failed: no display".into()),
             },
             remediation_hints: remediation_hints_for("linux", "linux", false),
+            permissions: PermissionReport {
+                host_os: "linux".into(),
+                backend: "linux".into(),
+                screen_capture: PermissionCheck::granted("scrot ok"),
+                accessibility: PermissionCheck::unavailable("at-spi missing", "install at-spi2"),
+                input_injection: PermissionCheck::granted("xdotool ok"),
+                ready: false,
+            },
             healthy: false,
         };
 
@@ -525,6 +627,9 @@ mod tests {
         assert!(human.contains("linux/x86_64"));
         assert!(human.contains("DISPLAY=:0, WAYLAND_DISPLAY=unset"));
         assert!(human.contains("office, browser"));
+        assert!(
+            human.contains("Permissions: Screen=granted, Accessibility=unavailable, Input=granted")
+        );
         assert!(human.contains("mode=error, latency=12.5ms"));
         assert!(human.contains("Remediation:"));
         assert!(human.contains("xdotool"));
@@ -538,6 +643,18 @@ mod tests {
         assert_eq!(json_val["enabled_plugins"][0], "office");
         assert_eq!(json_val["enabled_plugins"][1], "browser");
         assert_eq!(json_val["capture_probe"]["mode"], "error");
+        assert_eq!(
+            json_val["permissions"]["screen_capture"]["state"],
+            "granted"
+        );
+        assert_eq!(
+            json_val["permissions"]["accessibility"]["state"],
+            "unavailable"
+        );
+        assert_eq!(
+            json_val["permissions"]["input_injection"]["state"],
+            "granted"
+        );
         assert_eq!(json_val["healthy"], false);
         assert!(
             json_val["remediation_hints"]

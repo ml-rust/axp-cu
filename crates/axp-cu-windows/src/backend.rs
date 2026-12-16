@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
-    ExecResult, InputInjector, InputState, RawFrame, ScreenCapture, Screenshot, ShellExecutor,
-    TypeMode, WindowInfo, WindowManager,
+    ExecResult, InputInjector, InputState, PermissionCheck, PermissionReport, RawFrame,
+    ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
+    normalize_a11y_node_id,
 };
 
 use crate::{a11y, capture, input, shell};
@@ -348,6 +349,104 @@ impl ScreenCapture for WindowsBackend {
             Ok(None)
         })
     }
+
+    fn check_permissions(&self) -> BoxFuture<'_, CuResult<PermissionReport>> {
+        Box::pin(async move {
+            #[cfg(not(target_os = "windows"))]
+            {
+                let check = PermissionCheck::unavailable(
+                    crate::shell::WINDOWS_ONLY_ERROR,
+                    "run on Windows",
+                );
+                Ok(PermissionReport {
+                    host_os: std::env::consts::OS.to_string(),
+                    backend: "windows".to_string(),
+                    screen_capture: check.clone(),
+                    accessibility: check.clone(),
+                    input_injection: check,
+                    ready: false,
+                })
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                let enigo_slot = Arc::clone(&self.enigo);
+                let sc_fut = tokio::task::spawn_blocking(xcap::Monitor::all);
+                let a11y_fut = shell::run_powershell(
+                    "Add-Type -AssemblyName UIAutomationClient; [void][System.Windows.Automation.AutomationElement]::RootElement",
+                    2,
+                );
+                let inp_fut = tokio::task::spawn_blocking(move || {
+                    crate::native::with_enigo(&enigo_slot, |_| Ok(()))
+                });
+
+                let (sc_res, a11y_res, inp_res) = tokio::join!(sc_fut, a11y_fut, inp_fut);
+
+                let screen_capture = match sc_res {
+                    Ok(Ok(monitors)) if !monitors.is_empty() => PermissionCheck::granted(format!(
+                        "{} Windows display(s) available via xcap",
+                        monitors.len()
+                    )),
+                    Ok(Ok(_)) => PermissionCheck::unavailable(
+                        "no Windows monitors reported by xcap",
+                        "ensure an interactive Windows desktop session is active",
+                    ),
+                    Ok(Err(err)) => PermissionCheck::unavailable(
+                        format!("xcap::Monitor::all failed: {err}"),
+                        "ensure an interactive Windows desktop session is active",
+                    ),
+                    Err(err) => PermissionCheck::unavailable(
+                        format!("xcap::Monitor::all task failed: {err}"),
+                        "ensure an interactive Windows desktop session is active",
+                    ),
+                };
+
+                let accessibility = match a11y_res {
+                    Ok(res) if res.returncode == 0 => PermissionCheck::granted(
+                        "Windows UIAutomationClient available via PowerShell",
+                    ),
+                    Ok(res) => PermissionCheck::unavailable(
+                        format!(
+                            "PowerShell UIA probe failed (exit {}): {}",
+                            res.returncode,
+                            res.error.trim()
+                        ),
+                        "ensure PowerShell and .NET UIAutomationClient are available",
+                    ),
+                    Err(err) => PermissionCheck::unavailable(
+                        format!("PowerShell UIA probe failed: {err}"),
+                        "ensure powershell.exe and .NET UIAutomationClient are available",
+                    ),
+                };
+
+                let input_injection = match inp_res {
+                    Ok(Ok(())) => {
+                        PermissionCheck::granted("Windows Enigo Win32 input injector available")
+                    }
+                    Ok(Err(err)) => PermissionCheck::unavailable(
+                        format!("Enigo initialization failed: {err}"),
+                        "ensure an interactive Windows desktop session is active for Win32 input",
+                    ),
+                    Err(err) => PermissionCheck::unavailable(
+                        format!("Enigo probe task failed: {err}"),
+                        "ensure an interactive Windows desktop session is active for Win32 input",
+                    ),
+                };
+
+                let ready = screen_capture.state == axp_cu_core::PermissionState::Granted
+                    && input_injection.state == axp_cu_core::PermissionState::Granted;
+
+                Ok(PermissionReport {
+                    host_os: std::env::consts::OS.to_string(),
+                    backend: "windows".to_string(),
+                    screen_capture,
+                    accessibility,
+                    input_injection,
+                    ready,
+                })
+            }
+        })
+    }
 }
 
 impl InputInjector for WindowsBackend {
@@ -650,6 +749,42 @@ impl A11yReader for WindowsBackend {
     fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
         Box::pin(a11y::read_a11y())
     }
+
+    fn a11y_invoke(&self, node_id: &str) -> BoxFuture<'_, CuResult<()>> {
+        let normalized = normalize_a11y_node_id(node_id).to_string();
+        Box::pin(async move {
+            if normalized.is_empty() {
+                return Err(CuError::InvalidInput(
+                    "a11y node_id must not be empty".to_string(),
+                ));
+            }
+            Err(CuError::Unsupported(
+                "focus-free Windows UIA invoke requires native AutomationElement handle"
+                    .to_string(),
+            ))
+        })
+    }
+
+    fn a11y_set_value(&self, node_id: &str, text: &str) -> BoxFuture<'_, CuResult<()>> {
+        let normalized = normalize_a11y_node_id(node_id).to_string();
+        let text = text.to_string();
+        Box::pin(async move {
+            if normalized.is_empty() {
+                return Err(CuError::InvalidInput(
+                    "a11y node_id must not be empty".to_string(),
+                ));
+            }
+            if text.contains('\0') {
+                return Err(CuError::InvalidInput(
+                    "a11y_set_value text must not contain NUL bytes".to_string(),
+                ));
+            }
+            Err(CuError::Unsupported(
+                "focus-free Windows UIA set_value requires native AutomationElement handle"
+                    .to_string(),
+            ))
+        })
+    }
 }
 
 impl ShellExecutor for WindowsBackend {
@@ -872,5 +1007,41 @@ mod tests {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
         );
+    }
+
+    #[tokio::test]
+    async fn check_permissions_and_a11y_actions_behave_cleanly() {
+        let backend = WindowsBackend::new();
+        let report = backend
+            .check_permissions()
+            .await
+            .expect("check_permissions must never error");
+        assert_eq!(report.backend, "windows");
+        assert_eq!(report.host_os, std::env::consts::OS);
+        #[cfg(not(target_os = "windows"))]
+        {
+            use axp_cu_core::PermissionState;
+            assert_eq!(report.screen_capture.state, PermissionState::Unavailable);
+            assert_eq!(report.accessibility.state, PermissionState::Unavailable);
+            assert_eq!(report.input_injection.state, PermissionState::Unavailable);
+            assert!(!report.ready);
+        }
+
+        assert!(matches!(
+            backend.a11y_invoke("a11y:   ").await,
+            Err(CuError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            backend.a11y_invoke("a11y:deadbeef").await,
+            Err(CuError::Unsupported(_))
+        ));
+        assert!(matches!(
+            backend.a11y_set_value("deadbeef", "ok").await,
+            Err(CuError::Unsupported(_))
+        ));
+        assert!(matches!(
+            backend.a11y_set_value("deadbeef", "bad\0").await,
+            Err(CuError::InvalidInput(_))
+        ));
     }
 }

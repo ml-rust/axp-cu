@@ -94,6 +94,31 @@ pub(crate) async fn get_screenshot(client: &reqwest::Client, vm_url: &str) -> Cu
     Ok(bytes.to_vec())
 }
 
+pub(crate) async fn probe_endpoint(
+    client: &reqwest::Client,
+    vm_url: &str,
+    path: &str,
+) -> Result<String, String> {
+    let url = format!(
+        "{}/{}",
+        vm_url.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    );
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .map_err(|e| format!("GET {url} failed: {e}"))?;
+
+    let status = resp.status();
+    if status.is_success() {
+        Ok(format!("GET {url} responded HTTP {status}"))
+    } else {
+        Err(format!("GET {url} returned HTTP {status}"))
+    }
+}
+
 pub(crate) async fn get_accessibility(client: &reqwest::Client, vm_url: &str) -> CuResult<String> {
     let url = format!("{}/accessibility", vm_url.trim_end_matches('/'));
     let resp = client

@@ -3,15 +3,16 @@ use std::sync::{Arc, Mutex};
 
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, ExecResult,
-    InputCoordSpace, InputInjector, InputState, Rect, ScreenCapture, Screenshot, ShellExecutor,
-    TypeMode, WindowInfo, WindowManager, match_window,
+    InputCoordSpace, InputInjector, InputState, PermissionCheck, PermissionReport, PermissionState,
+    Rect, ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
+    match_window,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 use crate::a11y::prune_a11y_xml;
-use crate::http::{build_client, get_accessibility, get_screenshot, post_execute};
+use crate::http::{build_client, get_accessibility, get_screenshot, post_execute, probe_endpoint};
 
 const DEFAULT_MAX_A11Y_BYTES: usize = 3800;
 const MAX_SCREEN_COORD: i32 = 32_767;
@@ -371,6 +372,47 @@ impl OsWorldBackend {
     }
 }
 
+fn build_permission_report(
+    vm_url: &str,
+    screenshot_probe: Result<String, String>,
+    a11y_probe: Result<String, String>,
+) -> PermissionReport {
+    let screen_capture = match screenshot_probe {
+        Ok(detail) => PermissionCheck::granted(detail),
+        Err(err) => PermissionCheck::unavailable(
+            err,
+            format!("ensure OSWorld VM server is running and reachable at {vm_url}"),
+        ),
+    };
+    let accessibility = match a11y_probe {
+        Ok(detail) => PermissionCheck::granted(detail),
+        Err(err) => PermissionCheck::unavailable(
+            err,
+            format!("ensure OSWorld VM AT-SPI /accessibility endpoint is enabled at {vm_url}"),
+        ),
+    };
+    let input_injection = if screen_capture.state == PermissionState::Granted {
+        PermissionCheck::granted(format!(
+            "OSWorld VM HTTP execution endpoint reachable at {vm_url}"
+        ))
+    } else {
+        PermissionCheck::unavailable(
+            format!("OSWorld VM server unreachable at {vm_url}"),
+            format!("start OSWorld guest VM server at {vm_url}"),
+        )
+    };
+    let ready = screen_capture.state == PermissionState::Granted
+        && input_injection.state == PermissionState::Granted;
+    PermissionReport {
+        host_os: std::env::consts::OS.to_string(),
+        backend: "osworld".to_string(),
+        screen_capture,
+        accessibility,
+        input_injection,
+        ready,
+    }
+}
+
 fn check_exec_result(res: ExecResult) -> CuResult<ExecResult> {
     if res.status.eq_ignore_ascii_case("error") || res.returncode != 0 {
         let msg = if !res.error.is_empty() {
@@ -453,6 +495,18 @@ impl ScreenCapture for OsWorldBackend {
                 app_name: None,
                 pid: None,
             }))
+        })
+    }
+
+    fn check_permissions(&self) -> BoxFuture<'_, CuResult<PermissionReport>> {
+        Box::pin(async move {
+            let screenshot_probe = probe_endpoint(&self.client, &self.vm_url, "screenshot").await;
+            let a11y_probe = probe_endpoint(&self.client, &self.vm_url, "accessibility").await;
+            Ok(build_permission_report(
+                &self.vm_url,
+                screenshot_probe,
+                a11y_probe,
+            ))
         })
     }
 }
@@ -1176,5 +1230,80 @@ mod tests {
             };
             assert!(matches!(res, Err(CuError::InvalidInput(_))));
         }
+    }
+
+    #[test]
+    fn build_permission_report_maps_probe_results() {
+        let ok = build_permission_report(
+            "http://127.0.0.1:5000",
+            Ok("GET /screenshot responded HTTP 200 OK".to_string()),
+            Err("GET /accessibility returned HTTP 500".to_string()),
+        );
+        assert_eq!(ok.backend, "osworld");
+        assert_eq!(ok.screen_capture.state, PermissionState::Granted);
+        assert_eq!(ok.accessibility.state, PermissionState::Unavailable);
+        assert_eq!(ok.input_injection.state, PermissionState::Granted);
+        assert!(ok.ready);
+
+        let down = build_permission_report(
+            "http://127.0.0.1:5000",
+            Err("connection refused".to_string()),
+            Err("connection refused".to_string()),
+        );
+        assert_eq!(down.screen_capture.state, PermissionState::Unavailable);
+        assert_eq!(down.input_injection.state, PermissionState::Unavailable);
+        assert!(!down.ready);
+    }
+
+    #[tokio::test]
+    async fn check_permissions_handles_unreachable_and_live_vm_without_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let dead_addr = listener.local_addr().expect("local_addr");
+        drop(listener);
+
+        let dead_backend =
+            OsWorldBackend::new(format!("http://{dead_addr}")).expect("valid vm url");
+        let dead_report = dead_backend
+            .check_permissions()
+            .await
+            .expect("check_permissions must never return Err");
+        assert_eq!(dead_report.backend, "osworld");
+        assert_eq!(
+            dead_report.screen_capture.state,
+            PermissionState::Unavailable
+        );
+        assert_eq!(
+            dead_report.accessibility.state,
+            PermissionState::Unavailable
+        );
+        assert!(!dead_report.ready);
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind live test server");
+        let live_addr = server.local_addr().expect("live addr");
+        let srv_handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = server.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf);
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                    let _ = sock.flush();
+                }
+            }
+        });
+
+        let live_backend =
+            OsWorldBackend::new(format!("http://{live_addr}")).expect("valid live vm url");
+        let live_report = live_backend
+            .check_permissions()
+            .await
+            .expect("check_permissions against live server");
+        assert_eq!(live_report.screen_capture.state, PermissionState::Granted);
+        assert_eq!(live_report.accessibility.state, PermissionState::Granted);
+        assert_eq!(live_report.input_injection.state, PermissionState::Granted);
+        assert!(live_report.ready);
+        let _ = srv_handle.join();
     }
 }

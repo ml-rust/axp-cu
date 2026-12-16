@@ -246,15 +246,8 @@ pub fn parse_a11y_json(raw: &str, max_nodes: usize, max_bytes: usize) -> CuResul
     Ok(A11ySnapshot { nodes, truncated })
 }
 
-/// Reads the live AT-SPI2 accessibility tree via native D-Bus first, falling back to `python3 -c` on failure.
-pub async fn read_a11y_tree() -> CuResult<A11ySnapshot> {
-    #[cfg(target_os = "linux")]
-    if let Ok(snapshot) = crate::a11y_dbus::read_a11y_dbus().await
-        && !snapshot.nodes.is_empty()
-    {
-        return Ok(snapshot);
-    }
-
+/// Reads the live AT-SPI2 accessibility tree via the `python3 -c` probe script.
+pub(crate) async fn read_a11y_python() -> CuResult<A11ySnapshot> {
     let fut = Command::new("python3")
         .arg("-c")
         .arg(AT_SPI_PROBE_SCRIPT)
@@ -281,6 +274,18 @@ pub async fn read_a11y_tree() -> CuResult<A11ySnapshot> {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_a11y_json(&stdout, DEFAULT_MAX_A11Y_NODES, DEFAULT_MAX_A11Y_BYTES)
+}
+
+/// Reads the live AT-SPI2 accessibility tree via native D-Bus first, falling back to `python3 -c` on failure.
+pub async fn read_a11y_tree() -> CuResult<A11ySnapshot> {
+    #[cfg(target_os = "linux")]
+    if let Ok(snapshot) = crate::a11y_dbus::read_a11y_dbus().await
+        && !snapshot.nodes.is_empty()
+    {
+        return Ok(snapshot);
+    }
+
+    read_a11y_python().await
 }
 
 #[cfg(test)]

@@ -22,15 +22,18 @@ pub mod error;
 pub mod frame_delta;
 pub mod launcher;
 pub mod media_encode;
+pub mod permissions;
 pub mod plugin;
 pub mod settle;
+pub mod stream;
+pub mod takeover;
 pub mod traits;
 pub mod types;
 
 pub use a11y_delta::{
     A11yDelta, A11yFilter, CompactA11yNode, CompactA11ySnapshot, compact_a11y_snapshot,
     compute_a11y_delta, format_compact_lines, format_delta_lines, hash_a11y_snapshot,
-    is_interactive_role,
+    is_interactive_role, normalize_a11y_node_id, stable_node_base_id,
 };
 pub use coherence::{
     CoherenceVerification, CompletionStage, DEFAULT_POSTCONDITION_POLL_MS,
@@ -46,15 +49,18 @@ pub use crop::{
 pub use error::{CuError, CuResult};
 pub use frame_delta::{
     DEFAULT_LUMA_THRESHOLD, DirtyRect, FrameDelta, FrameDeltaConfig, LUMA_GRID_HEIGHT,
-    LUMA_GRID_WIDTH, LumaGrid, PixelFormat, compute_frame_delta, convert_and_hash_rgb8,
-    convert_to_rgb8, hash_frame,
+    LUMA_GRID_WIDTH, LumaGrid, PatchVerifyConfig, PatchVerifyResult, PixelFormat,
+    compute_frame_delta, convert_and_hash_rgb8, convert_to_rgb8, hash_frame, verify_patch,
 };
 pub use launcher::{open_target, validate_open_target};
 pub use media_encode::{
     EncodedImage, capture_jpeg, encode_image_bytes_to_jpeg, encode_resized_jpeg,
 };
+pub use permissions::{PermissionCheck, PermissionReport, PermissionState};
 pub use plugin::{CuPlugin, PluginCapabilitySpec, PluginMetadata, PluginRegistry};
 pub use settle::{SettleOptions, SettleOutcome, wait_for_frame_settle};
+pub use stream::{ScreenStream, ScreenStreamConfig, StreamFrame};
+pub use takeover::{TakeoverConfig, TakeoverEvent, TakeoverReason, UserTakeoverMonitor};
 pub use traits::{
     A11yReader, BoxFuture, Clipboard, InputInjector, ScreenCapture, ShellExecutor, WindowManager,
 };

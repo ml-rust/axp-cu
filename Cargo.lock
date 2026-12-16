@@ -432,6 +432,7 @@ dependencies = [
  "axp-cu-osworld",
  "axp-cu-reactive",
  "axp-cu-windows",
+ "tokio",
 ]
 
 [[package]]
@@ -482,6 +483,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

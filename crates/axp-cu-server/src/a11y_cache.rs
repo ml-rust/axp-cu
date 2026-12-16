@@ -102,6 +102,17 @@ impl<B> A11yCache<B> {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         state.history.back().map_or(0, |entry| entry.seq)
     }
+
+    /// Returns the sequence number of the latest cached snapshot if it is still
+    /// fresh for the current invalidation generation.
+    #[must_use]
+    pub fn latest_fresh_seq(&self) -> Option<u64> {
+        let target_gen = self.invalidation_gen.load(Ordering::Acquire);
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        (state.captured_gen >= target_gen)
+            .then(|| state.history.back().map(|entry| entry.seq))
+            .flatten()
+    }
 }
 
 impl<B: A11yReader + Send + Sync + 'static> A11yCache<B> {

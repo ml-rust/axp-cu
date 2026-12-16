@@ -1,13 +1,22 @@
+use std::collections::HashMap;
+#[cfg(any(target_os = "linux", test))]
+use std::ffi::OsStr;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+#[cfg(any(target_os = "linux", test))]
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
-    ExecResult, InputCoordSpace, InputInjector, InputState, RawFrame, Rect, ScreenCapture,
-    Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
+    ExecResult, InputCoordSpace, InputInjector, InputState, PermissionCheck, PermissionReport,
+    RawFrame, Rect, ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
+    normalize_a11y_node_id,
 };
 
+#[cfg(target_os = "linux")]
+use crate::a11y::read_a11y_python;
+#[cfg(not(target_os = "linux"))]
 use crate::a11y::read_a11y_tree;
 #[cfg(target_os = "linux")]
 use crate::capture::encode_raw_frame_png;
@@ -29,6 +38,7 @@ pub struct LinuxBackend {
     session: DisplayServer,
     input_lock: Arc<tokio::sync::Mutex<()>>,
     input_state: Arc<Mutex<InputState>>,
+    a11y_refs: Arc<RwLock<HashMap<String, (String, String)>>>,
     #[cfg(target_os = "linux")]
     x11: Arc<Mutex<Option<crate::x11::X11Client>>>,
 }
@@ -55,6 +65,7 @@ impl LinuxBackend {
             session,
             input_lock: Arc::new(tokio::sync::Mutex::new(())),
             input_state: Arc::new(Mutex::new(InputState::default())),
+            a11y_refs: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(target_os = "linux")]
             x11: Arc::new(Mutex::new(None)),
         }
@@ -285,6 +296,93 @@ impl LinuxBackend {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn find_in_path_with(bin: &str, path_var: Option<&OsStr>) -> bool {
+    let Some(path_var) = path_var else {
+        return false;
+    };
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(bin);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if std::fs::metadata(&candidate)
+                .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+            {
+                return true;
+            }
+        }
+        #[cfg(not(unix))]
+        if candidate.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn ydotool_socket_candidates(
+    ydotool_socket: Option<&str>,
+    xdg_runtime_dir: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(3);
+    if let Some(sock) = ydotool_socket.map(str::trim).filter(|s| !s.is_empty()) {
+        paths.push(PathBuf::from(sock));
+    }
+    if let Some(runtime_dir) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(runtime_dir).join(".ydotool_socket");
+        if !paths.contains(&candidate) {
+            paths.push(candidate);
+        }
+    }
+    let fallback = PathBuf::from("/tmp/.ydotool_socket");
+    if !paths.contains(&fallback) {
+        paths.push(fallback);
+    }
+    paths
+}
+
+#[cfg(target_os = "linux")]
+fn env_non_empty(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| !v.trim().is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn find_in_path(bin: &str) -> bool {
+    find_in_path_with(bin, std::env::var_os("PATH").as_deref())
+}
+
+#[cfg(target_os = "linux")]
+fn probe_ydotoold_socket(candidates: &[PathBuf]) -> PermissionCheck {
+    let mut denied_path: Option<&PathBuf> = None;
+    for path in candidates {
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => {
+                return PermissionCheck::granted(format!(
+                    "ydotool installed and ydotoold socket reachable at {}",
+                    path.display()
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                if denied_path.is_none() {
+                    denied_path = Some(path);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if let Some(path) = denied_path {
+        return PermissionCheck::denied(
+            format!("ydotoold socket permission denied at {}", path.display()),
+            "grant read/write access to the ydotoold socket or run ydotoold under your user",
+        );
+    }
+    PermissionCheck::unavailable(
+        "ydotool installed but ydotoold socket is not reachable",
+        "start the ydotoold daemon (e.g. `systemctl --user start ydotool` or `ydotoold`)",
+    )
+}
+
 fn ok_exec_result() -> ExecResult {
     ExecResult {
         status: "ok".to_string(),
@@ -495,6 +593,170 @@ impl ScreenCapture for LinuxBackend {
             #[cfg(target_os = "linux")]
             if self.session == DisplayServer::X11 {
                 return self.run_x11(|c| c.active_window()).await;
+            }
+            Ok(None)
+        })
+    }
+
+    fn check_permissions(&self) -> BoxFuture<'_, CuResult<PermissionReport>> {
+        Box::pin(async move {
+            #[cfg(not(target_os = "linux"))]
+            {
+                let check = PermissionCheck::unavailable(
+                    "Linux desktop backend requires Linux",
+                    "run on a Linux X11 or Wayland desktop session",
+                );
+                Ok(PermissionReport {
+                    host_os: std::env::consts::OS.to_string(),
+                    backend: "linux".to_string(),
+                    screen_capture: check.clone(),
+                    accessibility: check.clone(),
+                    input_injection: check,
+                    ready: false,
+                })
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                let (screen_capture, input_injection) = match self.session {
+                    DisplayServer::X11 => {
+                        if !env_non_empty("DISPLAY") {
+                            let msg = "DISPLAY environment variable is not set";
+                            (
+                                PermissionCheck::unavailable(
+                                    msg,
+                                    "start an X11 display server or Xvfb and set DISPLAY",
+                                ),
+                                PermissionCheck::unavailable(
+                                    msg,
+                                    "start an X11 display server or Xvfb and set DISPLAY",
+                                ),
+                            )
+                        } else {
+                            let has_capture_cli = find_in_path("scrot") || find_in_path("import");
+                            let has_xdotool = find_in_path("xdotool");
+                            match self.run_x11(|_| Ok(())).await {
+                                Ok(()) => (
+                                    PermissionCheck::granted(
+                                        "X11 display reachable (native GetImage)",
+                                    ),
+                                    PermissionCheck::granted("X11 XTest extension available"),
+                                ),
+                                Err(CuError::Backend(msg)) => {
+                                    let sc = if has_capture_cli {
+                                        PermissionCheck::granted(
+                                            "X11 display reachable and scrot/import installed",
+                                        )
+                                    } else {
+                                        PermissionCheck::unavailable(
+                                            "X11 connected without XTest and neither scrot nor import is installed",
+                                            "install scrot or imagemagick (import)",
+                                        )
+                                    };
+                                    let inp = PermissionCheck::unavailable(
+                                        format!("X11 XTest extension unavailable: {msg}"),
+                                        "enable the XTest extension on the X11 server",
+                                    );
+                                    (sc, inp)
+                                }
+                                Err(err) => {
+                                    let cli_note = if has_capture_cli {
+                                        "scrot/import present in PATH"
+                                    } else {
+                                        "scrot/import not found in PATH"
+                                    };
+                                    let xdo_note = if has_xdotool {
+                                        "xdotool present in PATH"
+                                    } else {
+                                        "xdotool not found in PATH"
+                                    };
+                                    (
+                                        PermissionCheck::unavailable(
+                                            format!(
+                                                "cannot connect to X11 display ({err}); {cli_note}"
+                                            ),
+                                            "verify DISPLAY points to a running X11 server or Xvfb (with scrot/import)",
+                                        ),
+                                        PermissionCheck::unavailable(
+                                            format!(
+                                                "cannot connect to X11 display ({err}); {xdo_note}"
+                                            ),
+                                            "verify DISPLAY points to a running X11 server with XTest and xdotool",
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    DisplayServer::Wayland => {
+                        let sc = if !env_non_empty("WAYLAND_DISPLAY") {
+                            PermissionCheck::unavailable(
+                                "WAYLAND_DISPLAY environment variable is not set",
+                                "start a Wayland compositor and set WAYLAND_DISPLAY",
+                            )
+                        } else if find_in_path("grim") {
+                            PermissionCheck::granted("Wayland display active and grim is installed")
+                        } else {
+                            PermissionCheck::unavailable(
+                                "Wayland display active but grim is not installed",
+                                "install grim for Wayland screen capture",
+                            )
+                        };
+
+                        let inp = if !find_in_path("ydotool") {
+                            PermissionCheck::unavailable(
+                                "ydotool is not installed in PATH",
+                                "install ydotool and start ydotoold",
+                            )
+                        } else {
+                            let ydotool_sock = std::env::var("YDOTOOL_SOCKET").ok();
+                            let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
+                            let candidates = ydotool_socket_candidates(
+                                ydotool_sock.as_deref(),
+                                xdg_runtime.as_deref(),
+                            );
+                            probe_ydotoold_socket(&candidates)
+                        };
+
+                        (sc, inp)
+                    }
+                };
+
+                let accessibility = match crate::a11y_dbus::check_atspi_reachable().await {
+                    Ok(detail) => PermissionCheck::granted(detail),
+                    Err(err) => {
+                        let py_note = if find_in_path("python3") {
+                            "python3 fallback is installed in PATH"
+                        } else {
+                            "python3 fallback not found in PATH"
+                        };
+                        PermissionCheck::unavailable(
+                            format!("{err}; {py_note}"),
+                            "enable AT-SPI2 D-Bus (org.a11y.Bus / AT_SPI_BUS_ADDRESS) or install python3-pyatspi/gi",
+                        )
+                    }
+                };
+
+                let ready = screen_capture.state == axp_cu_core::PermissionState::Granted
+                    && input_injection.state == axp_cu_core::PermissionState::Granted;
+
+                Ok(PermissionReport {
+                    host_os: std::env::consts::OS.to_string(),
+                    backend: "linux".to_string(),
+                    screen_capture,
+                    accessibility,
+                    input_injection,
+                    ready,
+                })
+            }
+        })
+    }
+
+    fn is_escape_pressed(&self) -> BoxFuture<'_, CuResult<Option<bool>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if self.session == DisplayServer::X11 {
+                return Ok(self.run_x11(|c| c.is_escape_pressed()).await.ok());
             }
             Ok(None)
         })
@@ -787,7 +1049,104 @@ impl InputInjector for LinuxBackend {
 
 impl A11yReader for LinuxBackend {
     fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
-        Box::pin(async move { read_a11y_tree().await })
+        Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            {
+                if let Ok((snapshot, refs)) =
+                    crate::a11y_dbus::read_a11y_dbus_with_node_refs().await
+                    && !snapshot.nodes.is_empty()
+                {
+                    if let Ok(mut guard) = self.a11y_refs.write() {
+                        *guard = refs;
+                    }
+                    return Ok(snapshot);
+                }
+                if let Ok(mut guard) = self.a11y_refs.write() {
+                    guard.clear();
+                }
+                read_a11y_python().await
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            {
+                if let Ok(mut guard) = self.a11y_refs.write() {
+                    guard.clear();
+                }
+                read_a11y_tree().await
+            }
+        })
+    }
+
+    fn a11y_invoke(&self, node_id: &str) -> BoxFuture<'_, CuResult<()>> {
+        let normalized = normalize_a11y_node_id(node_id).to_string();
+        Box::pin(async move {
+            if normalized.is_empty() {
+                return Err(CuError::InvalidInput(
+                    "a11y node_id must not be empty".to_string(),
+                ));
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = &self.a11y_refs;
+                Err(CuError::Unsupported(
+                    "focus-free AT-SPI2 D-Bus invoke is only available on Linux".to_string(),
+                ))
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let target = {
+                    let guard = self.a11y_refs.read().map_err(|_| {
+                        CuError::Backend("Linux a11y ref cache poisoned".to_string())
+                    })?;
+                    guard.get(&normalized).cloned()
+                };
+                let (bus_name, object_path) = target.ok_or_else(|| {
+                    CuError::InvalidInput(format!(
+                        "unknown a11y node_id {normalized:?}; call read_a11y first"
+                    ))
+                })?;
+                crate::a11y_dbus::invoke_atspi_action(&bus_name, &object_path).await
+            }
+        })
+    }
+
+    fn a11y_set_value(&self, node_id: &str, text: &str) -> BoxFuture<'_, CuResult<()>> {
+        let normalized = normalize_a11y_node_id(node_id).to_string();
+        let text = text.to_string();
+        Box::pin(async move {
+            if normalized.is_empty() {
+                return Err(CuError::InvalidInput(
+                    "a11y node_id must not be empty".to_string(),
+                ));
+            }
+            if text.contains('\0') {
+                return Err(CuError::InvalidInput(
+                    "a11y_set_value text must not contain NUL bytes".to_string(),
+                ));
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (&self.a11y_refs, &text);
+                Err(CuError::Unsupported(
+                    "focus-free AT-SPI2 D-Bus set_value is only available on Linux".to_string(),
+                ))
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let target = {
+                    let guard = self.a11y_refs.read().map_err(|_| {
+                        CuError::Backend("Linux a11y ref cache poisoned".to_string())
+                    })?;
+                    guard.get(&normalized).cloned()
+                };
+                let (bus_name, object_path) = target.ok_or_else(|| {
+                    CuError::InvalidInput(format!(
+                        "unknown a11y node_id {normalized:?}; call read_a11y first"
+                    ))
+                })?;
+                crate::a11y_dbus::set_atspi_text_contents(&bus_name, &object_path, &text).await
+            }
+        })
     }
 }
 
@@ -1015,5 +1374,63 @@ mod tests {
         );
         assert_eq!(wins[0].coord_space, InputCoordSpace::PhysicalPixels);
         assert_eq!(wins[1].title, "Mozilla Firefox");
+    }
+
+    #[test]
+    fn ydotool_socket_candidates_prioritize_env_then_xdg_then_tmp() {
+        let candidates = ydotool_socket_candidates(Some("/custom/yd.sock"), Some("/run/user/1000"));
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/custom/yd.sock"),
+                PathBuf::from("/run/user/1000/.ydotool_socket"),
+                PathBuf::from("/tmp/.ydotool_socket"),
+            ]
+        );
+
+        let fallback_only = ydotool_socket_candidates(Some("   "), None);
+        assert_eq!(fallback_only, vec![PathBuf::from("/tmp/.ydotool_socket")]);
+    }
+
+    #[test]
+    fn find_in_path_with_handles_missing_and_present_binaries() {
+        assert!(!find_in_path_with("definitely_missing_axp_bin", None));
+        assert!(!find_in_path_with(
+            "definitely_missing_axp_bin",
+            Some(OsStr::new("/bin:/usr/bin"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn check_permissions_returns_ok_and_wayland_skips_xtest() {
+        let wayland = LinuxBackend::with_session(DisplayServer::Wayland);
+        let report = wayland
+            .check_permissions()
+            .await
+            .expect("check_permissions must never error");
+        assert_eq!(report.backend, "linux");
+        assert_eq!(report.host_os, std::env::consts::OS);
+        assert!(!report.input_injection.detail.contains("XTest"));
+        assert_eq!(
+            report.ready,
+            report.screen_capture.state == axp_cu_core::PermissionState::Granted
+                && report.input_injection.state == axp_cu_core::PermissionState::Granted
+        );
+        assert_eq!(wayland.is_escape_pressed().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a11y_invoke_and_set_value_validate_inputs_and_normalize_ids() {
+        let backend = LinuxBackend::with_session(DisplayServer::X11);
+        assert!(matches!(
+            backend.a11y_invoke("  a11y:   ").await,
+            Err(CuError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            backend.a11y_set_value("abc12345", "bad\0val").await,
+            Err(CuError::InvalidInput(_))
+        ));
+        assert!(backend.a11y_invoke("a11y:deadbeef").await.is_err());
+        assert!(backend.a11y_set_value("deadbeef", "hello").await.is_err());
     }
 }

@@ -28,7 +28,7 @@ const MAX_SETTLE_MS: u64 = 2_000;
 const DEFAULT_MAX_WAIT_MS: u64 = 400;
 const MAX_WAIT_MS: u64 = 5_000;
 const MAX_HOVER_MS: u64 = 500;
-const CORE_CAPABILITIES: [&str; 20] = [
+const CORE_CAPABILITIES: [&str; 22] = [
     "ui_click",
     "ui_mouse_move",
     "ui_mouse_move_rel",
@@ -43,6 +43,8 @@ const CORE_CAPABILITIES: [&str; 20] = [
     "ui_key_up",
     "ui_release_all",
     "ui_scroll",
+    "ui_a11y_invoke",
+    "ui_a11y_set_value",
     "shell_exec",
     "screen_capture",
     "screen_observe",
@@ -1990,6 +1992,80 @@ where
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
         builder = builder.capability(
+            "ui_a11y_invoke",
+            "Invoke a background UI element by accessibility node ID without stealing focus",
+            "ui_a11y_invoke(node_id: string) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "minLength": 1 }
+                },
+                "required": ["node_id"]
+            }),
+            move |args, ctx| {
+                let b = Arc::clone(&b);
+                let mc = mc.clone();
+                let ac = ac.clone();
+                let is_dry_run = dry_run || ctx.dry_run;
+                Box::pin(async move {
+                    let node_id = require_non_empty_str(args, "node_id")?;
+                    if is_dry_run {
+                        return dry_run_output("ui_a11y_invoke", args);
+                    }
+                    b.a11y_invoke(node_id).await.map_err(map_cu_err)?;
+                    invalidate_caches(mc.as_ref(), ac.as_ref());
+                    InProcessOutput::json(&json!({
+                        "status": "ok",
+                        "node_id": node_id,
+                    }))
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
+        builder = builder.capability(
+            "ui_a11y_set_value",
+            "Set text value on a background UI element by accessibility node ID without stealing focus",
+            "ui_a11y_set_value(node_id: string, text: string) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "minLength": 1 },
+                    "text": { "type": "string" }
+                },
+                "required": ["node_id", "text"]
+            }),
+            move |args, ctx| {
+                let b = Arc::clone(&b);
+                let mc = mc.clone();
+                let ac = ac.clone();
+                let is_dry_run = dry_run || ctx.dry_run;
+                Box::pin(async move {
+                    let node_id = require_non_empty_str(args, "node_id")?;
+                    let text = require_str(args, "text")?;
+                    if is_dry_run {
+                        return dry_run_output("ui_a11y_set_value", args);
+                    }
+                    b.a11y_set_value(node_id, text).await.map_err(map_cu_err)?;
+                    invalidate_caches(mc.as_ref(), ac.as_ref());
+                    InProcessOutput::json(&json!({
+                        "status": "ok",
+                        "node_id": node_id,
+                    }))
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
+        builder = builder.capability(
             "shell_exec",
             "Execute a bash shell command directly inside the Ubuntu guest VM",
             "shell_exec(command: string) -> object",
@@ -2492,6 +2568,8 @@ mod tests {
                 "screen_crop",
                 "screen_observe",
                 "shell_exec",
+                "ui_a11y_invoke",
+                "ui_a11y_set_value",
                 "ui_click",
                 "ui_drag_path",
                 "ui_hotkey",
@@ -3692,5 +3770,238 @@ mod tests {
             .expect("json");
         assert_eq!(res["dry_run"], json!(true));
         assert_eq!(res["planned"]["capability"], json!("ui_drag_path"));
+    }
+
+    #[tokio::test]
+    async fn ui_a11y_invoke_and_set_value_respect_dry_run_and_invalidate_caches() {
+        struct A11yActionBackend {
+            raw: axp_cu_core::RawFrame,
+            invoked: std::sync::Mutex<Vec<String>>,
+            set_values: std::sync::Mutex<Vec<(String, String)>>,
+        }
+
+        impl ScreenCapture for A11yActionBackend {
+            fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+                Box::pin(async { unreachable!() })
+            }
+
+            fn capture_raw(&self) -> BoxFuture<'_, CuResult<Option<axp_cu_core::RawFrame>>> {
+                let f = self.raw.clone();
+                Box::pin(async move { Ok(Some(f)) })
+            }
+        }
+
+        impl InputInjector for A11yActionBackend {
+            fn click(
+                &self,
+                _x: i32,
+                _y: i32,
+                _button: ClickButton,
+                _double: bool,
+            ) -> BoxFuture<'_, CuResult<ExecResult>> {
+                Box::pin(async { unreachable!() })
+            }
+
+            fn type_text(
+                &self,
+                _text: &str,
+                _press_enter: bool,
+            ) -> BoxFuture<'_, CuResult<ExecResult>> {
+                Box::pin(async { unreachable!() })
+            }
+
+            fn hotkey(&self, _keys: &[String]) -> BoxFuture<'_, CuResult<ExecResult>> {
+                Box::pin(async { unreachable!() })
+            }
+
+            fn scroll(
+                &self,
+                _x: i32,
+                _y: i32,
+                _clicks: i32,
+            ) -> BoxFuture<'_, CuResult<ExecResult>> {
+                Box::pin(async { unreachable!() })
+            }
+        }
+
+        impl ShellExecutor for A11yActionBackend {
+            fn exec_shell(&self, _command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+                Box::pin(async { unreachable!() })
+            }
+        }
+
+        impl A11yReader for A11yActionBackend {
+            fn read_a11y(&self) -> BoxFuture<'_, CuResult<axp_cu_core::A11ySnapshot>> {
+                Box::pin(async {
+                    Ok(axp_cu_core::A11ySnapshot {
+                        nodes: vec![],
+                        truncated: false,
+                    })
+                })
+            }
+
+            fn a11y_invoke(&self, node_id: &str) -> BoxFuture<'_, CuResult<()>> {
+                if node_id == "fail-node" {
+                    return Box::pin(async { Err(CuError::Backend("node not found".into())) });
+                }
+                self.invoked.lock().expect("lock").push(node_id.to_string());
+                Box::pin(async { Ok(()) })
+            }
+
+            fn a11y_set_value(&self, node_id: &str, text: &str) -> BoxFuture<'_, CuResult<()>> {
+                self.set_values
+                    .lock()
+                    .expect("lock")
+                    .push((node_id.to_string(), text.to_string()));
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let backend = Arc::new(A11yActionBackend {
+            raw: axp_cu_core::RawFrame {
+                width: 8,
+                height: 8,
+                format: axp_cu_core::PixelFormat::Rgb8,
+                bytes: vec![0u8; 8 * 8 * 3],
+                display: None,
+            },
+            invoked: std::sync::Mutex::new(Vec::new()),
+            set_values: std::sync::Mutex::new(Vec::new()),
+        });
+        let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+
+        let f1 = media_cache.get_or_refresh().await.expect("warm media");
+        let _ = a11y_cache.get_or_refresh().await.expect("warm a11y");
+        assert!(media_cache.is_frame_fresh(&f1));
+        assert!(a11y_cache.try_get_fresh().is_some());
+
+        let provider = build_cu_provider_with_plugins_and_cache(
+            Arc::clone(&backend),
+            &PluginRegistry::new(),
+            Some(Arc::clone(&media_cache)),
+            Some(Arc::clone(&a11y_cache)),
+        )
+        .expect("provider");
+
+        let dry_ctx = axp_core::InvocationContext {
+            workspace: None,
+            cwd: None,
+            effective_capabilities: axp_core::CapabilitySet::default(),
+            cancel_token: axp_core::CancellationToken::new(),
+            byte_cap: 1024 * 1024,
+            deadline: None,
+            emitter: None,
+            dry_run: true,
+        };
+        let live_ctx = axp_core::InvocationContext {
+            dry_run: false,
+            ..dry_ctx.clone()
+        };
+
+        // Validation rejects empty node_id or missing text even in dry-run.
+        assert!(
+            provider
+                .invoke_in_process(
+                    "ui_a11y_invoke",
+                    &json!({ "node_id": "  " }),
+                    dry_ctx.clone()
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            provider
+                .invoke_in_process(
+                    "ui_a11y_set_value",
+                    &json!({ "node_id": "n1" }),
+                    dry_ctx.clone()
+                )
+                .await
+                .is_err()
+        );
+
+        // Dry-run succeeds without mutating backend or invalidating caches.
+        let dry_invoke = provider
+            .invoke_in_process(
+                "ui_a11y_invoke",
+                &json!({ "node_id": "btn-save" }),
+                dry_ctx.clone(),
+            )
+            .await
+            .expect("dry-run invoke")
+            .result
+            .expect("json");
+        assert_eq!(dry_invoke["dry_run"], json!(true));
+        assert_eq!(dry_invoke["planned"]["capability"], json!("ui_a11y_invoke"));
+
+        let dry_set = provider
+            .invoke_in_process(
+                "ui_a11y_set_value",
+                &json!({ "node_id": "input-1", "text": "" }),
+                dry_ctx,
+            )
+            .await
+            .expect("dry-run set_value with empty text")
+            .result
+            .expect("json");
+        assert_eq!(dry_set["dry_run"], json!(true));
+        assert!(backend.invoked.lock().expect("lock").is_empty());
+        assert!(backend.set_values.lock().expect("lock").is_empty());
+        assert!(media_cache.is_frame_fresh(&f1));
+        assert!(a11y_cache.try_get_fresh().is_some());
+
+        // Error from backend does NOT invalidate caches.
+        assert!(
+            provider
+                .invoke_in_process(
+                    "ui_a11y_invoke",
+                    &json!({ "node_id": "fail-node" }),
+                    live_ctx.clone(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(media_cache.is_frame_fresh(&f1));
+        assert!(a11y_cache.try_get_fresh().is_some());
+
+        // Live ui_a11y_invoke forwards and invalidates both caches.
+        let invoke_out = provider
+            .invoke_in_process(
+                "ui_a11y_invoke",
+                &json!({ "node_id": "btn-save" }),
+                live_ctx.clone(),
+            )
+            .await
+            .expect("live invoke")
+            .result
+            .expect("json");
+        assert_eq!(invoke_out["status"], json!("ok"));
+        assert_eq!(invoke_out["node_id"], json!("btn-save"));
+        assert_eq!(*backend.invoked.lock().expect("lock"), vec!["btn-save"]);
+        assert!(!media_cache.is_frame_fresh(&f1));
+        assert!(a11y_cache.try_get_fresh().is_none());
+
+        // Re-warm caches, then test ui_a11y_set_value invalidation.
+        let f2 = media_cache.get_or_refresh().await.expect("re-warm media");
+        let _ = a11y_cache.get_or_refresh().await.expect("re-warm a11y");
+        let set_out = provider
+            .invoke_in_process(
+                "ui_a11y_set_value",
+                &json!({ "node_id": "input-1", "text": "hello" }),
+                live_ctx,
+            )
+            .await
+            .expect("live set_value")
+            .result
+            .expect("json");
+        assert_eq!(set_out["status"], json!("ok"));
+        assert_eq!(set_out["node_id"], json!("input-1"));
+        assert_eq!(
+            *backend.set_values.lock().expect("lock"),
+            vec![("input-1".to_string(), "hello".to_string())]
+        );
+        assert!(!media_cache.is_frame_fresh(&f2));
+        assert!(a11y_cache.try_get_fresh().is_none());
     }
 }

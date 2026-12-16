@@ -12,6 +12,7 @@ use x11rb::protocol::xtest::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
 const KEYSYM_RETURN: u32 = 0xFF0D;
+const KEYSYM_ESCAPE: u32 = 0xFF1B;
 const KEYSYM_SHIFT_L: u32 = 0xFFE1;
 const DOUBLE_CLICK_DELAY: Duration = Duration::from_millis(50);
 
@@ -276,6 +277,12 @@ impl KeyboardMap {
         }
         shifted_match
     }
+}
+
+fn is_keycode_pressed(keys: &[u8; 32], keycode: u8) -> bool {
+    let byte_idx = usize::from(keycode / 8);
+    let bit_mask = 1u8 << (keycode % 8);
+    keys.get(byte_idx).is_some_and(|b| (b & bit_mask) != 0)
 }
 
 fn button_to_x11_code(button: ClickButton) -> u8 {
@@ -549,6 +556,20 @@ impl X11Client {
             coord_space: InputCoordSpace::PhysicalPixels,
             shape: None,
         }))
+    }
+
+    /// Queries the X11 server keymap to determine whether Escape (`0xFF1B`) is pressed.
+    pub(crate) fn is_escape_pressed(&mut self) -> CuResult<bool> {
+        let Some((keycode, _)) = self.lookup_keysym(KEYSYM_ESCAPE)? else {
+            return Ok(false);
+        };
+        let reply = self
+            .conn
+            .query_keymap()
+            .map_err(|err| CuError::Transport(format!("X11 query_keymap request failed: {err}")))?
+            .reply()
+            .map_err(|err| CuError::Transport(format!("X11 query_keymap reply failed: {err}")))?;
+        Ok(is_keycode_pressed(&reply.keys, keycode))
     }
 
     pub(crate) fn active_window(&self) -> CuResult<Option<WindowInfo>> {
@@ -1062,6 +1083,17 @@ mod tests {
         assert_eq!(kmap.lookup(u32::from('a')), Some((38, false)));
         assert_eq!(kmap.lookup(u32::from('A')), Some((38, true)));
         assert_eq!(kmap.lookup(u32::from('!')), Some((39, true)));
+    }
+
+    #[test]
+    fn is_keycode_pressed_checks_keymap_bit_and_byte() {
+        let mut keys = [0u8; 32];
+        assert!(!is_keycode_pressed(&keys, 9));
+        // Keycode 9 lives in byte 1 (9 / 8 = 1), bit 1 (9 % 8 = 1 -> 0x02).
+        keys[1] = 1 << 1;
+        assert!(is_keycode_pressed(&keys, 9));
+        assert!(!is_keycode_pressed(&keys, 8));
+        assert!(!is_keycode_pressed(&keys, 10));
     }
 
     #[test]

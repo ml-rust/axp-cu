@@ -2,6 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::error::{CuError, CuResult};
+use crate::permissions::{PermissionCheck, PermissionReport};
 use crate::types::{
     A11ySnapshot, ClickButton, CursorState, ExecResult, RawFrame, Screenshot, TypeMode, WindowInfo,
 };
@@ -25,6 +26,26 @@ pub trait ScreenCapture: Send + Sync {
 
     /// Returns the currently focused window metadata, if supported.
     fn active_window(&self) -> BoxFuture<'_, CuResult<Option<WindowInfo>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Probes OS permissions and prerequisites required by this backend.
+    fn check_permissions(&self) -> BoxFuture<'_, CuResult<PermissionReport>> {
+        Box::pin(async {
+            let check = PermissionCheck::unknown("permission check not implemented by backend");
+            Ok(PermissionReport {
+                host_os: std::env::consts::OS.to_string(),
+                backend: "unknown".to_string(),
+                screen_capture: check.clone(),
+                accessibility: check.clone(),
+                input_injection: check,
+                ready: false,
+            })
+        })
+    }
+
+    /// Returns whether the Escape key is currently pressed, if supported.
+    fn is_escape_pressed(&self) -> BoxFuture<'_, CuResult<Option<bool>>> {
         Box::pin(async { Ok(None) })
     }
 }
@@ -177,6 +198,24 @@ pub trait InputInjector: Send + Sync {
 /// Reads the desktop accessibility tree.
 pub trait A11yReader: Send + Sync {
     fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>>;
+
+    /// Invokes the default accessibility action on `node_id`.
+    fn a11y_invoke(&self, _node_id: &str) -> BoxFuture<'_, CuResult<()>> {
+        Box::pin(async {
+            Err(CuError::Unsupported(
+                "a11y_invoke not supported by backend".to_string(),
+            ))
+        })
+    }
+
+    /// Sets the value/text of an editable accessibility node identified by `node_id`.
+    fn a11y_set_value(&self, _node_id: &str, _text: &str) -> BoxFuture<'_, CuResult<()>> {
+        Box::pin(async {
+            Err(CuError::Unsupported(
+                "a11y_set_value not supported by backend".to_string(),
+            ))
+        })
+    }
 }
 
 /// Executes shell commands in the target environment.

@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
-    ExecResult, InputInjector, InputState, RawFrame, ScreenCapture, Screenshot, ShellExecutor,
-    TypeMode, WindowInfo, WindowManager,
+    ExecResult, InputInjector, InputState, PermissionCheck, PermissionReport, RawFrame,
+    ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
+    normalize_a11y_node_id,
 };
 
 use crate::{a11y, capture, input, shell};
@@ -236,6 +237,176 @@ impl Default for MacOsBackend {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_accessibility_probe(
+    success: bool,
+    code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> PermissionCheck {
+    let out = stdout.trim();
+    let err = stderr.trim();
+    let err_lower = err.to_ascii_lowercase();
+    if err_lower.contains("-25211")
+        || err_lower.contains("-1719")
+        || err_lower.contains("not allowed assistive access")
+    {
+        return PermissionCheck::denied(
+            format!("macOS Accessibility permission denied: {err}"),
+            "enable Accessibility for this application in System Settings > Privacy & Security > Accessibility",
+        );
+    }
+    if success && out.eq_ignore_ascii_case("true") {
+        return PermissionCheck::granted(
+            "macOS Accessibility (System Events UI elements) is enabled",
+        );
+    }
+    if success && out.eq_ignore_ascii_case("false") {
+        return PermissionCheck::denied(
+            "macOS Accessibility permission disabled (UI elements enabled = false)",
+            "enable Accessibility for this application in System Settings > Privacy & Security > Accessibility",
+        );
+    }
+    PermissionCheck::unavailable(
+        format!("macOS Accessibility probe failed (exit {code:?}): {err}"),
+        "verify System Events is accessible and enable Accessibility in System Settings > Privacy & Security > Accessibility",
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_screencapture_probe(
+    success: bool,
+    has_bytes: bool,
+    code: Option<i32>,
+    stderr: &str,
+) -> PermissionCheck {
+    let err = stderr.trim();
+    let err_lower = err.to_ascii_lowercase();
+    if success && has_bytes {
+        return PermissionCheck::granted(
+            "macOS Screen Recording available (xcap displays found and screencapture succeeded)",
+        );
+    }
+    if err_lower.contains("could not create image")
+        || err_lower.contains("not permitted")
+        || err_lower.contains("denied")
+    {
+        return PermissionCheck::denied(
+            format!("macOS Screen Recording denied: {err}"),
+            "enable Screen Recording for this application in System Settings > Privacy & Security > Screen Recording",
+        );
+    }
+    PermissionCheck::unavailable(
+        format!("macOS screencapture probe failed (exit {code:?}): {err}"),
+        "enable Screen Recording for this application in System Settings > Privacy & Security > Screen Recording",
+    )
+}
+
+#[cfg(target_os = "macos")]
+struct ProbeFileGuard(std::path::PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for ProbeFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn probe_macos_accessibility() -> PermissionCheck {
+    let fut = tokio::process::Command::new("osascript")
+        .args([
+            "-e",
+            "tell application \"System Events\" to get UI elements enabled",
+        ])
+        .kill_on_drop(true)
+        .output();
+
+    match tokio::time::timeout(Duration::from_secs(2), fut).await {
+        Ok(Ok(out)) => parse_macos_accessibility_probe(
+            out.status.success(),
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        ),
+        Ok(Err(err)) => PermissionCheck::unavailable(
+            format!("failed to execute osascript Accessibility probe: {err}"),
+            "enable Accessibility in System Settings > Privacy & Security > Accessibility",
+        ),
+        Err(_) => PermissionCheck::unavailable(
+            "osascript Accessibility probe timed out after 2s",
+            "enable Accessibility in System Settings > Privacy & Security > Accessibility",
+        ),
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn probe_macos_screen_capture() -> PermissionCheck {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    match tokio::task::spawn_blocking(xcap::Monitor::all).await {
+        Ok(Ok(monitors)) if !monitors.is_empty() => {}
+        Ok(Ok(_)) => {
+            return PermissionCheck::unavailable(
+                "no macOS displays reported by xcap::Monitor::all",
+                "connect a display and grant Screen Recording in System Settings > Privacy & Security > Screen Recording",
+            );
+        }
+        Ok(Err(err)) => {
+            return PermissionCheck::unavailable(
+                format!("xcap::Monitor::all failed: {err}"),
+                "grant Screen Recording in System Settings > Privacy & Security > Screen Recording",
+            );
+        }
+        Err(err) => {
+            return PermissionCheck::unavailable(
+                format!("xcap::Monitor::all task failed: {err}"),
+                "grant Screen Recording in System Settings > Privacy & Security > Screen Recording",
+            );
+        }
+    }
+
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "axp-cu-perm-probe-{}-{seq}.png",
+        std::process::id()
+    ));
+    let Some(path_str) = path.to_str().map(ToOwned::to_owned) else {
+        return PermissionCheck::unavailable(
+            "non-UTF-8 temp directory path for screencapture probe",
+            "grant Screen Recording in System Settings > Privacy & Security > Screen Recording",
+        );
+    };
+    let _guard = ProbeFileGuard(path.clone());
+    let args = capture::build_screencapture_args(&path_str);
+
+    let fut = tokio::process::Command::new("screencapture")
+        .args(&args)
+        .kill_on_drop(true)
+        .output();
+
+    match tokio::time::timeout(Duration::from_secs(2), fut).await {
+        Ok(Ok(out)) => {
+            let has_bytes = std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
+            parse_macos_screencapture_probe(
+                out.status.success(),
+                has_bytes,
+                out.status.code(),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        }
+        Ok(Err(err)) => PermissionCheck::unavailable(
+            format!("failed to execute screencapture probe: {err}"),
+            "grant Screen Recording in System Settings > Privacy & Security > Screen Recording",
+        ),
+        Err(_) => PermissionCheck::unavailable(
+            "screencapture probe timed out after 2s",
+            "grant Screen Recording in System Settings > Privacy & Security > Screen Recording",
+        ),
+    }
+}
+
 fn ok_exec_result() -> ExecResult {
     ExecResult {
         status: "ok".to_string(),
@@ -376,6 +547,56 @@ impl ScreenCapture for MacOsBackend {
                 }
             }
             Ok(None)
+        })
+    }
+
+    fn check_permissions(&self) -> BoxFuture<'_, CuResult<PermissionReport>> {
+        Box::pin(async move {
+            #[cfg(not(target_os = "macos"))]
+            {
+                let check = PermissionCheck::unavailable(
+                    "macOS desktop backend requires macOS",
+                    "run on macOS",
+                );
+                Ok(PermissionReport {
+                    host_os: std::env::consts::OS.to_string(),
+                    backend: "macos".to_string(),
+                    screen_capture: check.clone(),
+                    accessibility: check.clone(),
+                    input_injection: check,
+                    ready: false,
+                })
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                let (screen_capture, accessibility) =
+                    tokio::join!(probe_macos_screen_capture(), probe_macos_accessibility());
+                let input_injection = match accessibility.state {
+                    axp_cu_core::PermissionState::Granted => PermissionCheck::granted(
+                        "macOS Accessibility granted for CGEvent/System Events input injection",
+                    ),
+                    axp_cu_core::PermissionState::Denied => PermissionCheck::denied(
+                        "macOS Accessibility permission denied for input injection",
+                        "enable Accessibility for this application in System Settings > Privacy & Security > Accessibility",
+                    ),
+                    axp_cu_core::PermissionState::Unavailable
+                    | axp_cu_core::PermissionState::Unknown => PermissionCheck::unavailable(
+                        "input injection availability unknown because Accessibility probe failed",
+                        "enable Accessibility for this application in System Settings > Privacy & Security > Accessibility",
+                    ),
+                };
+                let ready = screen_capture.state == axp_cu_core::PermissionState::Granted
+                    && input_injection.state == axp_cu_core::PermissionState::Granted;
+                Ok(PermissionReport {
+                    host_os: std::env::consts::OS.to_string(),
+                    backend: "macos".to_string(),
+                    screen_capture,
+                    accessibility,
+                    input_injection,
+                    ready,
+                })
+            }
         })
     }
 }
@@ -681,6 +902,40 @@ impl A11yReader for MacOsBackend {
     fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
         Box::pin(a11y::read_a11y())
     }
+
+    fn a11y_invoke(&self, node_id: &str) -> BoxFuture<'_, CuResult<()>> {
+        let normalized = normalize_a11y_node_id(node_id).to_string();
+        Box::pin(async move {
+            if normalized.is_empty() {
+                return Err(CuError::InvalidInput(
+                    "a11y node_id must not be empty".to_string(),
+                ));
+            }
+            Err(CuError::Unsupported(
+                "focus-free macOS AX invoke requires native AXUIElement handle".to_string(),
+            ))
+        })
+    }
+
+    fn a11y_set_value(&self, node_id: &str, text: &str) -> BoxFuture<'_, CuResult<()>> {
+        let normalized = normalize_a11y_node_id(node_id).to_string();
+        let text = text.to_string();
+        Box::pin(async move {
+            if normalized.is_empty() {
+                return Err(CuError::InvalidInput(
+                    "a11y node_id must not be empty".to_string(),
+                ));
+            }
+            if text.contains('\0') {
+                return Err(CuError::InvalidInput(
+                    "a11y_set_value text must not contain NUL bytes".to_string(),
+                ));
+            }
+            Err(CuError::Unsupported(
+                "focus-free macOS AX set_value requires native AXUIElement handle".to_string(),
+            ))
+        })
+    }
 }
 
 impl ShellExecutor for MacOsBackend {
@@ -878,5 +1133,86 @@ mod tests {
             .await
             .expect_err("empty command must fail");
         assert!(matches!(err, CuError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn parses_macos_accessibility_and_screencapture_probes() {
+        use axp_cu_core::PermissionState;
+        let denied_25211 = parse_macos_accessibility_probe(
+            false,
+            Some(1),
+            "",
+            "execution error: System Events got an error: osascript is not allowed assistive access. (-25211)",
+        );
+        assert_eq!(denied_25211.state, PermissionState::Denied);
+        assert!(
+            denied_25211
+                .remediation
+                .as_deref()
+                .is_some_and(|r| r.contains("System Settings > Privacy & Security > Accessibility"))
+        );
+
+        let denied_1719 = parse_macos_accessibility_probe(
+            false,
+            Some(1),
+            "",
+            "execution error: System Events got an error: (-1719)",
+        );
+        assert_eq!(denied_1719.state, PermissionState::Denied);
+
+        let granted = parse_macos_accessibility_probe(true, Some(0), "true\n", "");
+        assert_eq!(granted.state, PermissionState::Granted);
+
+        let disabled = parse_macos_accessibility_probe(true, Some(0), "false\n", "");
+        assert_eq!(disabled.state, PermissionState::Denied);
+
+        let sc_ok = parse_macos_screencapture_probe(true, true, Some(0), "");
+        assert_eq!(sc_ok.state, PermissionState::Granted);
+
+        let sc_denied = parse_macos_screencapture_probe(
+            false,
+            false,
+            Some(1),
+            "could not create image from display",
+        );
+        assert_eq!(sc_denied.state, PermissionState::Denied);
+    }
+
+    #[tokio::test]
+    async fn check_permissions_and_a11y_actions_behave_cleanly() {
+        #[cfg(not(target_os = "macos"))]
+        use axp_cu_core::PermissionState;
+        let backend = MacOsBackend::new();
+        let report = backend
+            .check_permissions()
+            .await
+            .expect("check_permissions must never error");
+        assert_eq!(report.backend, "macos");
+        assert_eq!(report.host_os, std::env::consts::OS);
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(report.screen_capture.state, PermissionState::Unavailable);
+            assert_eq!(report.accessibility.state, PermissionState::Unavailable);
+            assert_eq!(report.input_injection.state, PermissionState::Unavailable);
+            assert!(!report.ready);
+        }
+
+        assert!(matches!(
+            backend.a11y_invoke("a11y:   ").await,
+            Err(CuError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            backend.a11y_invoke("a11y:deadbeef").await,
+            Err(CuError::Unsupported(msg))
+                if msg == "focus-free macOS AX invoke requires native AXUIElement handle"
+        ));
+        assert!(matches!(
+            backend.a11y_set_value("deadbeef", "ok").await,
+            Err(CuError::Unsupported(_))
+        ));
+        assert!(matches!(
+            backend.a11y_set_value("deadbeef", "bad\0").await,
+            Err(CuError::InvalidInput(_))
+        ));
     }
 }

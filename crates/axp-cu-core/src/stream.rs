@@ -1,0 +1,461 @@
+//! Continuous background screen-capture stream with luma-gated change detection
+//! and adaptive idle polling backoff.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, watch};
+
+use crate::error::{CuError, CuResult};
+use crate::frame_delta::{LumaGrid, PixelFormat, hash_frame};
+use crate::traits::ScreenCapture;
+use crate::types::RawFrame;
+
+/// Configuration for [`ScreenStream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenStreamConfig {
+    /// Polling delay while frames are changing, in milliseconds.
+    pub min_interval_ms: u64,
+    /// Polling delay once `idle_after_unchanged` consecutive unchanged polls
+    /// have occurred, in milliseconds.
+    pub idle_interval_ms: u64,
+    /// Minimum peak `LumaGrid` sample difference (`0..=255`) required to treat a
+    /// frame as changed. When `0`, gating uses exact `frame_hash` inequality.
+    pub luma_diff_threshold: u8,
+    /// Number of consecutive unchanged polls before switching to `idle_interval_ms`.
+    pub idle_after_unchanged: u32,
+}
+
+impl Default for ScreenStreamConfig {
+    fn default() -> Self {
+        Self {
+            min_interval_ms: 50,
+            idle_interval_ms: 250,
+            luma_diff_threshold: 6,
+            idle_after_unchanged: 6,
+        }
+    }
+}
+
+/// Captured and hashed frame published by [`ScreenStream`].
+#[derive(Debug, Clone)]
+pub struct StreamFrame {
+    pub seq: u64,
+    pub frame: Arc<RawFrame>,
+    pub frame_hash: u64,
+    pub luma: LumaGrid,
+    pub captured_at: Instant,
+    pub changed_from_prev: bool,
+}
+
+/// Background screen capture stream publishing changed frames over a watch channel.
+pub struct ScreenStream {
+    latest_rx: watch::Receiver<Option<StreamFrame>>,
+    stopped: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+}
+
+impl ScreenStream {
+    /// Starts a background capture stream on the current Tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CuError::Backend`] if called outside a Tokio runtime.
+    pub fn start<B: ScreenCapture + ?Sized + 'static>(
+        backend: Arc<B>,
+        config: ScreenStreamConfig,
+    ) -> CuResult<Self> {
+        let handle = tokio::runtime::Handle::try_current().map_err(|err| {
+            CuError::Backend(format!(
+                "ScreenStream::start requires an active Tokio runtime: {err}"
+            ))
+        })?;
+        let (tx, rx) = watch::channel(None);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+
+        let loop_stopped = Arc::clone(&stopped);
+        let loop_notify = Arc::clone(&stop_notify);
+
+        handle.spawn(async move {
+            run_stream_loop(backend, config, tx, loop_stopped, loop_notify).await;
+        });
+
+        Ok(Self {
+            latest_rx: rx,
+            stopped,
+            stop_notify,
+        })
+    }
+
+    /// Returns the latest published [`StreamFrame`], if any.
+    #[must_use]
+    pub fn latest(&self) -> Option<StreamFrame> {
+        self.latest_rx.borrow().clone()
+    }
+
+    /// Subscribes to newly published [`StreamFrame`] updates.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<Option<StreamFrame>> {
+        self.latest_rx.clone()
+    }
+
+    /// Signals the background capture loop to stop.
+    pub fn stop(&self) {
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            self.stop_notify.notify_one();
+        }
+    }
+}
+
+impl Drop for ScreenStream {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+async fn capture_and_analyze<B: ScreenCapture + ?Sized + 'static>(
+    backend: &Arc<B>,
+) -> CuResult<(RawFrame, u64, LumaGrid)> {
+    if let Some(raw) = backend.capture_raw().await? {
+        return tokio::task::spawn_blocking(move || {
+            let frame_hash = hash_frame(&raw.bytes);
+            let luma = LumaGrid::from_raw(&raw.bytes, raw.width, raw.height, raw.format)?;
+            Ok((raw, frame_hash, luma))
+        })
+        .await
+        .map_err(|err| CuError::Backend(format!("frame analysis task failed: {err}")))?;
+    }
+
+    let shot = backend.capture_screen().await?;
+    tokio::task::spawn_blocking(move || {
+        let rgb = image::load_from_memory(&shot.bytes)
+            .map_err(|err| CuError::Protocol(format!("failed to decode screenshot: {err}")))?
+            .to_rgb8();
+        let width = rgb.width();
+        let height = rgb.height();
+        let raw = RawFrame {
+            width,
+            height,
+            format: PixelFormat::Rgb8,
+            bytes: rgb.into_raw(),
+            display: None,
+        };
+        let frame_hash = hash_frame(&raw.bytes);
+        let luma = LumaGrid::from_raw(&raw.bytes, raw.width, raw.height, raw.format)?;
+        Ok((raw, frame_hash, luma))
+    })
+    .await
+    .map_err(|err| CuError::Backend(format!("screenshot decode task failed: {err}")))?
+}
+
+async fn run_stream_loop<B: ScreenCapture + ?Sized + 'static>(
+    backend: Arc<B>,
+    config: ScreenStreamConfig,
+    tx: watch::Sender<Option<StreamFrame>>,
+    stopped: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+) {
+    let mut seq: u64 = 0;
+    let mut prev_hash: Option<u64> = None;
+    let mut prev_luma: Option<LumaGrid> = None;
+    let mut prev_dims: Option<(u32, u32)> = None;
+    let mut unchanged_streak: u32 = 0;
+
+    loop {
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+
+        let captured = tokio::select! {
+            biased;
+            _ = stop_notify.notified() => break,
+            res = capture_and_analyze(&backend) => res,
+        };
+
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+
+        let changed = match captured {
+            Ok((raw, frame_hash, luma)) => {
+                let dims = (raw.width, raw.height);
+                let is_changed = match (&prev_luma, prev_hash, prev_dims) {
+                    (Some(pl), Some(ph), Some(pd)) => {
+                        if pd != dims {
+                            true
+                        } else if config.luma_diff_threshold > 0 {
+                            luma.max_abs_diff(pl) >= config.luma_diff_threshold
+                        } else {
+                            frame_hash != ph
+                        }
+                    }
+                    _ => true,
+                };
+
+                if is_changed {
+                    unchanged_streak = 0;
+                    seq = seq.saturating_add(1);
+                    prev_hash = Some(frame_hash);
+                    prev_luma = Some(luma.clone());
+                    prev_dims = Some(dims);
+                    let frame = StreamFrame {
+                        seq,
+                        frame: Arc::new(raw),
+                        frame_hash,
+                        luma,
+                        captured_at: Instant::now(),
+                        changed_from_prev: true,
+                    };
+                    if tx.send(Some(frame)).is_err() {
+                        break;
+                    }
+                    true
+                } else {
+                    unchanged_streak = unchanged_streak.saturating_add(1);
+                    false
+                }
+            }
+            Err(_) => {
+                unchanged_streak = unchanged_streak.saturating_add(1);
+                false
+            }
+        };
+
+        let delay_ms = if !changed && unchanged_streak >= config.idle_after_unchanged {
+            config.idle_interval_ms
+        } else {
+            config.min_interval_ms
+        };
+
+        if delay_ms > 0 {
+            tokio::select! {
+                biased;
+                _ = stop_notify.notified() => break,
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+            }
+        } else {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::BoxFuture;
+    use crate::types::Screenshot;
+    use image::codecs::png::PngEncoder;
+    use image::{ColorType, ImageEncoder as _};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    fn solid_raw(w: u32, h: u32, val: u8) -> RawFrame {
+        RawFrame {
+            width: w,
+            height: h,
+            format: PixelFormat::Bgra8,
+            bytes: vec![val; w as usize * h as usize * 4],
+            display: None,
+        }
+    }
+
+    struct ScriptedRawBackend {
+        frames: Vec<RawFrame>,
+        idx: AtomicUsize,
+        poll_times: Mutex<Vec<Instant>>,
+    }
+
+    impl ScriptedRawBackend {
+        fn new(frames: Vec<RawFrame>) -> Self {
+            Self {
+                frames,
+                idx: AtomicUsize::new(0),
+                poll_times: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn polls(&self) -> usize {
+            self.idx.load(Ordering::SeqCst)
+        }
+    }
+
+    impl ScreenCapture for ScriptedRawBackend {
+        fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+            Box::pin(async { Err(CuError::Unsupported("unused".into())) })
+        }
+
+        fn capture_raw(&self) -> BoxFuture<'_, CuResult<Option<RawFrame>>> {
+            self.poll_times
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(Instant::now());
+            let i = self.idx.fetch_add(1, Ordering::SeqCst);
+            let frame = self.frames[i.min(self.frames.len() - 1)].clone();
+            Box::pin(async move { Ok(Some(frame)) })
+        }
+    }
+
+    struct PngFallbackBackend {
+        png_bytes: Vec<u8>,
+    }
+
+    impl ScreenCapture for PngFallbackBackend {
+        fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+            let bytes = self.png_bytes.clone();
+            Box::pin(async move {
+                Ok(Screenshot {
+                    mime_type: "image/png".to_string(),
+                    bytes,
+                    width: Some(16),
+                    height: Some(16),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn start_outside_tokio_runtime_returns_error_instead_of_panicking() {
+        let backend = Arc::new(ScriptedRawBackend::new(vec![solid_raw(8, 8, 10)]));
+        let res = ScreenStream::start(backend, ScreenStreamConfig::default());
+        assert!(matches!(res, Err(CuError::Backend(_))));
+    }
+
+    #[tokio::test]
+    async fn luma_gate_suppresses_small_changes_and_publishes_large_changes() {
+        let f0 = solid_raw(16, 16, 40);
+        // 2-LSB change is below luma_diff_threshold=6 -> suppressed
+        let f1 = solid_raw(16, 16, 42);
+        // 40-LSB change exceeds threshold -> published as seq=2
+        let f2 = solid_raw(16, 16, 80);
+
+        let backend = Arc::new(ScriptedRawBackend::new(vec![
+            f0.clone(),
+            f1.clone(),
+            f1,
+            f2,
+        ]));
+        let stream = ScreenStream::start(
+            Arc::clone(&backend),
+            ScreenStreamConfig {
+                min_interval_ms: 5,
+                idle_interval_ms: 20,
+                luma_diff_threshold: 6,
+                idle_after_unchanged: 2,
+            },
+        )
+        .expect("start stream");
+
+        let mut rx = stream.subscribe();
+        // Wait for seq=1
+        rx.wait_for(|opt| opt.as_ref().is_some_and(|f| f.seq == 1))
+            .await
+            .expect("seq 1");
+        // Wait for seq=2 (meaning f1 was skipped and f2 triggered publish)
+        rx.wait_for(|opt| opt.as_ref().is_some_and(|f| f.seq == 2))
+            .await
+            .expect("seq 2");
+
+        let latest = stream.latest().expect("latest");
+        assert_eq!(latest.seq, 2);
+        assert!(latest.changed_from_prev);
+        assert!(backend.polls() >= 4);
+        stream.stop();
+    }
+
+    #[tokio::test]
+    async fn zero_threshold_gates_on_exact_frame_hash() {
+        let f0 = solid_raw(16, 16, 50);
+        let f1 = solid_raw(16, 16, 51);
+        let backend = Arc::new(ScriptedRawBackend::new(vec![f0.clone(), f0, f1]));
+
+        let stream = ScreenStream::start(
+            Arc::clone(&backend),
+            ScreenStreamConfig {
+                min_interval_ms: 5,
+                idle_interval_ms: 20,
+                luma_diff_threshold: 0,
+                idle_after_unchanged: 2,
+            },
+        )
+        .expect("start stream");
+
+        let mut rx = stream.subscribe();
+        rx.wait_for(|opt| opt.as_ref().is_some_and(|f| f.seq == 2))
+            .await
+            .expect("seq 2 on 1-LSB hash change");
+        assert_eq!(stream.latest().expect("latest").seq, 2);
+        stream.stop();
+    }
+
+    #[tokio::test]
+    async fn unchanged_streak_backs_off_to_idle_interval() {
+        let backend = Arc::new(ScriptedRawBackend::new(vec![solid_raw(8, 8, 100)]));
+        let stream = ScreenStream::start(
+            Arc::clone(&backend),
+            ScreenStreamConfig {
+                min_interval_ms: 5,
+                idle_interval_ms: 60,
+                luma_diff_threshold: 6,
+                idle_after_unchanged: 2,
+            },
+        )
+        .expect("start stream");
+
+        let mut rx = stream.subscribe();
+        rx.wait_for(|opt| opt.is_some()).await.expect("first frame");
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        stream.stop();
+
+        let times = backend
+            .poll_times
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        // After 2 unchanged polls, subsequent poll deltas should reflect idle_interval_ms (~60ms),
+        // keeping total polls well below the ~32 polls that 5ms polling would produce in 160ms.
+        assert!(
+            times.len() < 12,
+            "expected idle backoff to throttle polls, got {}",
+            times.len()
+        );
+        let has_idle_gap = times
+            .windows(2)
+            .any(|w| w[1].saturating_duration_since(w[0]) >= Duration::from_millis(45));
+        assert!(has_idle_gap, "expected at least one idle interval gap");
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_capture_screen_png_when_capture_raw_returns_none() {
+        let pixels = vec![123u8; 16 * 16 * 3];
+        let mut png_bytes = Vec::new();
+        PngEncoder::new(&mut png_bytes)
+            .write_image(&pixels, 16, 16, ColorType::Rgb8.into())
+            .expect("encode png");
+
+        let backend = Arc::new(PngFallbackBackend { png_bytes });
+        let stream = ScreenStream::start(
+            backend,
+            ScreenStreamConfig {
+                min_interval_ms: 10,
+                idle_interval_ms: 50,
+                luma_diff_threshold: 6,
+                idle_after_unchanged: 2,
+            },
+        )
+        .expect("start stream");
+
+        let mut rx = stream.subscribe();
+        rx.wait_for(|opt| opt.is_some())
+            .await
+            .expect("png decoded frame");
+        let sf = stream.latest().expect("latest");
+        assert_eq!(sf.frame.width, 16);
+        assert_eq!(sf.frame.height, 16);
+        assert_eq!(sf.frame.format, PixelFormat::Rgb8);
+        stream.stop();
+    }
+}

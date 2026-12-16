@@ -32,5 +32,8 @@ windows = ["dep:axp-cu-windows"]
 native = ["linux", "macos", "windows"]
 all-backends = ["osworld", "linux", "macos", "windows"]
 
+[dev-dependencies]
+tokio = { workspace = true }
+
 [lints]
 workspace = true

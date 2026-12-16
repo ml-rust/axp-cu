@@ -46,6 +46,11 @@
 
 pub use axp_cu_core as core;
 pub use axp_cu_core::*;
+pub use axp_cu_core::{
+    PatchVerifyConfig, PatchVerifyResult, PermissionCheck, PermissionReport, PermissionState,
+    ScreenStream, ScreenStreamConfig, StreamFrame, TakeoverConfig, TakeoverEvent, TakeoverReason,
+    UserTakeoverMonitor, verify_patch,
+};
 
 #[cfg(feature = "reactive")]
 pub use axp_cu_reactive as reactive;

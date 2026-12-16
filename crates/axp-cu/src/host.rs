@@ -2,8 +2,8 @@
 
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuResult, CursorState, ExecResult,
-    InputInjector, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo,
-    WindowManager,
+    InputInjector, PermissionReport, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
+    WindowInfo, WindowManager,
 };
 
 #[cfg(all(target_os = "linux", feature = "linux"))]
@@ -74,6 +74,14 @@ impl ScreenCapture for HostBackend {
 
     fn active_window(&self) -> BoxFuture<'_, CuResult<Option<WindowInfo>>> {
         self.inner.active_window()
+    }
+
+    fn check_permissions(&self) -> BoxFuture<'_, CuResult<PermissionReport>> {
+        self.inner.check_permissions()
+    }
+
+    fn is_escape_pressed(&self) -> BoxFuture<'_, CuResult<Option<bool>>> {
+        self.inner.is_escape_pressed()
     }
 }
 
@@ -177,6 +185,14 @@ impl A11yReader for HostBackend {
     fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
         self.inner.read_a11y()
     }
+
+    fn a11y_invoke(&self, node_id: &str) -> BoxFuture<'_, CuResult<()>> {
+        self.inner.a11y_invoke(node_id)
+    }
+
+    fn a11y_set_value(&self, node_id: &str, text: &str) -> BoxFuture<'_, CuResult<()>> {
+        self.inner.a11y_set_value(node_id, text)
+    }
 }
 
 impl ShellExecutor for HostBackend {
@@ -238,5 +254,76 @@ mod tests {
         let _shell: &dyn ShellExecutor = &backend;
         let _wm: &dyn WindowManager = &backend;
         let _open: fn(&str) -> CuResult<()> = crate::open_target;
+    }
+
+    #[test]
+    fn crate_reexports_unit_1_apis() {
+        let _verify: fn(
+            &crate::RawFrame,
+            &crate::RawFrame,
+            u32,
+            u32,
+            crate::PatchVerifyConfig,
+        ) -> crate::CuResult<crate::PatchVerifyResult> = crate::verify_patch;
+        let _state = crate::PermissionState::Unknown;
+        let _check = crate::PermissionCheck::unknown("test");
+        let _report_type: Option<crate::PermissionReport> = None;
+        let _stream_cfg = crate::ScreenStreamConfig::default();
+        let _stream_frame: Option<crate::StreamFrame> = None;
+        let _stream_type: Option<crate::ScreenStream> = None;
+        let _reason = crate::TakeoverReason::DoubleEscape;
+        let _event: Option<crate::TakeoverEvent> = None;
+        let _takeover_cfg = crate::TakeoverConfig::default();
+        let _monitor_type: Option<crate::UserTakeoverMonitor> = None;
+    }
+
+    #[tokio::test]
+    async fn host_backend_check_permissions_and_escape_probe() {
+        let backend = HostBackend::new().expect("HostBackend::new");
+        let report = backend
+            .check_permissions()
+            .await
+            .expect("check_permissions must succeed");
+        assert_eq!(report.backend, backend.platform());
+        assert_eq!(report.host_os, std::env::consts::OS);
+        assert_eq!(
+            report.ready,
+            report.screen_capture.state == crate::PermissionState::Granted
+                && report.input_injection.state == crate::PermissionState::Granted
+        );
+        let _ = backend
+            .is_escape_pressed()
+            .await
+            .expect("is_escape_pressed should not fail");
+    }
+
+    #[tokio::test]
+    async fn host_backend_a11y_invoke_and_set_value_error_and_normalization() {
+        let backend = HostBackend::new().expect("HostBackend::new");
+        assert!(matches!(
+            backend.a11y_invoke("  a11y:   ").await,
+            Err(crate::CuError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            backend.a11y_set_value("deadbeef", "bad\0val").await,
+            Err(crate::CuError::InvalidInput(_))
+        ));
+
+        let invoke_res = backend.a11y_invoke("a11y:deadbeef").await;
+        let set_res = backend.a11y_set_value("a11y:deadbeef", "hello").await;
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                matches!(invoke_res, Err(crate::CuError::InvalidInput(msg)) if msg.contains("deadbeef") && !msg.contains("a11y:"))
+            );
+            assert!(
+                matches!(set_res, Err(crate::CuError::InvalidInput(msg)) if msg.contains("deadbeef") && !msg.contains("a11y:"))
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(matches!(invoke_res, Err(crate::CuError::Unsupported(_))));
+            assert!(matches!(set_res, Err(crate::CuError::Unsupported(_))));
+        }
     }
 }

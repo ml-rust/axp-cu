@@ -260,6 +260,20 @@ fn base_node_hash(node: &A11yNode) -> u32 {
     (hash ^ (hash >> 32)) as u32
 }
 
+/// Computes the deterministic 8-hex-digit base ID for `node`, matching the
+/// FNV-1a logic used by [`compact_a11y_snapshot`].
+#[must_use]
+pub fn stable_node_base_id(node: &A11yNode) -> String {
+    format!("{:08x}", base_node_hash(node))
+}
+
+/// Strips an optional `"a11y:"` prefix and surrounding whitespace from a node ID.
+#[must_use]
+pub fn normalize_a11y_node_id(node_id: &str) -> &str {
+    let trimmed = node_id.trim();
+    trimmed.strip_prefix("a11y:").unwrap_or(trimmed)
+}
+
 /// Filters and compacts a raw [`A11ySnapshot`] according to `filter`, assigning
 /// deterministic short stable IDs with `-2`, `-3`, ... collision disambiguation.
 #[must_use]
@@ -926,5 +940,29 @@ mod tests {
                 r#"n1 push_button_1 "C:\\Users\\" [0,0,10,10] v="a\\b \"c\" d""#,
             ]
         );
+    }
+
+    #[test]
+    fn stable_node_base_id_matches_compact_snapshot_and_normalize_strips_prefix() {
+        let node = A11yNode {
+            role: "push-button".to_string(),
+            name: "Submit".to_string(),
+            text: String::new(),
+            x: 100,
+            y: 200,
+            w: 80,
+            h: 32,
+        };
+        let raw = A11ySnapshot {
+            nodes: vec![node.clone()],
+            truncated: false,
+        };
+        let compact = compact_a11y_snapshot(&raw, A11yFilter::default());
+        assert_eq!(compact.nodes.len(), 1);
+        assert_eq!(stable_node_base_id(&node), compact.nodes[0].id);
+
+        assert_eq!(normalize_a11y_node_id("a11y:deadbeef"), "deadbeef");
+        assert_eq!(normalize_a11y_node_id("deadbeef-2"), "deadbeef-2");
+        assert_eq!(normalize_a11y_node_id("  a11y:deadbeef  "), "deadbeef");
     }
 }

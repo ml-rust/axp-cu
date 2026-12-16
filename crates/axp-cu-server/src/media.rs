@@ -321,6 +321,17 @@ impl<B> MediaCache<B> {
         frame.captured_gen >= self.invalidation_gen.load(Ordering::Acquire)
     }
 
+    /// Returns the sequence number of the latest cached frame if it is still
+    /// fresh for the current invalidation generation.
+    #[must_use]
+    pub fn latest_seq(&self) -> Option<u64> {
+        let target_gen = self.invalidation_gen.load(Ordering::Acquire);
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        (state.captured_gen >= target_gen)
+            .then(|| state.history.back().map(|frame| frame.seq))
+            .flatten()
+    }
+
     /// Returns `true` if the pixel region around logical `(x, y)` with radius `half_box`
     /// has changed since `frame_seq`, or if `frame_seq` is unavailable or `(x, y)`
     /// is out of bounds.

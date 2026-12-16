@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CuError, CuResult};
+use crate::types::{RawFrame, Rect};
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH_MIX_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -86,6 +87,182 @@ pub struct FrameDelta {
     pub changed_tiles: u32,
     /// Total number of tiles in the frame grid.
     pub total_tiles: u32,
+}
+
+/// Tuning parameters for [`verify_patch`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PatchVerifyConfig {
+    /// Half-width/half-height of the square patch centered at `(center_x, center_y)`.
+    pub radius_px: u32,
+    /// Maximum per-channel RGB absolute difference treated as unchanged noise.
+    pub channel_tolerance: u8,
+    /// Maximum fraction of sampled pixels allowed to exceed `channel_tolerance`
+    /// while still considering the patch `unchanged`.
+    pub max_changed_ratio: f32,
+}
+
+impl Default for PatchVerifyConfig {
+    fn default() -> Self {
+        Self {
+            radius_px: 24,
+            channel_tolerance: 12,
+            max_changed_ratio: 0.08,
+        }
+    }
+}
+
+/// Result of comparing a local patch between two [`RawFrame`] captures.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PatchVerifyResult {
+    /// `true` when `changed_ratio <= config.max_changed_ratio`.
+    pub unchanged: bool,
+    /// Mean per-channel RGB absolute difference across `sampled_pixels * 3`.
+    pub mean_abs_diff: f32,
+    /// Fraction of sampled pixels where any RGB channel differed by more than
+    /// `config.channel_tolerance`.
+    pub changed_ratio: f32,
+    /// Maximum per-channel RGB absolute difference observed within the patch.
+    pub max_delta: u8,
+    /// Number of pixels evaluated in `region`.
+    pub sampled_pixels: usize,
+    /// Clamped pixel rectangle evaluated by [`verify_patch`].
+    pub region: Rect,
+}
+
+#[inline]
+fn read_rgb_pixel(row: &[u8], pixel_offset: usize, format: PixelFormat) -> (u8, u8, u8) {
+    match format {
+        PixelFormat::Rgb8 => (
+            row[pixel_offset],
+            row[pixel_offset + 1],
+            row[pixel_offset + 2],
+        ),
+        PixelFormat::Rgba8 => (
+            row[pixel_offset],
+            row[pixel_offset + 1],
+            row[pixel_offset + 2],
+        ),
+        PixelFormat::Bgra8 => (
+            row[pixel_offset + 2],
+            row[pixel_offset + 1],
+            row[pixel_offset],
+        ),
+    }
+}
+
+/// Verifies whether a local square patch around `(center_x, center_y)` remained
+/// visually unchanged between `frame_a` and `frame_b`.
+///
+/// Supports mixed [`PixelFormat`] pairs without allocating an intermediate
+/// full-frame buffer and ignores the alpha channel.
+///
+/// # Errors
+///
+/// Returns [`CuError::InvalidInput`] if either frame fails buffer validation or
+/// if `(center_x, center_y)` lies outside `frame_a`'s dimensions.
+pub fn verify_patch(
+    frame_a: &RawFrame,
+    frame_b: &RawFrame,
+    center_x: u32,
+    center_y: u32,
+    config: PatchVerifyConfig,
+) -> CuResult<PatchVerifyResult> {
+    let (stride_a, _) = validate_raw_buffer(
+        &frame_a.bytes,
+        frame_a.width,
+        frame_a.height,
+        frame_a.format,
+    )?;
+    let (stride_b, _) = validate_raw_buffer(
+        &frame_b.bytes,
+        frame_b.width,
+        frame_b.height,
+        frame_b.format,
+    )?;
+
+    if center_x >= frame_a.width || center_y >= frame_a.height {
+        return Err(CuError::InvalidInput(format!(
+            "patch center ({center_x}, {center_y}) out of bounds for {}x{} frame",
+            frame_a.width, frame_a.height
+        )));
+    }
+
+    if frame_a.width != frame_b.width || frame_a.height != frame_b.height {
+        return Ok(PatchVerifyResult {
+            unchanged: false,
+            mean_abs_diff: 255.0,
+            changed_ratio: 1.0,
+            max_delta: 255,
+            sampled_pixels: 0,
+            region: Rect {
+                x: 0,
+                y: 0,
+                width: frame_a.width,
+                height: frame_a.height,
+            },
+        });
+    }
+
+    let x0 = center_x.saturating_sub(config.radius_px);
+    let y0 = center_y.saturating_sub(config.radius_px);
+    let x1 = center_x
+        .saturating_add(config.radius_px)
+        .min(frame_a.width - 1);
+    let y1 = center_y
+        .saturating_add(config.radius_px)
+        .min(frame_a.height - 1);
+
+    let region = Rect {
+        x: i32::try_from(x0).unwrap_or(i32::MAX),
+        y: i32::try_from(y0).unwrap_or(i32::MAX),
+        width: x1 - x0 + 1,
+        height: y1 - y0 + 1,
+    };
+
+    let bpp_a = frame_a.format.bytes_per_pixel();
+    let bpp_b = frame_b.format.bytes_per_pixel();
+    let mut total_abs_diff: u64 = 0;
+    let mut changed_pixels: usize = 0;
+    let mut sampled_pixels: usize = 0;
+    let mut max_delta: u8 = 0;
+
+    for y in y0..=y1 {
+        let row_a_start = (y as usize) * stride_a;
+        let row_b_start = (y as usize) * stride_b;
+        let row_a = &frame_a.bytes[row_a_start..row_a_start + stride_a];
+        let row_b = &frame_b.bytes[row_b_start..row_b_start + stride_b];
+
+        for x in x0..=x1 {
+            let off_a = (x as usize) * bpp_a;
+            let off_b = (x as usize) * bpp_b;
+            let (ra, ga, ba) = read_rgb_pixel(row_a, off_a, frame_a.format);
+            let (rb, gb, bb) = read_rgb_pixel(row_b, off_b, frame_b.format);
+
+            let dr = ra.abs_diff(rb);
+            let dg = ga.abs_diff(gb);
+            let db = ba.abs_diff(bb);
+            let px_max = dr.max(dg).max(db);
+            max_delta = max_delta.max(px_max);
+            total_abs_diff += u64::from(dr) + u64::from(dg) + u64::from(db);
+            if px_max > config.channel_tolerance {
+                changed_pixels += 1;
+            }
+            sampled_pixels += 1;
+        }
+    }
+
+    let mean_abs_diff = total_abs_diff as f32 / (sampled_pixels * 3) as f32;
+    let changed_ratio = changed_pixels as f32 / sampled_pixels as f32;
+    let unchanged = changed_ratio <= config.max_changed_ratio;
+
+    Ok(PatchVerifyResult {
+        unchanged,
+        mean_abs_diff,
+        changed_ratio,
+        max_delta,
+        sampled_pixels,
+        region,
+    })
 }
 
 #[inline]
@@ -517,6 +694,15 @@ impl LumaGrid {
     #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    /// Returns the maximum per-sample absolute luma difference between `self` and `other`.
+    #[must_use]
+    pub fn max_abs_diff(&self, other: &Self) -> u8 {
+        self.data
+            .iter()
+            .zip(other.data.iter())
+            .fold(0u8, |acc, (&a, &b)| acc.max(a.abs_diff(b)))
     }
 
     /// Returns the bounding [`DirtyRect`] in frame coordinates where `self` and
@@ -1007,5 +1193,133 @@ mod tests {
             assert_eq!(rgb_from_rgb, rgb_from_rgba);
             assert_eq!(hash_rgb, hash_rgba);
         }
+    }
+
+    fn make_raw_frame(width: u32, height: u32, format: PixelFormat, fill: [u8; 4]) -> RawFrame {
+        let bpp = format.bytes_per_pixel();
+        let mut bytes = Vec::with_capacity(width as usize * height as usize * bpp);
+        for _ in 0..(width as usize * height as usize) {
+            match format {
+                PixelFormat::Rgb8 => bytes.extend_from_slice(&[fill[0], fill[1], fill[2]]),
+                PixelFormat::Rgba8 => {
+                    bytes.extend_from_slice(&[fill[0], fill[1], fill[2], fill[3]])
+                }
+                PixelFormat::Bgra8 => {
+                    bytes.extend_from_slice(&[fill[2], fill[1], fill[0], fill[3]])
+                }
+            }
+        }
+        RawFrame {
+            width,
+            height,
+            format,
+            bytes,
+            display: None,
+        }
+    }
+
+    #[test]
+    fn verify_patch_handles_mixed_formats_and_ignores_alpha() {
+        let frame_a = make_raw_frame(64, 64, PixelFormat::Rgb8, [100, 120, 140, 255]);
+        let frame_b = make_raw_frame(64, 64, PixelFormat::Bgra8, [100, 120, 140, 10]);
+
+        let res = verify_patch(&frame_a, &frame_b, 32, 32, PatchVerifyConfig::default())
+            .expect("verify_patch mixed");
+        assert!(res.unchanged);
+        assert_eq!(res.max_delta, 0);
+        assert_eq!(res.mean_abs_diff, 0.0);
+        assert_eq!(res.changed_ratio, 0.0);
+        assert_eq!(res.sampled_pixels, 49 * 49);
+        assert_eq!(
+            res.region,
+            Rect {
+                x: 8,
+                y: 8,
+                width: 49,
+                height: 49,
+            }
+        );
+
+        let frame_c = make_raw_frame(64, 64, PixelFormat::Rgba8, [100, 120, 140, 0]);
+        let res2 = verify_patch(&frame_b, &frame_c, 0, 0, PatchVerifyConfig::default())
+            .expect("verify_patch corner clamp");
+        assert!(res2.unchanged);
+        assert_eq!(res2.sampled_pixels, 25 * 25);
+        assert_eq!(
+            res2.region,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 25,
+            }
+        );
+    }
+
+    #[test]
+    fn verify_patch_detects_local_change_and_rejects_bad_center_or_dims() {
+        let frame_a = make_raw_frame(32, 32, PixelFormat::Rgba8, [20, 20, 20, 255]);
+        let mut frame_b = make_raw_frame(32, 32, PixelFormat::Bgra8, [20, 20, 20, 255]);
+        // Mutate a 3x3 patch around (10, 10) in Bgra8 layout -> B=20, G=20, R=220, A=255
+        for y in 9..=11 {
+            for x in 9..=11 {
+                let idx = (y * 32 + x) * 4;
+                frame_b.bytes[idx] = 20;
+                frame_b.bytes[idx + 1] = 20;
+                frame_b.bytes[idx + 2] = 220;
+            }
+        }
+
+        let cfg = PatchVerifyConfig {
+            radius_px: 2,
+            channel_tolerance: 12,
+            max_changed_ratio: 0.08,
+        };
+        let changed = verify_patch(&frame_a, &frame_b, 10, 10, cfg).expect("changed patch");
+        assert!(!changed.unchanged);
+        assert_eq!(changed.sampled_pixels, 25);
+        assert_eq!(changed.max_delta, 200);
+        assert!((changed.changed_ratio - (9.0 / 25.0)).abs() < 1e-6);
+        let expected_mean = (9.0 * 200.0) / (25.0 * 3.0);
+        assert!((changed.mean_abs_diff - expected_mean).abs() < 1e-5);
+
+        // Far patch outside the mutated 3x3 remains unchanged
+        let far = verify_patch(&frame_a, &frame_b, 28, 28, cfg).expect("far patch");
+        assert!(far.unchanged);
+        assert_eq!(far.max_delta, 0);
+
+        // Dimension mismatch returns Ok with unchanged=false
+        let smaller = make_raw_frame(16, 16, PixelFormat::Rgb8, [20, 20, 20, 255]);
+        let mismatch = verify_patch(&frame_a, &smaller, 5, 5, cfg).expect("dim mismatch");
+        assert!(!mismatch.unchanged);
+        assert_eq!(mismatch.sampled_pixels, 0);
+        assert_eq!(mismatch.max_delta, 255);
+        assert_eq!(mismatch.changed_ratio, 1.0);
+        assert_eq!(
+            mismatch.region,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 32,
+            }
+        );
+
+        // Out-of-bounds center returns Err(InvalidInput)
+        assert!(matches!(
+            verify_patch(&frame_a, &frame_b, 32, 10, cfg),
+            Err(CuError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn luma_grid_max_abs_diff_reports_peak_delta() {
+        let a_buf = make_frame(256, 160, PixelFormat::Rgb8, 50);
+        let mut b_buf = a_buf.clone();
+        set_pixel(&mut b_buf, 256, PixelFormat::Rgb8, 10, 10, [70, 70, 70]);
+        let a = LumaGrid::from_raw(&a_buf, 256, 160, PixelFormat::Rgb8).expect("a");
+        let b = LumaGrid::from_raw(&b_buf, 256, 160, PixelFormat::Rgb8).expect("b");
+        assert_eq!(a.max_abs_diff(&a), 0);
+        assert_eq!(a.max_abs_diff(&b), 20);
     }
 }

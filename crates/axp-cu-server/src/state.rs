@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axp_core::StateProvider;
 use axp_cu_core::{
@@ -6,8 +6,8 @@ use axp_cu_core::{
     compute_a11y_delta, format_compact_lines, format_delta_lines,
 };
 use axp_cu_reactive::{
-    OcrEngine, SceneConfig, SceneInput, analyze_scene, candidates_from_a11y, candidates_from_ocr,
-    merge_candidates,
+    OcrEngine, SceneConfig, SceneInput, UiScene, analyze_scene, candidates_from_a11y,
+    candidates_from_ocr, merge_candidates,
 };
 use axp_proto::{StateEntry, StateSummary};
 use serde::Serialize;
@@ -251,7 +251,29 @@ enum OcrMode {
     Off,
 }
 
-fn parse_scene_uri(uri: &str) -> Option<(SceneFormat, OcrMode)> {
+#[derive(Serialize)]
+struct SceneStatePayload<'a> {
+    seq: u64,
+    #[serde(flatten)]
+    scene: &'a UiScene,
+}
+
+struct SceneCacheEntry {
+    scene_seq: u64,
+    frame_seq: Option<u64>,
+    a11y_seq: Option<u64>,
+    format: SceneFormat,
+    ocr_mode: OcrMode,
+    cached_value: serde_json::Value,
+}
+
+#[derive(Default)]
+struct SceneCacheState {
+    scene_seq: u64,
+    last: Option<SceneCacheEntry>,
+}
+
+fn parse_scene_uri(uri: &str) -> Option<(SceneFormat, OcrMode, Option<u64>)> {
     let (base, query) = match uri.split_once('?') {
         Some((b, q)) => (b, Some(q)),
         None => (uri, None),
@@ -260,13 +282,14 @@ fn parse_scene_uri(uri: &str) -> Option<(SceneFormat, OcrMode)> {
         return None;
     }
     let Some(q) = query else {
-        return Some((SceneFormat::Lines, OcrMode::Auto));
+        return Some((SceneFormat::Lines, OcrMode::Auto, None));
     };
     if q.is_empty() {
-        return Some((SceneFormat::Lines, OcrMode::Auto));
+        return Some((SceneFormat::Lines, OcrMode::Auto, None));
     }
     let mut format: Option<SceneFormat> = None;
     let mut ocr: Option<OcrMode> = None;
+    let mut since: Option<u64> = None;
     for pair in q.split('&') {
         let (key, val) = pair.split_once('=')?;
         match key {
@@ -291,13 +314,49 @@ fn parse_scene_uri(uri: &str) -> Option<(SceneFormat, OcrMode)> {
                     _ => return None,
                 });
             }
+            "since" => {
+                if since.is_some() || val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                since = Some(val.parse::<u64>().ok()?);
+            }
             _ => return None,
         }
     }
     Some((
         format.unwrap_or(SceneFormat::Lines),
         ocr.unwrap_or(OcrMode::Auto),
+        since,
     ))
+}
+
+fn run_sync_in_runtime<F, T>(fut: F) -> Option<T>
+where
+    F: Future<Output = T> + Send,
+    T: Send,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            Some(tokio::task::block_in_place(|| handle.block_on(fut)))
+        }
+        Ok(_) => std::thread::scope(|s| {
+            s.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .map(|rt| rt.block_on(fut))
+            })
+            .join()
+            .ok()
+            .flatten()
+        }),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .map(|rt| rt.block_on(fut)),
+    }
 }
 
 pub(crate) struct DesktopSceneProvider<B: A11yReader + ScreenCapture + Send + Sync + 'static> {
@@ -305,6 +364,7 @@ pub(crate) struct DesktopSceneProvider<B: A11yReader + ScreenCapture + Send + Sy
     media_cache: Arc<MediaCache<B>>,
     a11y_cache: Arc<A11yCache<B>>,
     ocr: Option<Arc<dyn OcrEngine>>,
+    scene_state: Mutex<SceneCacheState>,
 }
 
 impl<B: A11yReader + ScreenCapture + Send + Sync + 'static> DesktopSceneProvider<B> {
@@ -319,6 +379,7 @@ impl<B: A11yReader + ScreenCapture + Send + Sync + 'static> DesktopSceneProvider
             media_cache,
             a11y_cache,
             ocr,
+            scene_state: Mutex::new(SceneCacheState::default()),
         }
     }
 }
@@ -330,113 +391,116 @@ impl<B: A11yReader + ScreenCapture + Send + Sync + 'static> StateProvider
         if prefix.is_some_and(|p| !SCENE_URI.starts_with(p)) {
             return Vec::new();
         }
+        let revision = self
+            .scene_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scene_seq;
         vec![StateSummary {
             uri: SCENE_URI.to_string(),
             content_type: "application/json".to_string(),
-            revision: self.a11y_cache.latest_seq(),
+            revision,
         }]
     }
 
     fn read(&self, uri: &str) -> Option<StateEntry> {
-        let (format, ocr_mode) = parse_scene_uri(uri)?;
+        let (format, ocr_mode, since) = parse_scene_uri(uri)?;
+
+        {
+            let guard = self.scene_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.last.as_ref()
+                && cached.format == format
+                && cached.ocr_mode == ocr_mode
+                && let (Some(cur_f), Some(cur_a), Some(cached_f), Some(cached_a)) = (
+                    self.media_cache.latest_seq(),
+                    self.a11y_cache.latest_fresh_seq(),
+                    cached.frame_seq,
+                    cached.a11y_seq,
+                )
+                && cur_f == cached_f
+                && cur_a == cached_a
+            {
+                if since == Some(cached.scene_seq) {
+                    return Some(StateEntry {
+                        uri: uri.to_string(),
+                        content_type: "application/json".to_string(),
+                        revision: cached.scene_seq,
+                        value: json!({
+                            "seq": cached.scene_seq,
+                            "unchanged": true,
+                        }),
+                    });
+                }
+                return Some(StateEntry {
+                    uri: uri.to_string(),
+                    content_type: "application/json".to_string(),
+                    revision: cached.scene_seq,
+                    value: cached.cached_value.clone(),
+                });
+            }
+        }
 
         let backend = Arc::clone(&self.backend);
         let media_cache = Arc::clone(&self.media_cache);
         let a11y_cache = Arc::clone(&self.a11y_cache);
         let ocr = self.ocr.clone();
 
-        let (frame_res, a11y_res, active_window, cursor) =
-            match tokio::runtime::Handle::try_current() {
-                Ok(handle)
-                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
-                {
-                    tokio::task::block_in_place(|| {
-                        handle.block_on(async move {
-                            let (frame_res, a11y_res, active_window, cursor) = tokio::join!(
-                                media_cache.get_or_refresh(),
-                                a11y_cache.get_or_refresh(),
-                                backend.active_window(),
-                                backend.cursor_state(),
-                            );
-                            (
-                                frame_res,
-                                a11y_res,
-                                active_window.ok().flatten(),
-                                cursor.ok().flatten(),
-                            )
-                        })
-                    })
-                }
-                _ => {
-                    let handle_fut = async move {
-                        let (frame_res, a11y_res, active_window, cursor) = tokio::join!(
-                            media_cache.get_or_refresh(),
-                            a11y_cache.get_or_refresh(),
-                            backend.active_window(),
-                            backend.cursor_state(),
-                        );
-                        (
-                            frame_res,
-                            a11y_res,
-                            active_window.ok().flatten(),
-                            cursor.ok().flatten(),
-                        )
+        let (frame_seq, a11y_seq, raw_frame, active_window, cursor, candidates) =
+            run_sync_in_runtime(async move {
+                let (frame_res, a11y_res, active_window, cursor) = tokio::join!(
+                    media_cache.get_or_refresh(),
+                    a11y_cache.get_or_refresh(),
+                    backend.active_window(),
+                    backend.cursor_state(),
+                );
+                let frame_seq = frame_res.as_ref().ok().map(|f| f.seq);
+                let a11y_seq = a11y_res.as_ref().ok().map(|a| a.seq);
+                let active_window = active_window.ok().flatten();
+                let cursor = cursor.ok().flatten();
+
+                let raw_frame = frame_res.ok().map(|f| RawFrame {
+                    width: f.width,
+                    height: f.height,
+                    format: PixelFormat::Rgb8,
+                    bytes: (*f.rgb).clone(),
+                    display: f.display,
+                });
+                let display = raw_frame.as_ref().and_then(|f| f.display.as_ref());
+
+                let a11y_cands = a11y_res
+                    .as_ref()
+                    .map(|a| candidates_from_a11y(a.compact.as_ref(), display))
+                    .unwrap_or_default();
+
+                let should_ocr = ocr.is_some()
+                    && raw_frame.is_some()
+                    && match ocr_mode {
+                        OcrMode::On => true,
+                        OcrMode::Off => false,
+                        OcrMode::Auto => a11y_cands.len() < 3,
                     };
-                    std::thread::spawn(move || {
-                        tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .map(|rt| rt.block_on(handle_fut))
-                    })
-                    .join()
-                    .ok()
-                    .and_then(Result::ok)?
-                }
-            };
 
-        let raw_frame = frame_res.ok().map(|f| RawFrame {
-            width: f.width,
-            height: f.height,
-            format: PixelFormat::Rgb8,
-            bytes: (*f.rgb).clone(),
-            display: f.display,
-        });
-        let display = raw_frame.as_ref().and_then(|f| f.display.as_ref());
+                let candidates = if should_ocr {
+                    if let (Some(ocr_engine), Some(rf)) = (ocr, raw_frame.as_ref()) {
+                        let boxes = ocr_engine.extract_boxes(rf).await.ok().unwrap_or_default();
+                        let ocr_cands = candidates_from_ocr(&boxes, display);
+                        merge_candidates(a11y_cands, ocr_cands, 0.5)
+                    } else {
+                        a11y_cands
+                    }
+                } else {
+                    a11y_cands
+                };
 
-        let a11y_cands = a11y_res
-            .as_ref()
-            .map(|a| candidates_from_a11y(a.compact.as_ref(), display))
-            .unwrap_or_default();
-
-        let should_ocr = ocr.is_some()
-            && raw_frame.is_some()
-            && match ocr_mode {
-                OcrMode::On => true,
-                OcrMode::Off => false,
-                OcrMode::Auto => a11y_cands.len() < 3,
-            };
-
-        let candidates = if should_ocr {
-            if let (Some(ocr_engine), Some(rf)) = (ocr, raw_frame.clone()) {
-                let boxes = std::thread::spawn(move || {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .ok()
-                        .and_then(|rt| rt.block_on(ocr_engine.extract_boxes(&rf)).ok())
-                })
-                .join()
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-                let ocr_cands = candidates_from_ocr(&boxes, display);
-                merge_candidates(a11y_cands, ocr_cands, 0.5)
-            } else {
-                a11y_cands
-            }
-        } else {
-            a11y_cands
-        };
+                (
+                    frame_seq,
+                    a11y_seq,
+                    raw_frame,
+                    active_window,
+                    cursor,
+                    candidates,
+                )
+            })?;
 
         let scene = analyze_scene(
             &SceneInput {
@@ -449,11 +513,18 @@ impl<B: A11yReader + ScreenCapture + Send + Sync + 'static> StateProvider
             &SceneConfig::default(),
         );
 
+        let mut guard = self.scene_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.scene_seq = guard.scene_seq.saturating_add(1);
+        let scene_seq = guard.scene_seq;
+
         let value = match format {
-            SceneFormat::Json => {
-                serde_json::to_value(&scene).unwrap_or_else(|e| json!({ "error": e.to_string() }))
-            }
+            SceneFormat::Json => serde_json::to_value(SceneStatePayload {
+                seq: scene_seq,
+                scene: &scene,
+            })
+            .unwrap_or_else(|e| json!({ "seq": scene_seq, "error": e.to_string() })),
             SceneFormat::Lines => json!({
+                "seq": scene_seq,
                 "format": "lines",
                 "text": scene.to_compact_lines(12),
                 "has_modal": scene.modal_detected,
@@ -462,10 +533,19 @@ impl<B: A11yReader + ScreenCapture + Send + Sync + 'static> StateProvider
             }),
         };
 
+        guard.last = Some(SceneCacheEntry {
+            scene_seq,
+            frame_seq,
+            a11y_seq,
+            format,
+            ocr_mode,
+            cached_value: value.clone(),
+        });
+
         Some(StateEntry {
             uri: uri.to_string(),
             content_type: "application/json".to_string(),
-            revision: self.a11y_cache.latest_seq(),
+            revision: scene_seq,
             value,
         })
     }
@@ -861,11 +941,13 @@ mod tests {
         let provider = DesktopSceneProvider::new(backend, media_cache, a11y_cache, Some(ocr));
 
         let lines_entry = provider.read("desktop://scene").expect("lines");
+        assert_eq!(lines_entry.value["seq"], 1);
         assert_eq!(lines_entry.value["format"], "lines");
         assert_eq!(lines_entry.value["has_modal"], true);
         assert_eq!(lines_entry.value["candidates"], 1);
 
         let json_entry = provider.read("desktop://scene?format=json").expect("json");
+        assert_eq!(json_entry.value["seq"], 2);
         assert_eq!(json_entry.value["modal_detected"], true);
         assert_eq!(
             json_entry.value["candidates"].as_array().map(Vec::len),
@@ -873,7 +955,235 @@ mod tests {
         );
 
         let ocr_off_entry = provider.read("desktop://scene?ocr=off").expect("ocr=off");
+        assert_eq!(ocr_off_entry.value["seq"], 3);
         assert_eq!(ocr_off_entry.value["candidates"], 0);
+    }
+
+    struct CountingSceneBackend {
+        frame: Mutex<RawFrame>,
+        a11y: Mutex<A11ySnapshot>,
+        raw_calls: AtomicUsize,
+        a11y_calls: AtomicUsize,
+        active_window_calls: AtomicUsize,
+        cursor_calls: AtomicUsize,
+    }
+
+    impl CountingSceneBackend {
+        fn new(frame: RawFrame, a11y: A11ySnapshot) -> Self {
+            Self {
+                frame: Mutex::new(frame),
+                a11y: Mutex::new(a11y),
+                raw_calls: AtomicUsize::new(0),
+                a11y_calls: AtomicUsize::new(0),
+                active_window_calls: AtomicUsize::new(0),
+                cursor_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl ScreenCapture for CountingSceneBackend {
+        fn capture_screen(
+            &self,
+        ) -> axp_cu_core::BoxFuture<'_, axp_cu_core::CuResult<axp_cu_core::Screenshot>> {
+            Box::pin(async { unreachable!("capture_raw is supported") })
+        }
+
+        fn capture_raw(
+            &self,
+        ) -> axp_cu_core::BoxFuture<'_, axp_cu_core::CuResult<Option<RawFrame>>> {
+            self.raw_calls.fetch_add(1, Ordering::SeqCst);
+            let frame = self.frame.lock().expect("frame lock").clone();
+            Box::pin(async move { Ok(Some(frame)) })
+        }
+
+        fn cursor_state(
+            &self,
+        ) -> axp_cu_core::BoxFuture<'_, axp_cu_core::CuResult<Option<axp_cu_core::CursorState>>>
+        {
+            self.cursor_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(None) })
+        }
+
+        fn active_window(
+            &self,
+        ) -> axp_cu_core::BoxFuture<'_, axp_cu_core::CuResult<Option<axp_cu_core::WindowInfo>>>
+        {
+            self.active_window_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(Some(axp_cu_core::WindowInfo {
+                    window_id: None,
+                    title: "Counting App".to_string(),
+                    app_name: Some("test".to_string()),
+                    pid: None,
+                    bounds: Some(axp_cu_core::Rect {
+                        x: 0,
+                        y: 0,
+                        width: 320,
+                        height: 180,
+                    }),
+                    focused: true,
+                    coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
+                }))
+            })
+        }
+    }
+
+    impl A11yReader for CountingSceneBackend {
+        fn read_a11y(&self) -> axp_cu_core::BoxFuture<'_, axp_cu_core::CuResult<A11ySnapshot>> {
+            self.a11y_calls.fetch_add(1, Ordering::SeqCst);
+            let a11y = self.a11y.lock().expect("a11y lock").clone();
+            Box::pin(async move { Ok(a11y) })
+        }
+    }
+
+    struct CountingOcrEngine {
+        boxes: Vec<axp_cu_reactive::OcrBox>,
+        calls: AtomicUsize,
+    }
+
+    impl OcrEngine for CountingOcrEngine {
+        fn extract_boxes<'a>(
+            &'a self,
+            _frame: &'a RawFrame,
+        ) -> axp_cu_reactive::BoxFuture<
+            'a,
+            Result<Vec<axp_cu_reactive::OcrBox>, axp_cu_reactive::GroundingError>,
+        > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let boxes = self.boxes.clone();
+            Box::pin(async move { Ok(boxes) })
+        }
+    }
+
+    #[test]
+    fn desktop_scene_since_short_circuits_and_invalidation_busts_cache() {
+        let backend = Arc::new(CountingSceneBackend::new(
+            make_modal_frame(320, 180),
+            A11ySnapshot {
+                nodes: vec![],
+                truncated: false,
+            },
+        ));
+        let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let ocr = Arc::new(CountingOcrEngine {
+            boxes: vec![axp_cu_reactive::OcrBox {
+                text: "Continue".to_string(),
+                bbox: axp_cu_reactive::BoundingBox {
+                    x: 120.0,
+                    y: 100.0,
+                    width: 60.0,
+                    height: 24.0,
+                },
+                confidence: 0.95,
+            }],
+            calls: AtomicUsize::new(0),
+        });
+
+        let provider = DesktopSceneProvider::new(
+            Arc::clone(&backend),
+            Arc::clone(&media_cache),
+            Arc::clone(&a11y_cache),
+            Some(ocr.clone()),
+        );
+
+        // 1. Initial read warms caches and sets seq = 1.
+        let first = provider
+            .read("desktop://scene?format=lines&ocr=auto")
+            .expect("initial scene");
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.value["seq"], 1);
+        assert_eq!(first.value["format"], "lines");
+        assert_eq!(backend.raw_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.a11y_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.active_window_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.cursor_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 1);
+
+        // 2. ?since=1 while caches are fresh short-circuits without calling backend or OCR.
+        let unchanged = provider
+            .read("desktop://scene?format=lines&ocr=auto&since=1")
+            .expect("unchanged short-circuit");
+        assert_eq!(unchanged.revision, 1);
+        assert_eq!(
+            unchanged.value,
+            serde_json::json!({ "seq": 1, "unchanged": true })
+        );
+        assert_eq!(backend.raw_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.a11y_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.active_window_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.cursor_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 1);
+
+        // 3. Invalidating MediaCache busts the scene cache even if since=1.
+        media_cache.invalidate_and_prefetch();
+        let after_media_inv = provider
+            .read("desktop://scene?format=lines&ocr=auto&since=1")
+            .expect("recomputed after media invalidation");
+        assert_eq!(after_media_inv.revision, 2);
+        assert_eq!(after_media_inv.value["seq"], 2);
+        assert!(after_media_inv.value.get("unchanged").is_none());
+        assert_eq!(backend.raw_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.active_window_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.cursor_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 2);
+
+        // 4. ?since=2 now short-circuits again.
+        let unchanged2 = provider
+            .read("desktop://scene?since=2")
+            .expect("unchanged at seq=2");
+        assert_eq!(
+            unchanged2.value,
+            serde_json::json!({ "seq": 2, "unchanged": true })
+        );
+        assert_eq!(backend.active_window_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 2);
+
+        // 5. Invalidating A11yCache also busts the scene cache and bumps seq monotonically.
+        *backend.a11y.lock().expect("a11y lock") = A11ySnapshot {
+            nodes: vec![node("push-button", "OK", "", 100, 100)],
+            truncated: false,
+        };
+        a11y_cache.invalidate_and_prefetch();
+        let after_a11y_inv = provider
+            .read("desktop://scene?since=2")
+            .expect("recomputed after a11y invalidation");
+        assert_eq!(after_a11y_inv.revision, 3);
+        assert_eq!(after_a11y_inv.value["seq"], 3);
+        assert!(after_a11y_inv.value.get("unchanged").is_none());
+
+        // 6. Malformed since query params are rejected.
+        assert!(provider.read("desktop://scene?since=abc").is_none());
+        assert!(provider.read("desktop://scene?since=").is_none());
+        assert!(provider.read("desktop://scene?since=1&since=2").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn desktop_scene_reuses_multi_thread_tokio_runtime() {
+        let backend = Arc::new(CountingSceneBackend::new(
+            make_modal_frame(320, 180),
+            A11ySnapshot {
+                nodes: vec![],
+                truncated: false,
+            },
+        ));
+        let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let provider = DesktopSceneProvider::new(backend, media_cache, a11y_cache, None);
+
+        let entry = provider
+            .read("desktop://scene?format=json")
+            .expect("scene in multi_thread runtime");
+        assert_eq!(entry.value["seq"], 1);
+        assert_eq!(entry.value["modal_detected"], true);
+
+        let unchanged = provider
+            .read("desktop://scene?format=json&since=1")
+            .expect("unchanged in multi_thread runtime");
+        assert_eq!(
+            unchanged.value,
+            serde_json::json!({ "seq": 1, "unchanged": true })
+        );
     }
 
     #[test]

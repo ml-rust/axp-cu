@@ -1,7 +1,7 @@
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
-    ExecResult, InputInjector, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
-    WindowInfo, WindowManager,
+    ExecResult, InputInjector, PermissionReport, RawFrame, ScreenCapture, Screenshot,
+    ShellExecutor, TypeMode, WindowInfo, WindowManager,
 };
 use axp_cu_linux::LinuxBackend;
 use axp_cu_macos::MacOsBackend;
@@ -97,6 +97,24 @@ impl ScreenCapture for CuBackend {
             Self::Linux(b) => b.active_window(),
             Self::MacOs(b) => b.active_window(),
             Self::Windows(b) => b.active_window(),
+        }
+    }
+
+    fn check_permissions(&self) -> BoxFuture<'_, CuResult<PermissionReport>> {
+        match self {
+            Self::OsWorld(b) => b.check_permissions(),
+            Self::Linux(b) => b.check_permissions(),
+            Self::MacOs(b) => b.check_permissions(),
+            Self::Windows(b) => b.check_permissions(),
+        }
+    }
+
+    fn is_escape_pressed(&self) -> BoxFuture<'_, CuResult<Option<bool>>> {
+        match self {
+            Self::OsWorld(b) => b.is_escape_pressed(),
+            Self::Linux(b) => b.is_escape_pressed(),
+            Self::MacOs(b) => b.is_escape_pressed(),
+            Self::Windows(b) => b.is_escape_pressed(),
         }
     }
 }
@@ -280,6 +298,24 @@ impl A11yReader for CuBackend {
             Self::Linux(b) => b.read_a11y(),
             Self::MacOs(b) => b.read_a11y(),
             Self::Windows(b) => b.read_a11y(),
+        }
+    }
+
+    fn a11y_invoke(&self, node_id: &str) -> BoxFuture<'_, CuResult<()>> {
+        match self {
+            Self::OsWorld(b) => b.a11y_invoke(node_id),
+            Self::Linux(b) => b.a11y_invoke(node_id),
+            Self::MacOs(b) => b.a11y_invoke(node_id),
+            Self::Windows(b) => b.a11y_invoke(node_id),
+        }
+    }
+
+    fn a11y_set_value(&self, node_id: &str, text: &str) -> BoxFuture<'_, CuResult<()>> {
+        match self {
+            Self::OsWorld(b) => b.a11y_set_value(node_id, text),
+            Self::Linux(b) => b.a11y_set_value(node_id, text),
+            Self::MacOs(b) => b.a11y_set_value(node_id, text),
+            Self::Windows(b) => b.a11y_set_value(node_id, text),
         }
     }
 }

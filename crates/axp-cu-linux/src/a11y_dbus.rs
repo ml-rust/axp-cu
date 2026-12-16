@@ -3,9 +3,10 @@
 //! Pure role, state, bounds, and pruning helpers compile on all targets so unit
 //! tests run everywhere; the `zbus` D-Bus transport is gated on `target_os = "linux"`.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
-use axp_cu_core::{A11yNode, A11ySnapshot};
+use axp_cu_core::{A11yNode, A11ySnapshot, is_interactive_role, stable_node_base_id};
 
 use crate::a11y::{DEFAULT_MAX_A11Y_BYTES, DEFAULT_MAX_A11Y_NODES};
 
@@ -265,6 +266,49 @@ pub fn build_atspi_node(
     })
 }
 
+/// Builds a lookup table mapping normalized compact node IDs (`<8-hex>` or `<8-hex>-2`, ...)
+/// to AT-SPI2 `(bus_name, object_path)` pairs, matching [`axp_cu_core::compact_a11y_snapshot`].
+#[must_use]
+pub fn build_node_ref_map(
+    entries: &[(A11yNode, String, String)],
+) -> HashMap<String, (String, String)> {
+    let mut map = HashMap::with_capacity(entries.len());
+    let mut interactive_counts: HashMap<String, usize> = HashMap::new();
+    let mut other_counts: HashMap<String, usize> = HashMap::new();
+
+    for (node, bus_name, object_path) in entries {
+        if !is_valid_atspi_ref(bus_name, object_path) {
+            continue;
+        }
+        if node.name.trim().is_empty() && node.text.trim().is_empty() {
+            continue;
+        }
+        let base = stable_node_base_id(node);
+        if is_interactive_role(&node.role) {
+            let count = interactive_counts.entry(base.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+            let id = if *count == 1 {
+                base
+            } else {
+                format!("{base}-{count}")
+            };
+            map.insert(id, (bus_name.clone(), object_path.clone()));
+        } else {
+            let count = other_counts.entry(base.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+            let id = if *count == 1 {
+                base
+            } else {
+                format!("{base}-{count}")
+            };
+            map.entry(id)
+                .or_insert_with(|| (bus_name.clone(), object_path.clone()));
+        }
+    }
+
+    map
+}
+
 /// Bounded accumulator for building a pruned [`A11ySnapshot`].
 #[derive(Debug)]
 pub struct SnapshotBuilder {
@@ -504,10 +548,154 @@ mod linux_dbus {
             .unwrap_or_default()
     }
 
+    pub async fn check_atspi_reachable() -> Result<String, String> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let source = if let Some(env_addr) = std::env::var("AT_SPI_BUS_ADDRESS")
+            .ok()
+            .and_then(|s| sanitize_bus_address(&s))
+        {
+            let builder = Builder::address(env_addr.as_str())
+                .map_err(|e| format!("invalid AT_SPI_BUS_ADDRESS: {e}"))?
+                .method_timeout(DBUS_CALL_TIMEOUT);
+            let _conn = tokio::time::timeout_at(deadline, builder.build())
+                .await
+                .map_err(|_| "AT-SPI2 D-Bus connect timed out".to_string())?
+                .map_err(|e| format!("AT-SPI2 D-Bus connect failed: {e}"))?;
+            "AT_SPI_BUS_ADDRESS"
+        } else {
+            let session = tokio::time::timeout_at(deadline, Connection::session())
+                .await
+                .map_err(|_| "D-Bus session connect timed out".to_string())?
+                .map_err(|e| format!("D-Bus session connect failed: {e}"))?;
+
+            let reply = tokio::time::timeout_at(
+                deadline,
+                session.call_method(
+                    Some("org.a11y.Bus"),
+                    "/org/a11y/bus",
+                    Some("org.a11y.Bus"),
+                    "GetAddress",
+                    &(),
+                ),
+            )
+            .await
+            .map_err(|_| "org.a11y.Bus.GetAddress timed out".to_string())?
+            .map_err(|e| format!("org.a11y.Bus.GetAddress failed: {e}"))?;
+
+            let raw_addr: String = reply
+                .body()
+                .deserialize()
+                .map_err(|e| format!("invalid AT-SPI bus address reply: {e}"))?;
+
+            let addr = sanitize_bus_address(&raw_addr)
+                .ok_or_else(|| "org.a11y.Bus.GetAddress returned empty address".to_string())?;
+            let builder = Builder::address(addr.as_str())
+                .map_err(|e| format!("invalid AT-SPI D-Bus address: {e}"))?
+                .method_timeout(DBUS_CALL_TIMEOUT);
+            let _conn = tokio::time::timeout_at(deadline, builder.build())
+                .await
+                .map_err(|_| "AT-SPI2 D-Bus connect timed out".to_string())?
+                .map_err(|e| format!("AT-SPI2 D-Bus connect failed: {e}"))?;
+            "org.a11y.Bus"
+        };
+
+        Ok(format!("AT-SPI2 D-Bus reachable via {source}"))
+    }
+
+    pub async fn invoke_atspi_action(bus_name: &str, object_path: &str) -> CuResult<()> {
+        if !is_valid_atspi_ref(bus_name, object_path) {
+            return Err(CuError::InvalidInput(format!(
+                "invalid AT-SPI2 object reference ({bus_name:?}, {object_path:?})"
+            )));
+        }
+        let deadline = tokio::time::Instant::now() + DBUS_TOTAL_TIMEOUT;
+        let conn = connect_atspi_bus(deadline).await?;
+        let call_deadline = remaining_call_deadline(deadline)
+            .ok_or_else(|| CuError::Backend("AT-SPI2 DoAction deadline expired".to_string()))?;
+
+        let reply = tokio::time::timeout_at(
+            call_deadline,
+            conn.call_method(
+                Some(bus_name),
+                object_path,
+                Some("org.a11y.atspi.Action"),
+                "DoAction",
+                &0i32,
+            ),
+        )
+        .await
+        .map_err(|_| CuError::Backend("AT-SPI2 Action.DoAction timed out".to_string()))?
+        .map_err(|e| CuError::Backend(format!("AT-SPI2 Action.DoAction failed: {e}")))?;
+
+        let ok: bool = reply
+            .body()
+            .deserialize()
+            .map_err(|e| CuError::Protocol(format!("invalid AT-SPI2 DoAction reply: {e}")))?;
+        if !ok {
+            return Err(CuError::Backend(format!(
+                "AT-SPI2 Action.DoAction(0) returned false for {bus_name}:{object_path}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn set_atspi_text_contents(
+        bus_name: &str,
+        object_path: &str,
+        text: &str,
+    ) -> CuResult<()> {
+        if !is_valid_atspi_ref(bus_name, object_path) {
+            return Err(CuError::InvalidInput(format!(
+                "invalid AT-SPI2 object reference ({bus_name:?}, {object_path:?})"
+            )));
+        }
+        let deadline = tokio::time::Instant::now() + DBUS_TOTAL_TIMEOUT;
+        let conn = connect_atspi_bus(deadline).await?;
+        let call_deadline = remaining_call_deadline(deadline).ok_or_else(|| {
+            CuError::Backend("AT-SPI2 SetTextContents deadline expired".to_string())
+        })?;
+
+        let reply = tokio::time::timeout_at(
+            call_deadline,
+            conn.call_method(
+                Some(bus_name),
+                object_path,
+                Some("org.a11y.atspi.EditableText"),
+                "SetTextContents",
+                &text,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            CuError::Backend("AT-SPI2 EditableText.SetTextContents timed out".to_string())
+        })?
+        .map_err(|e| {
+            CuError::Backend(format!("AT-SPI2 EditableText.SetTextContents failed: {e}"))
+        })?;
+
+        let ok: bool = reply.body().deserialize().map_err(|e| {
+            CuError::Protocol(format!("invalid AT-SPI2 SetTextContents reply: {e}"))
+        })?;
+        if !ok {
+            return Err(CuError::Backend(format!(
+                "AT-SPI2 EditableText.SetTextContents returned false for {bus_name}:{object_path}"
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn read_a11y_dbus_with_limits(
         max_nodes: usize,
         max_bytes: usize,
     ) -> CuResult<A11ySnapshot> {
+        let (snapshot, _) = read_a11y_dbus_with_refs(max_nodes, max_bytes).await?;
+        Ok(snapshot)
+    }
+
+    pub async fn read_a11y_dbus_with_refs(
+        max_nodes: usize,
+        max_bytes: usize,
+    ) -> CuResult<(A11ySnapshot, HashMap<String, (String, String)>)> {
         let deadline = tokio::time::Instant::now() + DBUS_TOTAL_TIMEOUT;
         let conn = connect_atspi_bus(deadline).await?;
 
@@ -568,6 +756,7 @@ mod linux_dbus {
         }
 
         let mut builder = SnapshotBuilder::new(max_nodes, max_bytes);
+        let mut tracked_refs: Vec<(axp_cu_core::A11yNode, String, String)> = Vec::new();
         let mut visited: usize = 0;
         let mut app_visited: HashMap<String, usize> = HashMap::new();
 
@@ -654,10 +843,11 @@ mod linux_dbus {
                         text = fetch_value_text(&conn, &dest, &path, deadline).await;
                     }
 
-                    if let Some(node) = build_atspi_node(&role, &name, &text, bounds)
-                        && !builder.push(node)
-                    {
-                        break;
+                    if let Some(node) = build_atspi_node(&role, &name, &text, bounds) {
+                        if !builder.push(node.clone()) {
+                            break;
+                        }
+                        tracked_refs.push((node, dest.clone(), path.clone()));
                     }
                 }
             }
@@ -693,7 +883,9 @@ mod linux_dbus {
             }
         }
 
-        Ok(builder.finish())
+        let snapshot = builder.finish();
+        let ref_map = super::build_node_ref_map(&tracked_refs);
+        Ok((snapshot, ref_map))
     }
 }
 
@@ -701,6 +893,34 @@ mod linux_dbus {
 #[cfg(target_os = "linux")]
 pub async fn read_a11y_dbus() -> axp_cu_core::CuResult<A11ySnapshot> {
     linux_dbus::read_a11y_dbus_with_limits(DEFAULT_MAX_A11Y_NODES, DEFAULT_MAX_A11Y_BYTES).await
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn read_a11y_dbus_with_node_refs()
+-> axp_cu_core::CuResult<(A11ySnapshot, HashMap<String, (String, String)>)> {
+    linux_dbus::read_a11y_dbus_with_refs(DEFAULT_MAX_A11Y_NODES, DEFAULT_MAX_A11Y_BYTES).await
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn check_atspi_reachable() -> Result<String, String> {
+    linux_dbus::check_atspi_reachable().await
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn invoke_atspi_action(
+    bus_name: &str,
+    object_path: &str,
+) -> axp_cu_core::CuResult<()> {
+    linux_dbus::invoke_atspi_action(bus_name, object_path).await
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn set_atspi_text_contents(
+    bus_name: &str,
+    object_path: &str,
+    text: &str,
+) -> axp_cu_core::CuResult<()> {
+    linux_dbus::set_atspi_text_contents(bus_name, object_path, text).await
 }
 
 /// Reads the live AT-SPI2 accessibility tree over D-Bus (unavailable off Linux).
@@ -873,5 +1093,71 @@ mod tests {
 
         let focused_words = [1u32 << ATSPI_STATE_FOCUSED];
         assert!(has_atspi_state(&focused_words, ATSPI_STATE_FOCUSED));
+    }
+
+    #[test]
+    fn build_node_ref_map_matches_compact_a11y_snapshot_and_collisions() {
+        let n1 = build_atspi_node("push-button", "OK", "", (10, 20, 60, 24)).unwrap();
+        let n2 = build_atspi_node("push-button", "OK", "", (12, 22, 60, 24)).unwrap();
+        let n3 = build_atspi_node("label", "Status", "", (10, 80, 120, 20)).unwrap();
+        let n4 = build_atspi_node("entry", "Search", "abc", (20, 100, 200, 28)).unwrap();
+
+        let entries = vec![
+            (
+                n1.clone(),
+                ":1.10".to_string(),
+                "/org/a11y/atspi/accessible/1".to_string(),
+            ),
+            (
+                n2.clone(),
+                ":1.10".to_string(),
+                "/org/a11y/atspi/accessible/2".to_string(),
+            ),
+            (
+                n3.clone(),
+                ":1.10".to_string(),
+                "/org/a11y/atspi/accessible/3".to_string(),
+            ),
+            (
+                n4.clone(),
+                ":1.11".to_string(),
+                "/org/a11y/atspi/accessible/4".to_string(),
+            ),
+            (
+                n1.clone(),
+                "".to_string(),
+                "/org/a11y/atspi/null".to_string(),
+            ),
+        ];
+
+        let map = build_node_ref_map(&entries);
+        let snap = A11ySnapshot {
+            nodes: vec![n1, n2, n3, n4],
+            truncated: false,
+        };
+        let compact = axp_cu_core::compact_a11y_snapshot(&snap, axp_cu_core::A11yFilter::default());
+        assert_eq!(compact.nodes.len(), 3);
+        assert_eq!(
+            map.get(&compact.nodes[0].id),
+            Some(&(
+                ":1.10".to_string(),
+                "/org/a11y/atspi/accessible/1".to_string()
+            ))
+        );
+        assert_eq!(
+            map.get(&compact.nodes[1].id),
+            Some(&(
+                ":1.10".to_string(),
+                "/org/a11y/atspi/accessible/2".to_string()
+            ))
+        );
+        assert!(compact.nodes[1].id.ends_with("-2"));
+        assert_eq!(
+            map.get(&compact.nodes[2].id),
+            Some(&(
+                ":1.11".to_string(),
+                "/org/a11y/atspi/accessible/4".to_string()
+            ))
+        );
     }
 }
