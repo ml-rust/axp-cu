@@ -17,6 +17,7 @@
 pub mod a11y_delta;
 pub mod coherence;
 pub mod coords;
+pub mod crop;
 pub mod error;
 pub mod frame_delta;
 pub mod launcher;
@@ -39,6 +40,9 @@ pub use coherence::{
     known_app_family, recommend_sync_strategy,
 };
 pub use coords::map_window_norm_to_input;
+pub use crop::{
+    CropError, CropFormat, CropRequest, CropResult, GUTTER_PX, crop_frame, render_echo_crop,
+};
 pub use error::{CuError, CuResult};
 pub use frame_delta::{
     DEFAULT_LUMA_THRESHOLD, DirtyRect, FrameDelta, FrameDeltaConfig, LUMA_GRID_HEIGHT,

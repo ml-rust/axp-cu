@@ -16,6 +16,8 @@
 //!   automation.
 //! - `windows`: Enables [`windows`] (`axp-cu-windows`) for native Windows
 //!   desktop automation.
+//! - `native` *(default)*: Enables `linux`, `macos`, and `windows` and exposes
+//!   [`HostBackend`] for zero-boilerplate native desktop automation.
 //! - `all-backends`: Enables `osworld`, `linux`, `macos`, and `windows`.
 //!
 //! # Quick Example
@@ -50,3 +52,17 @@ pub use axp_cu_macos as macos;
 
 #[cfg(feature = "windows")]
 pub use axp_cu_windows as windows;
+
+#[cfg(any(
+    all(target_os = "linux", feature = "linux"),
+    all(target_os = "macos", feature = "macos"),
+    all(target_os = "windows", feature = "windows"),
+))]
+pub mod host;
+
+#[cfg(any(
+    all(target_os = "linux", feature = "linux"),
+    all(target_os = "macos", feature = "macos"),
+    all(target_os = "windows", feature = "windows"),
+))]
+pub use host::HostBackend;

@@ -20,7 +20,7 @@ axp-cu-macos = { workspace = true, optional = true }
 axp-cu-windows = { workspace = true, optional = true }
 
 [features]
-default = ["reactive", "osworld"]
+default = ["reactive", "osworld", "native"]
 reactive = ["dep:axp-cu-reactive"]
 reactive-remote = ["reactive", "axp-cu-reactive/remote"]
 reactive-onnx = ["reactive", "axp-cu-reactive/onnx"]
@@ -28,6 +28,7 @@ osworld = ["dep:axp-cu-osworld"]
 linux = ["dep:axp-cu-linux"]
 macos = ["dep:axp-cu-macos"]
 windows = ["dep:axp-cu-windows"]
+native = ["linux", "macos", "windows"]
 all-backends = ["osworld", "linux", "macos", "windows"]
 
 [lints]
