@@ -1,9 +1,9 @@
 //! Platform-agnostic host desktop backend selector.
 
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuResult, CursorState, ExecResult,
-    InputInjector, PermissionReport, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
-    WindowInfo, WindowManager,
+    A11yEvent, A11yEventSubscription, A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard,
+    CuResult, CursorState, ExecResult, InputInjector, MonitorInfo, PermissionReport, RawFrame,
+    ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
 };
 
 #[cfg(all(target_os = "linux", feature = "linux"))]
@@ -89,6 +89,21 @@ impl ScreenCapture for HostBackend {
         tx: tokio::sync::mpsc::Sender<axp_cu_core::PhysicalInputEvent>,
     ) -> CuResult<Option<axp_cu_core::PhysicalInputSubscription>> {
         self.inner.subscribe_physical_input(tx)
+    }
+
+    fn list_monitors(&self) -> BoxFuture<'_, CuResult<Vec<MonitorInfo>>> {
+        self.inner.list_monitors()
+    }
+
+    fn capture_monitor<'a>(&'a self, monitor_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        self.inner.capture_monitor(monitor_id)
+    }
+
+    fn capture_monitor_raw<'a>(
+        &'a self,
+        monitor_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        self.inner.capture_monitor_raw(monitor_id)
     }
 }
 
@@ -203,6 +218,13 @@ impl A11yReader for HostBackend {
 
     fn a11y_set_value(&self, node_id: &str, text: &str) -> BoxFuture<'_, CuResult<()>> {
         self.inner.a11y_set_value(node_id, text)
+    }
+
+    fn subscribe_a11y_events(
+        &self,
+        tx: tokio::sync::mpsc::Sender<A11yEvent>,
+    ) -> CuResult<Option<A11yEventSubscription>> {
+        self.inner.subscribe_a11y_events(tx)
     }
 }
 

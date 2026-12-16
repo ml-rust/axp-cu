@@ -15,6 +15,7 @@
 //! - [`error`]: [`CuError`] and [`CuResult`].
 
 pub mod a11y_delta;
+pub mod a11y_events;
 pub mod coherence;
 pub mod coords;
 pub mod crop;
@@ -37,6 +38,7 @@ pub use a11y_delta::{
     compute_a11y_delta, format_compact_lines, format_delta_lines, hash_a11y_snapshot,
     is_interactive_role, normalize_a11y_node_id, stable_node_base_id,
 };
+pub use a11y_events::{A11yEvent, A11yEventKind, A11yEventSubscription};
 pub use coherence::{
     CoherenceVerification, CompletionStage, DEFAULT_POSTCONDITION_POLL_MS,
     DEFAULT_POSTCONDITION_TIMEOUT_MS, MAX_POSTCONDITION_OUTPUT_BYTES, MAX_POSTCONDITION_POLL_MS,
@@ -72,8 +74,8 @@ pub use traits::{
 };
 pub use types::{
     A11yNode, A11ySnapshot, ClickButton, CoordSpace, CursorShape, CursorState, DisplayGeometry,
-    ExecResult, HeldInput, InputCoordSpace, InputState, RawFrame, Rect, Screenshot, StaleMode,
-    TypeMode, VisualDiff, WindowInfo, match_window, parse_image_dimensions,
+    ExecResult, HeldInput, InputCoordSpace, InputState, MonitorInfo, RawFrame, Rect, Screenshot,
+    StaleMode, TypeMode, VisualDiff, WindowInfo, match_window, parse_image_dimensions,
 };
 pub use verify::{
     PostActionCheck, PreActionSnapshot, ProbeTarget, VerifyOutcome, capture_pre_action,

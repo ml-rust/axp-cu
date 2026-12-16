@@ -28,7 +28,7 @@ const MAX_SETTLE_MS: u64 = 2_000;
 const DEFAULT_MAX_WAIT_MS: u64 = 400;
 const MAX_WAIT_MS: u64 = 5_000;
 const MAX_HOVER_MS: u64 = 500;
-const CORE_CAPABILITIES: [&str; 22] = [
+const CORE_CAPABILITIES: [&str; 23] = [
     "ui_click",
     "ui_mouse_move",
     "ui_mouse_move_rel",
@@ -49,6 +49,7 @@ const CORE_CAPABILITIES: [&str; 22] = [
     "screen_capture",
     "screen_observe",
     "screen_crop",
+    "screen_monitors",
     "resource_inspect_state",
     "resource_coherent_exec",
 ];
@@ -2120,6 +2121,26 @@ where
 
     {
         let b = Arc::clone(&backend);
+        builder = builder.capability(
+            "screen_monitors",
+            "Lists connected monitors with IDs, names, primary flag, and physical/logical DisplayGeometry.",
+            "screen_monitors() -> { monitors: MonitorInfo[] }",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+            move |_args, _ctx| {
+                let b = Arc::clone(&b);
+                Box::pin(async move {
+                    let monitors = b.list_monitors().await.map_err(map_cu_err)?;
+                    InProcessOutput::json(&json!({ "monitors": monitors }))
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         builder = builder.capability(
             "screen_observe",
@@ -2566,6 +2587,7 @@ mod tests {
                 "resource_inspect_state",
                 "screen_capture",
                 "screen_crop",
+                "screen_monitors",
                 "screen_observe",
                 "shell_exec",
                 "ui_a11y_invoke",

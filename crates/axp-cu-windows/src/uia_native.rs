@@ -115,6 +115,26 @@ mod imp {
     const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
     const MAX_NATIVE_NODES: usize = 256;
 
+    struct FocusHandler {
+        tx: tokio::sync::mpsc::Sender<axp_cu_core::A11yEvent>,
+    }
+
+    impl uiautomation::events::CustomFocusChangedEventHandler for FocusHandler {
+        fn handle(&self, _sender: &UIElement) -> uiautomation::Result<()> {
+            let timestamp_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let _ = self.tx.try_send(axp_cu_core::A11yEvent {
+                kind: axp_cu_core::A11yEventKind::FocusChanged,
+                timestamp_ms,
+                app_name: None,
+                detail: None,
+            });
+            Ok(())
+        }
+    }
+
     enum UiaRequest {
         ReadTree {
             max_nodes: usize,
@@ -128,6 +148,13 @@ mod imp {
             node_id: String,
             text: String,
             reply: mpsc::SyncSender<CuResult<()>>,
+        },
+        SubscribeFocus {
+            tx: tokio::sync::mpsc::Sender<axp_cu_core::A11yEvent>,
+            reply: mpsc::SyncSender<CuResult<u64>>,
+        },
+        UnsubscribeFocus {
+            id: u64,
         },
     }
 
@@ -205,6 +232,41 @@ mod imp {
             .map_err(|err| CuError::Backend(format!("UIA spawn_blocking failed: {err}")))?
         }
 
+        pub fn subscribe_focus(
+            &self,
+            tx: tokio::sync::mpsc::Sender<axp_cu_core::A11yEvent>,
+        ) -> CuResult<Option<axp_cu_core::A11yEventSubscription>> {
+            let Some(worker_tx) = self.tx.clone() else {
+                return Ok(None);
+            };
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            worker_tx
+                .send(UiaRequest::SubscribeFocus {
+                    tx,
+                    reply: reply_tx,
+                })
+                .map_err(|_| CuError::Backend("UIA worker channel closed".to_string()))?;
+
+            let id = match reply_rx.recv_timeout(WORKER_TIMEOUT) {
+                Ok(Ok(id)) => id,
+                Ok(Err(err)) => return Err(err),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(CuError::Backend(
+                        "native UIA subscribe_focus timed out".to_string(),
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(CuError::Backend("UIA worker disconnected".to_string()));
+                }
+            };
+
+            Ok(Some(axp_cu_core::A11yEventSubscription::new(Box::new(
+                move || {
+                    let _ = worker_tx.try_send(UiaRequest::UnsubscribeFocus { id });
+                },
+            ))))
+        }
+
         pub async fn set_value(&self, node_id: String, text: String) -> CuResult<()> {
             let Some(tx) = self.tx.clone() else {
                 return Err(CuError::Backend(
@@ -246,12 +308,19 @@ mod imp {
                     UiaRequest::Invoke { reply, .. } | UiaRequest::SetValue { reply, .. } => {
                         let _ = reply.send(Err(err));
                     }
+                    UiaRequest::SubscribeFocus { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    UiaRequest::UnsubscribeFocus { .. } => {}
                 }
             }
             return;
         };
 
         let mut elements: HashMap<String, UIElement> = HashMap::new();
+        let mut focus_handlers: HashMap<u64, uiautomation::events::UIFocusChangedEventHandler> =
+            HashMap::new();
+        let mut next_focus_id: u64 = 1;
 
         while let Ok(req) = rx.recv() {
             match req {
@@ -270,6 +339,28 @@ mod imp {
                 } => {
                     let res = set_value_native(&elements, &node_id, &text);
                     let _ = reply.send(res);
+                }
+                UiaRequest::SubscribeFocus { tx, reply } => {
+                    let handler =
+                        uiautomation::events::UIFocusChangedEventHandler::from(FocusHandler { tx });
+                    match automation.add_focus_changed_event_handler(None, &handler) {
+                        Ok(()) => {
+                            let id = next_focus_id;
+                            next_focus_id = next_focus_id.wrapping_add(1);
+                            focus_handlers.insert(id, handler);
+                            let _ = reply.send(Ok(id));
+                        }
+                        Err(err) => {
+                            let _ = reply.send(Err(CuError::Backend(format!(
+                                "UIA add_focus_changed_event_handler failed: {err}"
+                            ))));
+                        }
+                    }
+                }
+                UiaRequest::UnsubscribeFocus { id } => {
+                    if let Some(handler) = focus_handlers.remove(&id) {
+                        let _ = automation.remove_focus_changed_event_handler(&handler);
+                    }
                 }
             }
         }
@@ -496,6 +587,13 @@ mod imp {
             Err(CuError::Unsupported(
                 "native Windows UIA is only available on Windows".to_string(),
             ))
+        }
+
+        pub fn subscribe_focus(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<axp_cu_core::A11yEvent>,
+        ) -> CuResult<Option<axp_cu_core::A11yEventSubscription>> {
+            Ok(None)
         }
     }
 }

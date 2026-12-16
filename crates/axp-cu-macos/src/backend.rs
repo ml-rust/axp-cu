@@ -3,12 +3,42 @@ use std::time::Duration;
 
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
-    ExecResult, InputInjector, InputState, PermissionCheck, PermissionReport, RawFrame,
-    ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
-    normalize_a11y_node_id,
+    DisplayGeometry, ExecResult, InputCoordSpace, InputInjector, InputState, MonitorInfo,
+    PermissionCheck, PermissionReport, RawFrame, ScreenCapture, Screenshot, ShellExecutor,
+    TypeMode, WindowInfo, WindowManager, normalize_a11y_node_id,
 };
 
 use crate::{a11y, capture, input, shell};
+
+/// Converts macOS `xcap::Monitor` logical-point geometry and scale factor into [`DisplayGeometry`].
+#[must_use]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn monitor_geometry_macos(
+    x_pt: i32,
+    y_pt: i32,
+    w_pt: u32,
+    h_pt: u32,
+    scale: f32,
+) -> DisplayGeometry {
+    let scale_factor = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let s = f64::from(scale_factor);
+    DisplayGeometry {
+        origin_x: x_pt,
+        origin_y: y_pt,
+        width_pt: w_pt,
+        height_pt: h_pt,
+        scale_factor,
+        physical_origin_x: (f64::from(x_pt) * s).round() as i32,
+        physical_origin_y: (f64::from(y_pt) * s).round() as i32,
+        physical_width: (f64::from(w_pt) * s).round() as u32,
+        physical_height: (f64::from(h_pt) * s).round() as u32,
+        input_space: InputCoordSpace::LogicalPoints,
+    }
+}
 
 /// Native macOS computer-use backend (`screencapture`, JXA CoreGraphics, AXUIElement, `sh`).
 #[derive(Debug, Clone)]
@@ -510,6 +540,74 @@ impl ScreenCapture for MacOsBackend {
                 }
             }
             Ok(None)
+        })
+    }
+
+    fn list_monitors(&self) -> BoxFuture<'_, CuResult<Vec<MonitorInfo>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                tokio::task::spawn_blocking(crate::native::list_monitors)
+                    .await
+                    .map_err(|err| {
+                        CuError::Backend(format!("list_monitors task panicked: {err}"))
+                    })?
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Ok(Vec::new())
+            }
+        })
+    }
+
+    fn capture_monitor<'a>(&'a self, monitor_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                let id = monitor_id.to_string();
+                let raw =
+                    tokio::task::spawn_blocking(move || crate::native::capture_monitor_raw(&id))
+                        .await
+                        .map_err(|err| {
+                            CuError::Backend(format!("capture_monitor task panicked: {err}"))
+                        })??;
+                tokio::task::spawn_blocking(move || capture::encode_raw_frame_png(&raw))
+                    .await
+                    .map_err(|err| {
+                        CuError::Backend(format!("encode_raw_frame_png task panicked: {err}"))
+                    })?
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = monitor_id;
+                Err(CuError::Unsupported(
+                    "capture_monitor is only supported on macOS".to_string(),
+                ))
+            }
+        })
+    }
+
+    fn capture_monitor_raw<'a>(
+        &'a self,
+        monitor_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                let id = monitor_id.to_string();
+                let raw =
+                    tokio::task::spawn_blocking(move || crate::native::capture_monitor_raw(&id))
+                        .await
+                        .map_err(|err| {
+                            CuError::Backend(format!("capture_monitor_raw task panicked: {err}"))
+                        })??;
+                Ok(Some(raw))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = monitor_id;
+                Ok(None)
+            }
         })
     }
 
@@ -1237,5 +1335,20 @@ mod tests {
             backend.a11y_set_value("deadbeef", "bad\0").await,
             Err(CuError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn macos_monitor_geometry_scales_logical_to_physical() {
+        let geom = monitor_geometry_macos(-1440, 0, 1440, 900, 2.0);
+        assert_eq!(geom.width_pt, 1440);
+        assert_eq!(geom.height_pt, 900);
+        assert_eq!(geom.physical_width, 2880);
+        assert_eq!(geom.physical_height, 1800);
+        assert_eq!(geom.origin_x, -1440);
+        assert_eq!(geom.origin_y, 0);
+        assert_eq!(geom.physical_origin_x, -2880);
+        assert_eq!(geom.physical_origin_y, 0);
+        assert_eq!(geom.scale_factor, 2.0);
+        assert_eq!(geom.input_space, InputCoordSpace::LogicalPoints);
     }
 }

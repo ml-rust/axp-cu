@@ -2,10 +2,10 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, ExecResult,
-    InputCoordSpace, InputInjector, InputState, PermissionCheck, PermissionReport, PermissionState,
-    Rect, ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
-    match_window,
+    A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult,
+    DisplayGeometry, ExecResult, InputCoordSpace, InputInjector, InputState, MonitorInfo,
+    PermissionCheck, PermissionReport, PermissionState, RawFrame, Rect, ScreenCapture, Screenshot,
+    ShellExecutor, TypeMode, WindowInfo, WindowManager, match_window,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -441,6 +441,58 @@ impl ScreenCapture for OsWorldBackend {
                 width: dims.map(|d| d.0),
                 height: dims.map(|d| d.1),
             })
+        })
+    }
+
+    fn list_monitors(&self) -> BoxFuture<'_, CuResult<Vec<MonitorInfo>>> {
+        Box::pin(async move {
+            let shot = self.capture_screen().await?;
+            let width = shot.width.unwrap_or(0);
+            let height = shot.height.unwrap_or(0);
+            Ok(vec![MonitorInfo {
+                id: "primary".to_string(),
+                name: "OSWorld Primary".to_string(),
+                is_primary: true,
+                geometry: DisplayGeometry {
+                    origin_x: 0,
+                    origin_y: 0,
+                    width_pt: width,
+                    height_pt: height,
+                    scale_factor: 1.0,
+                    physical_origin_x: 0,
+                    physical_origin_y: 0,
+                    physical_width: width,
+                    physical_height: height,
+                    input_space: InputCoordSpace::LogicalPoints,
+                },
+            }])
+        })
+    }
+
+    fn capture_monitor<'a>(&'a self, monitor_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        Box::pin(async move {
+            if monitor_id == "primary" {
+                self.capture_screen().await
+            } else {
+                Err(CuError::InvalidInput(format!(
+                    "unknown monitor id: {monitor_id}"
+                )))
+            }
+        })
+    }
+
+    fn capture_monitor_raw<'a>(
+        &'a self,
+        monitor_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        Box::pin(async move {
+            if monitor_id == "primary" {
+                Ok(None)
+            } else {
+                Err(CuError::InvalidInput(format!(
+                    "unknown monitor id: {monitor_id}"
+                )))
+            }
         })
     }
 
@@ -1305,5 +1357,22 @@ mod tests {
         assert_eq!(live_report.input_injection.state, PermissionState::Granted);
         assert!(live_report.ready);
         let _ = srv_handle.join();
+    }
+
+    #[tokio::test]
+    async fn osworld_monitor_unknown_id_returns_invalid_input() {
+        let backend = OsWorldBackend::new("http://127.0.0.1:5000").expect("valid vm url");
+        assert!(matches!(
+            backend.capture_monitor("monitor-1").await,
+            Err(CuError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            backend.capture_monitor_raw("monitor-1").await,
+            Err(CuError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            backend.capture_monitor_raw("primary").await,
+            Ok(None)
+        ));
     }
 }

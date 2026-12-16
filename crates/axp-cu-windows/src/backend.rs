@@ -3,14 +3,44 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
-    ExecResult, InputInjector, InputState, PermissionCheck, PermissionReport, RawFrame,
-    ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
-    normalize_a11y_node_id,
+    A11yEvent, A11yEventSubscription, A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard,
+    CuError, CuResult, CursorState, DisplayGeometry, ExecResult, InputCoordSpace, InputInjector,
+    InputState, MonitorInfo, PermissionCheck, PermissionReport, RawFrame, ScreenCapture,
+    Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager, normalize_a11y_node_id,
 };
 
 use crate::uia_native::UiaWorker;
 use crate::{a11y, capture, input, shell};
+
+/// Converts Windows `xcap::Monitor` physical-pixel geometry and scale factor into [`DisplayGeometry`].
+#[must_use]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn monitor_geometry_windows(
+    x_px: i32,
+    y_px: i32,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+) -> DisplayGeometry {
+    let scale_factor = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let s = f64::from(scale_factor);
+    DisplayGeometry {
+        origin_x: (f64::from(x_px) / s).round() as i32,
+        origin_y: (f64::from(y_px) / s).round() as i32,
+        width_pt: (f64::from(w_px) / s).round() as u32,
+        height_pt: (f64::from(h_px) / s).round() as u32,
+        scale_factor,
+        physical_origin_x: x_px,
+        physical_origin_y: y_px,
+        physical_width: w_px,
+        physical_height: h_px,
+        input_space: InputCoordSpace::PhysicalPixels,
+    }
+}
 
 /// Native Windows desktop backend using PowerShell, Win32 input APIs, and UI Automation.
 #[derive(Clone)]
@@ -307,6 +337,74 @@ impl ScreenCapture for WindowsBackend {
                 }
             }
             Ok(None)
+        })
+    }
+
+    fn list_monitors(&self) -> BoxFuture<'_, CuResult<Vec<MonitorInfo>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "windows")]
+            {
+                tokio::task::spawn_blocking(crate::native::list_monitors)
+                    .await
+                    .map_err(|err| {
+                        CuError::Backend(format!("list_monitors task panicked: {err}"))
+                    })?
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Ok(Vec::new())
+            }
+        })
+    }
+
+    fn capture_monitor<'a>(&'a self, monitor_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        Box::pin(async move {
+            #[cfg(target_os = "windows")]
+            {
+                let id = monitor_id.to_string();
+                let raw =
+                    tokio::task::spawn_blocking(move || crate::native::capture_monitor_raw(&id))
+                        .await
+                        .map_err(|err| {
+                            CuError::Backend(format!("capture_monitor task panicked: {err}"))
+                        })??;
+                tokio::task::spawn_blocking(move || capture::encode_raw_frame_png(&raw))
+                    .await
+                    .map_err(|err| {
+                        CuError::Backend(format!("encode_raw_frame_png task panicked: {err}"))
+                    })?
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = monitor_id;
+                Err(CuError::Unsupported(
+                    "capture_monitor is only supported on Windows".to_string(),
+                ))
+            }
+        })
+    }
+
+    fn capture_monitor_raw<'a>(
+        &'a self,
+        monitor_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "windows")]
+            {
+                let id = monitor_id.to_string();
+                let raw =
+                    tokio::task::spawn_blocking(move || crate::native::capture_monitor_raw(&id))
+                        .await
+                        .map_err(|err| {
+                            CuError::Backend(format!("capture_monitor_raw task panicked: {err}"))
+                        })??;
+                Ok(Some(raw))
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = monitor_id;
+                Ok(None)
+            }
         })
     }
 
@@ -810,6 +908,13 @@ impl A11yReader for WindowsBackend {
             uia.set_value(normalized, text).await
         })
     }
+
+    fn subscribe_a11y_events(
+        &self,
+        tx: tokio::sync::mpsc::Sender<A11yEvent>,
+    ) -> CuResult<Option<A11yEventSubscription>> {
+        self.uia.subscribe_focus(tx)
+    }
 }
 
 impl ShellExecutor for WindowsBackend {
@@ -1082,5 +1187,20 @@ mod tests {
             backend.a11y_set_value("deadbeef", "bad\0").await,
             Err(CuError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn windows_monitor_geometry_scales_physical_to_logical() {
+        let geom = monitor_geometry_windows(-3840, 0, 3840, 2160, 1.5);
+        assert_eq!(geom.physical_width, 3840);
+        assert_eq!(geom.physical_height, 2160);
+        assert_eq!(geom.width_pt, 2560);
+        assert_eq!(geom.height_pt, 1440);
+        assert_eq!(geom.physical_origin_x, -3840);
+        assert_eq!(geom.physical_origin_y, 0);
+        assert_eq!(geom.origin_x, -2560);
+        assert_eq!(geom.origin_y, 0);
+        assert_eq!(geom.scale_factor, 1.5);
+        assert_eq!(geom.input_space, InputCoordSpace::PhysicalPixels);
     }
 }

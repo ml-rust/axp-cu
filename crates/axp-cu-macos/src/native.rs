@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use axp_cu_core::{
     ClickButton, CuError, CuResult, CursorState, DisplayGeometry, ExecResult, InputCoordSpace,
-    InputState, PixelFormat, RawFrame, Rect, WindowInfo,
+    InputState, MonitorInfo, PixelFormat, RawFrame, Rect, WindowInfo,
 };
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
@@ -206,6 +206,94 @@ pub(crate) fn capture_raw() -> CuResult<RawFrame> {
                 physical_height: height,
                 input_space: InputCoordSpace::LogicalPoints,
             })
+        }
+        _ => None,
+    };
+
+    Ok(RawFrame {
+        width,
+        height,
+        format: PixelFormat::Rgba8,
+        bytes: img.into_raw(),
+        display,
+    })
+}
+
+/// Lists all macOS displays via `xcap::Monitor::all()`.
+pub(crate) fn list_monitors() -> CuResult<Vec<MonitorInfo>> {
+    let monitors = cached_monitors()?;
+    let mut out = Vec::with_capacity(monitors.len());
+    for m in monitors {
+        let id = m
+            .id()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.id failed: {err}")))?;
+        let name = m
+            .name()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.name failed: {err}")))?;
+        let is_primary = m
+            .is_primary()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.is_primary failed: {err}")))?;
+        let x = m
+            .x()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.x failed: {err}")))?;
+        let y = m
+            .y()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.y failed: {err}")))?;
+        let w = m
+            .width()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.width failed: {err}")))?;
+        let h = m
+            .height()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.height failed: {err}")))?;
+        let scale = m
+            .scale_factor()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.scale_factor failed: {err}")))?;
+        out.push(MonitorInfo {
+            id: format!("monitor-{id}"),
+            name,
+            is_primary,
+            geometry: crate::backend::monitor_geometry_macos(x, y, w, h, scale),
+        });
+    }
+    Ok(out)
+}
+
+/// Captures a specific macOS monitor by ID (`"monitor-<id>"` or `"primary"`) into [`RawFrame`].
+pub(crate) fn capture_monitor_raw(monitor_id: &str) -> CuResult<RawFrame> {
+    let monitors = cached_monitors()?;
+    let monitor = if monitor_id == "primary" {
+        monitors
+            .iter()
+            .find(|m| m.is_primary().unwrap_or(false))
+            .or_else(|| monitors.first())
+    } else {
+        monitors.iter().find(|m| {
+            m.id()
+                .ok()
+                .is_some_and(|id| format!("monitor-{id}") == monitor_id)
+        })
+    }
+    .ok_or_else(|| CuError::InvalidInput(format!("unknown monitor id: {monitor_id}")))?;
+
+    let img = monitor.capture_image().map_err(|err| {
+        invalidate_monitor_cache();
+        CuError::Backend(format!("xcap capture_image failed: {err}"))
+    })?;
+    let width = img.width();
+    let height = img.height();
+
+    let display = match (
+        monitor.x(),
+        monitor.y(),
+        monitor.width(),
+        monitor.height(),
+        monitor.scale_factor(),
+    ) {
+        (Ok(x), Ok(y), Ok(w), Ok(h), Ok(scale)) => {
+            let mut geom = crate::backend::monitor_geometry_macos(x, y, w, h, scale);
+            geom.physical_width = width;
+            geom.physical_height = height;
+            Some(geom)
         }
         _ => None,
     };

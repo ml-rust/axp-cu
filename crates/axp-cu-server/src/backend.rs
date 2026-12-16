@@ -1,6 +1,7 @@
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
-    ExecResult, InputInjector, PermissionReport, RawFrame, ScreenCapture, Screenshot,
+    A11yEvent, A11yEventSubscription, A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard,
+    CuError, CuResult, CursorState, ExecResult, InputInjector, MonitorInfo, PermissionReport,
+    PhysicalInputEvent, PhysicalInputSubscription, RawFrame, ScreenCapture, Screenshot,
     ShellExecutor, TypeMode, WindowInfo, WindowManager,
 };
 use axp_cu_linux::LinuxBackend;
@@ -115,6 +116,48 @@ impl ScreenCapture for CuBackend {
             Self::Linux(b) => b.is_escape_pressed(),
             Self::MacOs(b) => b.is_escape_pressed(),
             Self::Windows(b) => b.is_escape_pressed(),
+        }
+    }
+
+    fn list_monitors(&self) -> BoxFuture<'_, CuResult<Vec<MonitorInfo>>> {
+        match self {
+            Self::OsWorld(b) => b.list_monitors(),
+            Self::Linux(b) => b.list_monitors(),
+            Self::MacOs(b) => b.list_monitors(),
+            Self::Windows(b) => b.list_monitors(),
+        }
+    }
+
+    fn capture_monitor<'a>(&'a self, monitor_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        match self {
+            Self::OsWorld(b) => b.capture_monitor(monitor_id),
+            Self::Linux(b) => b.capture_monitor(monitor_id),
+            Self::MacOs(b) => b.capture_monitor(monitor_id),
+            Self::Windows(b) => b.capture_monitor(monitor_id),
+        }
+    }
+
+    fn capture_monitor_raw<'a>(
+        &'a self,
+        monitor_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        match self {
+            Self::OsWorld(b) => b.capture_monitor_raw(monitor_id),
+            Self::Linux(b) => b.capture_monitor_raw(monitor_id),
+            Self::MacOs(b) => b.capture_monitor_raw(monitor_id),
+            Self::Windows(b) => b.capture_monitor_raw(monitor_id),
+        }
+    }
+
+    fn subscribe_physical_input(
+        &self,
+        tx: tokio::sync::mpsc::Sender<PhysicalInputEvent>,
+    ) -> CuResult<Option<PhysicalInputSubscription>> {
+        match self {
+            Self::OsWorld(b) => b.subscribe_physical_input(tx),
+            Self::Linux(b) => b.subscribe_physical_input(tx),
+            Self::MacOs(b) => b.subscribe_physical_input(tx),
+            Self::Windows(b) => b.subscribe_physical_input(tx),
         }
     }
 }
@@ -316,6 +359,18 @@ impl A11yReader for CuBackend {
             Self::Linux(b) => b.a11y_set_value(node_id, text),
             Self::MacOs(b) => b.a11y_set_value(node_id, text),
             Self::Windows(b) => b.a11y_set_value(node_id, text),
+        }
+    }
+
+    fn subscribe_a11y_events(
+        &self,
+        tx: tokio::sync::mpsc::Sender<A11yEvent>,
+    ) -> CuResult<Option<A11yEventSubscription>> {
+        match self {
+            Self::OsWorld(b) => b.subscribe_a11y_events(tx),
+            Self::Linux(b) => b.subscribe_a11y_events(tx),
+            Self::MacOs(b) => b.subscribe_a11y_events(tx),
+            Self::Windows(b) => b.subscribe_a11y_events(tx),
         }
     }
 }

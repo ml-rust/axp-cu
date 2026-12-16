@@ -19,7 +19,8 @@ use crate::media::MediaCache;
 const A11Y_URI: &str = "desktop://a11y";
 const A11Y_COMPACT_URI: &str = "desktop://a11y/compact";
 const A11Y_DELTA_URI: &str = "desktop://a11y/delta";
-const LISTED_URIS: [&str; 3] = [A11Y_URI, A11Y_COMPACT_URI, A11Y_DELTA_URI];
+pub const MONITORS_URI: &str = "desktop://monitors";
+const LISTED_URIS: [&str; 4] = [A11Y_URI, A11Y_COMPACT_URI, A11Y_DELTA_URI, MONITORS_URI];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum A11yFormat {
@@ -105,15 +106,25 @@ fn parse_a11y_uri(uri: &str) -> Option<A11yRoute> {
 pub(crate) struct DesktopA11yProvider<B: A11yReader + Send + Sync + 'static> {
     cache: Arc<A11yCache<B>>,
     scene: Option<Arc<dyn StateProvider>>,
+    monitors_backend: Option<Arc<dyn ScreenCapture>>,
 }
 
 impl<B: A11yReader + Send + Sync + 'static> DesktopA11yProvider<B> {
     pub(crate) fn new(cache: Arc<A11yCache<B>>) -> Self {
-        Self { cache, scene: None }
+        Self {
+            cache,
+            scene: None,
+            monitors_backend: None,
+        }
     }
 
     pub(crate) fn with_scene(mut self, scene: Arc<dyn StateProvider>) -> Self {
         self.scene = Some(scene);
+        self
+    }
+
+    pub fn with_monitors(mut self, backend: Arc<dyn ScreenCapture>) -> Self {
+        self.monitors_backend = Some(backend);
         self
     }
 }
@@ -135,6 +146,59 @@ impl<B: A11yReader + Send + Sync + 'static> StateProvider for DesktopA11yProvide
     fn read(&self, uri: &str) -> Option<StateEntry> {
         if uri == SCENE_URI || uri.starts_with("desktop://scene?") {
             return self.scene.as_ref()?.read(uri);
+        }
+        if uri == MONITORS_URI {
+            let Some(backend) = self.monitors_backend.as_ref().map(Arc::clone) else {
+                return Some(StateEntry {
+                    uri: uri.to_string(),
+                    content_type: "application/json".to_string(),
+                    revision: 0,
+                    value: json!({
+                        "error": "monitors backend not configured",
+                        "monitors": []
+                    }),
+                });
+            };
+            let fut = async move { backend.list_monitors().await };
+            let res = match tokio::runtime::Handle::try_current() {
+                Ok(handle)
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                {
+                    tokio::task::block_in_place(|| handle.block_on(fut))
+                }
+                Ok(_) => std::thread::spawn(move || {
+                    match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt.block_on(fut),
+                        Err(err) => Err(CuError::Backend(err.to_string())),
+                    }
+                })
+                .join()
+                .unwrap_or_else(|_| {
+                    Err(CuError::Backend(
+                        "monitors reader thread panicked".to_string(),
+                    ))
+                }),
+                Err(_) => match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(fut),
+                    Err(err) => Err(CuError::Backend(err.to_string())),
+                },
+            };
+            let value = match res {
+                Ok(monitors) => json!({ "monitors": monitors }),
+                Err(err) => json!({ "error": err.to_string(), "monitors": [] }),
+            };
+            return Some(StateEntry {
+                uri: uri.to_string(),
+                content_type: "application/json".to_string(),
+                revision: 0,
+                value,
+            });
         }
 
         let route = parse_a11y_uri(uri)?;
@@ -565,6 +629,7 @@ mod tests {
 
     use super::{
         A11Y_COMPACT_URI, A11Y_DELTA_URI, A11Y_URI, DesktopA11yProvider, DesktopSceneProvider,
+        MONITORS_URI,
     };
     use crate::a11y_cache::A11yCache;
     use crate::media::MediaCache;
@@ -623,13 +688,57 @@ mod tests {
 
         let all = provider.list(None);
         let uris: Vec<&str> = all.iter().map(|s| s.uri.as_str()).collect();
-        assert_eq!(uris, vec![A11Y_URI, A11Y_COMPACT_URI, A11Y_DELTA_URI]);
+        assert_eq!(
+            uris,
+            vec![A11Y_URI, A11Y_COMPACT_URI, A11Y_DELTA_URI, MONITORS_URI]
+        );
 
         let sub = provider.list(Some("desktop://a11y/"));
         let sub_uris: Vec<&str> = sub.iter().map(|s| s.uri.as_str()).collect();
         assert_eq!(sub_uris, vec![A11Y_COMPACT_URI, A11Y_DELTA_URI]);
 
         assert!(provider.list(Some("other://")).is_empty());
+    }
+
+    #[test]
+    fn reads_desktop_monitors_uri() {
+        use axp_cu_core::{BoxFuture, CuError, CuResult, DisplayGeometry, MonitorInfo, Screenshot};
+
+        struct MockMonitors;
+        impl ScreenCapture for MockMonitors {
+            fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+                Box::pin(async { Err(CuError::Unsupported("unused".to_string())) })
+            }
+
+            fn list_monitors(&self) -> BoxFuture<'_, CuResult<Vec<MonitorInfo>>> {
+                Box::pin(async {
+                    Ok(vec![MonitorInfo {
+                        id: "monitor-1".to_string(),
+                        name: "DP-1".to_string(),
+                        is_primary: true,
+                        geometry: DisplayGeometry::from_dimensions(1920, 1080),
+                    }])
+                })
+            }
+        }
+
+        let backend = Arc::new(MockA11yBackend::new(A11ySnapshot {
+            nodes: vec![],
+            truncated: false,
+        }));
+        let cache = Arc::new(A11yCache::new(backend));
+
+        let unconfigured = DesktopA11yProvider::new(Arc::clone(&cache));
+        let entry = unconfigured.read(MONITORS_URI).expect("monitors entry");
+        assert!(entry.value["error"].as_str().is_some());
+
+        let configured = DesktopA11yProvider::new(cache).with_monitors(Arc::new(MockMonitors));
+        let entry = configured.read(MONITORS_URI).expect("monitors entry");
+        let monitors = entry.value["monitors"].as_array().expect("monitors array");
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0]["id"], "monitor-1");
+        assert_eq!(monitors[0]["name"], "DP-1");
+        assert_eq!(monitors[0]["is_primary"], true);
     }
 
     #[test]

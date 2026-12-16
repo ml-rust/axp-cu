@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::backend::{BackendArg, CuBackend};
 use axp_core::{AxpRuntime, ProviderRegistry};
-use axp_cu_core::InputInjector;
+use axp_cu_core::{A11yReader, InputInjector, ScreenCapture};
 use axp_transport::{AppState, ServerPolicy};
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use tokio::net::TcpListener;
@@ -166,9 +166,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&a11y_cache),
         ocr_engine,
     ));
-    let a11y_provider =
-        Arc::new(DesktopA11yProvider::new(Arc::clone(&a11y_cache)).with_scene(scene_provider));
+    let a11y_provider = Arc::new(
+        DesktopA11yProvider::new(Arc::clone(&a11y_cache))
+            .with_scene(scene_provider)
+            .with_monitors(Arc::clone(&backend) as Arc<dyn ScreenCapture>),
+    );
     runtime.state().register_provider("desktop", a11y_provider);
+
+    let (a11y_tx, mut a11y_rx) = tokio::sync::mpsc::channel(64);
+    let _a11y_sub = match backend.subscribe_a11y_events(a11y_tx) {
+        Ok(Some(sub)) => {
+            let push_cache = Arc::clone(&a11y_cache);
+            tokio::spawn(async move {
+                const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
+                const COOLDOWN: std::time::Duration = std::time::Duration::from_millis(450);
+
+                while a11y_rx.recv().await.is_some() {
+                    // Coalesce bursty events with a 120 ms trailing debounce.
+                    loop {
+                        tokio::select! {
+                            biased;
+                            recv = a11y_rx.recv() => {
+                                if recv.is_none() {
+                                    return;
+                                }
+                            }
+                            () = tokio::time::sleep(DEBOUNCE) => break,
+                        }
+                    }
+
+                    if push_cache.is_refreshing() {
+                        continue;
+                    }
+                    if let Some(last) = push_cache.last_refresh_completed()
+                        && last.elapsed() < COOLDOWN
+                    {
+                        continue;
+                    }
+
+                    push_cache.invalidate();
+                    let _ = push_cache.get_or_refresh().await;
+                }
+            });
+            Some(sub)
+        }
+        Ok(None) | Err(_) => None,
+    };
 
     let policy = ServerPolicy {
         allow_dev_none: true,

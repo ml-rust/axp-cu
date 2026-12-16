@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use axp_cu_core::{
     ClickButton, CuError, CuResult, CursorState, DisplayGeometry, ExecResult, InputCoordSpace,
-    PixelFormat, RawFrame, Rect, WindowInfo,
+    MonitorInfo, PixelFormat, RawFrame, Rect, WindowInfo,
 };
 use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{self, ConnectionExt as _, ImageFormat, ImageOrder, Window};
 use x11rb::protocol::xtest::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
@@ -422,14 +423,86 @@ impl X11Client {
         guard.release()
     }
 
-    /// Captures the current root window as a raw `Bgra8` frame.
-    pub(crate) fn capture_raw(&self) -> CuResult<RawFrame> {
-        if self.conn.setup().image_byte_order != ImageOrder::LSB_FIRST {
-            return Err(CuError::Backend(
-                "unsupported X11 image byte order (expected LSB_FIRST)".to_string(),
-            ));
+    /// Enumerates active X11 RandR monitors.
+    pub(crate) fn list_monitors_x11(&self) -> CuResult<Vec<MonitorInfo>> {
+        let reply = self
+            .conn
+            .randr_get_monitors(self.root, true)
+            .map_err(|err| CuError::Transport(format!("X11 RandR GetMonitors failed: {err}")))?
+            .reply()
+            .map_err(|err| {
+                CuError::Transport(format!("X11 RandR GetMonitors reply failed: {err}"))
+            })?;
+
+        let mut monitors = Vec::with_capacity(reply.monitors.len());
+        for (idx, mon) in reply.monitors.iter().enumerate() {
+            let name = self
+                .conn
+                .get_atom_name(mon.name)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| String::from_utf8_lossy(&r.name).into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Monitor {idx}"));
+
+            let x = i32::from(mon.x);
+            let y = i32::from(mon.y);
+            let width = u32::from(mon.width);
+            let height = u32::from(mon.height);
+
+            monitors.push(MonitorInfo {
+                id: format!("monitor-{idx}"),
+                name,
+                is_primary: mon.primary,
+                geometry: DisplayGeometry {
+                    origin_x: x,
+                    origin_y: y,
+                    width_pt: width,
+                    height_pt: height,
+                    scale_factor: 1.0,
+                    physical_origin_x: x,
+                    physical_origin_y: y,
+                    physical_width: width,
+                    physical_height: height,
+                    input_space: InputCoordSpace::PhysicalPixels,
+                },
+            });
         }
 
+        if !monitors.is_empty() && !monitors.iter().any(|m| m.is_primary) {
+            monitors[0].is_primary = true;
+        }
+        Ok(monitors)
+    }
+
+    /// Captures a specific monitor's rectangle as a raw `Bgra8` frame.
+    pub(crate) fn capture_monitor_raw_x11(&self, monitor_id: &str) -> CuResult<RawFrame> {
+        let monitors = self.list_monitors_x11()?;
+        let monitor = monitors
+            .into_iter()
+            .find(|m| {
+                if monitor_id == "primary" {
+                    m.is_primary
+                } else {
+                    m.id == monitor_id
+                }
+            })
+            .ok_or_else(|| CuError::InvalidInput(format!("unknown monitor id: {monitor_id}")))?;
+
+        let x = i16::try_from(monitor.geometry.origin_x)
+            .map_err(|_| CuError::Backend("monitor origin_x out of i16 range".to_string()))?;
+        let y = i16::try_from(monitor.geometry.origin_y)
+            .map_err(|_| CuError::Backend("monitor origin_y out of i16 range".to_string()))?;
+        let width = u16::try_from(monitor.geometry.physical_width)
+            .map_err(|_| CuError::Backend("monitor width out of u16 range".to_string()))?;
+        let height = u16::try_from(monitor.geometry.physical_height)
+            .map_err(|_| CuError::Backend("monitor height out of u16 range".to_string()))?;
+
+        self.capture_rect_raw(x, y, width, height, monitor.geometry)
+    }
+
+    /// Captures the current root window as a raw `Bgra8` frame.
+    pub(crate) fn capture_raw(&self) -> CuResult<RawFrame> {
         let geom = self
             .conn
             .get_geometry(self.root)
@@ -439,9 +512,45 @@ impl X11Client {
 
         let width = u32::from(geom.width);
         let height = u32::from(geom.height);
+        self.capture_rect_raw(
+            0,
+            0,
+            geom.width,
+            geom.height,
+            DisplayGeometry {
+                origin_x: 0,
+                origin_y: 0,
+                width_pt: width,
+                height_pt: height,
+                scale_factor: 1.0,
+                physical_origin_x: 0,
+                physical_origin_y: 0,
+                physical_width: width,
+                physical_height: height,
+                input_space: InputCoordSpace::PhysicalPixels,
+            },
+        )
+    }
+
+    fn capture_rect_raw(
+        &self,
+        x: i16,
+        y: i16,
+        rect_width: u16,
+        rect_height: u16,
+        display: DisplayGeometry,
+    ) -> CuResult<RawFrame> {
+        if self.conn.setup().image_byte_order != ImageOrder::LSB_FIRST {
+            return Err(CuError::Backend(
+                "unsupported X11 image byte order (expected LSB_FIRST)".to_string(),
+            ));
+        }
+
+        let width = u32::from(rect_width);
+        let height = u32::from(rect_height);
         if width == 0 || height == 0 {
             return Err(CuError::Backend(format!(
-                "X11 root window has zero dimension ({width}x{height})"
+                "X11 capture rect has zero dimension ({width}x{height})"
             )));
         }
 
@@ -450,10 +559,10 @@ impl X11Client {
             .get_image(
                 ImageFormat::Z_PIXMAP,
                 self.root,
-                0,
-                0,
-                geom.width,
-                geom.height,
+                x,
+                y,
+                rect_width,
+                rect_height,
                 !0u32,
             )
             .map_err(|err| CuError::Transport(format!("X11 GetImage request failed: {err}")))?
@@ -521,18 +630,7 @@ impl X11Client {
             height,
             format: PixelFormat::Bgra8,
             bytes: reply.data,
-            display: Some(DisplayGeometry {
-                origin_x: 0,
-                origin_y: 0,
-                width_pt: width,
-                height_pt: height,
-                scale_factor: 1.0,
-                physical_origin_x: 0,
-                physical_origin_y: 0,
-                physical_width: width,
-                physical_height: height,
-                input_space: InputCoordSpace::PhysicalPixels,
-            }),
+            display: Some(display),
         })
     }
 

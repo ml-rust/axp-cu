@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use axp_cu_core::{
     ClickButton, CuError, CuResult, CursorState, DisplayGeometry, ExecResult, InputCoordSpace,
-    PixelFormat, RawFrame, Rect, WindowInfo,
+    MonitorInfo, PixelFormat, RawFrame, Rect, WindowInfo,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use xcap::{Monitor, Window};
@@ -205,6 +205,84 @@ pub(crate) fn capture_raw() -> CuResult<RawFrame> {
             physical_height: height,
             input_space: InputCoordSpace::PhysicalPixels,
         }),
+    })
+}
+
+/// Lists all Windows displays via `xcap::Monitor::all()`.
+pub(crate) fn list_monitors() -> CuResult<Vec<MonitorInfo>> {
+    let monitors = cached_monitors()?;
+    let mut out = Vec::with_capacity(monitors.len());
+    for m in monitors {
+        let id = m
+            .id()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.id failed: {err}")))?;
+        let name = m
+            .name()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.name failed: {err}")))?;
+        let is_primary = m
+            .is_primary()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.is_primary failed: {err}")))?;
+        let x_px = m
+            .x()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.x failed: {err}")))?;
+        let y_px = m
+            .y()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.y failed: {err}")))?;
+        let w_px = m
+            .width()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.width failed: {err}")))?;
+        let h_px = m
+            .height()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.height failed: {err}")))?;
+        let scale = m
+            .scale_factor()
+            .map_err(|err| CuError::Backend(format!("xcap monitor.scale_factor failed: {err}")))?;
+        out.push(MonitorInfo {
+            id: format!("monitor-{id}"),
+            name,
+            is_primary,
+            geometry: crate::backend::monitor_geometry_windows(x_px, y_px, w_px, h_px, scale),
+        });
+    }
+    Ok(out)
+}
+
+/// Captures a specific Windows monitor by ID (`"monitor-<id>"` or `"primary"`) into [`RawFrame`].
+pub(crate) fn capture_monitor_raw(monitor_id: &str) -> CuResult<RawFrame> {
+    let monitors = cached_monitors()?;
+    let monitor = if monitor_id == "primary" {
+        monitors
+            .into_iter()
+            .find(|m| m.is_primary().unwrap_or(false))
+    } else {
+        monitors.into_iter().find(|m| {
+            m.id()
+                .ok()
+                .is_some_and(|id| format!("monitor-{id}") == monitor_id)
+        })
+    }
+    .ok_or_else(|| CuError::InvalidInput(format!("unknown monitor id: {monitor_id}")))?;
+
+    let img = monitor.capture_image().map_err(|err| {
+        invalidate_monitor_cache();
+        CuError::Backend(format!("xcap capture_image failed: {err}"))
+    })?;
+    let width = img.width();
+    let height = img.height();
+
+    let display = match (monitor.x(), monitor.y(), monitor.scale_factor()) {
+        (Ok(x_px), Ok(y_px), Ok(scale)) => Some(crate::backend::monitor_geometry_windows(
+            x_px, y_px, width, height, scale,
+        )),
+        _ => None,
+    };
+
+    Ok(RawFrame {
+        width,
+        height,
+        format: PixelFormat::Rgba8,
+        bytes: img.into_raw(),
+        display,
     })
 }
 

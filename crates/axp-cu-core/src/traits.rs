@@ -1,10 +1,12 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::a11y_events::{A11yEvent, A11yEventSubscription};
 use crate::error::{CuError, CuResult};
 use crate::permissions::{PermissionCheck, PermissionReport};
 use crate::types::{
-    A11ySnapshot, ClickButton, CursorState, ExecResult, RawFrame, Screenshot, TypeMode, WindowInfo,
+    A11ySnapshot, ClickButton, CursorState, ExecResult, MonitorInfo, RawFrame, Screenshot,
+    TypeMode, WindowInfo,
 };
 
 /// Boxed `Send` future used for object-safe async traits.
@@ -56,6 +58,30 @@ pub trait ScreenCapture: Send + Sync {
         _tx: tokio::sync::mpsc::Sender<crate::takeover::PhysicalInputEvent>,
     ) -> CuResult<Option<crate::takeover::PhysicalInputSubscription>> {
         Ok(None)
+    }
+
+    /// Lists available display monitors and their geometries.
+    fn list_monitors(&self) -> BoxFuture<'_, CuResult<Vec<MonitorInfo>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Captures a screenshot of the monitor identified by `monitor_id`.
+    fn capture_monitor<'a>(&'a self, monitor_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        let _ = monitor_id;
+        Box::pin(async {
+            Err(CuError::Unsupported(
+                "capture_monitor not supported by backend".to_string(),
+            ))
+        })
+    }
+
+    /// Optionally captures raw uncompressed pixels for the monitor identified by `monitor_id`.
+    fn capture_monitor_raw<'a>(
+        &'a self,
+        monitor_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        let _ = monitor_id;
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -230,6 +256,15 @@ pub trait A11yReader: Send + Sync {
                 "a11y_set_value not supported by backend".to_string(),
             ))
         })
+    }
+
+    /// Subscribes to OS-level accessibility change events.
+    /// Returns `Ok(None)` if event push is not supported by this backend.
+    fn subscribe_a11y_events(
+        &self,
+        _tx: tokio::sync::mpsc::Sender<A11yEvent>,
+    ) -> CuResult<Option<A11yEventSubscription>> {
+        Ok(None)
     }
 }
 

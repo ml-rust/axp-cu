@@ -47,11 +47,11 @@
 pub use axp_cu_core as core;
 pub use axp_cu_core::*;
 pub use axp_cu_core::{
-    HeldInput, OwnedInputGuard, PatchVerifyConfig, PatchVerifyResult, PermissionCheck,
-    PermissionReport, PermissionState, PhysicalInputEvent, PhysicalInputSubscription,
-    PostActionCheck, PreActionSnapshot, ProbeTarget, ScreenStream, ScreenStreamConfig, StreamFrame,
-    TakeoverConfig, TakeoverEvent, TakeoverReason, UserTakeoverMonitor, VerifyOutcome,
-    capture_pre_action, verify_patch, verify_post_action,
+    A11yEvent, A11yEventKind, A11yEventSubscription, HeldInput, MonitorInfo, OwnedInputGuard,
+    PatchVerifyConfig, PatchVerifyResult, PermissionCheck, PermissionReport, PermissionState,
+    PhysicalInputEvent, PhysicalInputSubscription, PostActionCheck, PreActionSnapshot, ProbeTarget,
+    ScreenStream, ScreenStreamConfig, StreamFrame, TakeoverConfig, TakeoverEvent, TakeoverReason,
+    UserTakeoverMonitor, VerifyOutcome, capture_pre_action, verify_patch, verify_post_action,
 };
 
 #[cfg(feature = "reactive")]

@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
-    ExecResult, InputCoordSpace, InputInjector, InputState, PermissionCheck, PermissionReport,
-    RawFrame, Rect, ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
-    normalize_a11y_node_id,
+    A11yEvent, A11yEventSubscription, A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard,
+    CuError, CuResult, CursorState, DisplayGeometry, ExecResult, InputCoordSpace, InputInjector,
+    InputState, MonitorInfo, PermissionCheck, PermissionReport, RawFrame, Rect, ScreenCapture,
+    Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager, normalize_a11y_node_id,
 };
 
 #[cfg(target_os = "linux")]
@@ -353,15 +353,49 @@ fn find_in_path(bin: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn ydotool_version_hint() -> Option<&'static str> {
+    let out = std::process::Command::new("ydotool")
+        .arg("--version")
+        .output()
+        .ok()?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if combined.contains("0.1.") {
+        Some("ydotool 0.1.x detected (incompatible with >=1.0 flags); upgrade to ydotool >= 1.0")
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn probe_ydotoold_socket(candidates: &[PathBuf]) -> PermissionCheck {
+    use std::os::unix::fs::PermissionsExt;
+
+    let version_hint = ydotool_version_hint();
     let mut denied_path: Option<&PathBuf> = None;
     for path in candidates {
         match std::os::unix::net::UnixStream::connect(path) {
             Ok(_) => {
-                return PermissionCheck::granted(format!(
+                let mut detail = format!(
                     "ydotool installed and ydotoold socket reachable at {}",
                     path.display()
-                ));
+                );
+                if path == std::path::Path::new("/tmp/.ydotool_socket")
+                    && let Ok(meta) = std::fs::metadata(path)
+                    && (meta.permissions().mode() & 0o002) != 0
+                {
+                    detail.push_str(
+                        "; WARNING: /tmp/.ydotool_socket is world-writable (prefer $XDG_RUNTIME_DIR/.ydotool_socket)",
+                    );
+                }
+                if let Some(hint) = version_hint {
+                    detail.push_str("; ");
+                    detail.push_str(hint);
+                }
+                return PermissionCheck::granted(detail);
             }
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                 if denied_path.is_none() {
@@ -372,13 +406,23 @@ fn probe_ydotoold_socket(candidates: &[PathBuf]) -> PermissionCheck {
         }
     }
     if let Some(path) = denied_path {
+        let mut detail = format!("ydotoold socket permission denied at {}", path.display());
+        if let Some(hint) = version_hint {
+            detail.push_str("; ");
+            detail.push_str(hint);
+        }
         return PermissionCheck::denied(
-            format!("ydotoold socket permission denied at {}", path.display()),
+            detail,
             "grant read/write access to the ydotoold socket or run ydotoold under your user",
         );
     }
+    let mut detail = "ydotool installed but ydotoold socket is not reachable".to_string();
+    if let Some(hint) = version_hint {
+        detail.push_str("; ");
+        detail.push_str(hint);
+    }
     PermissionCheck::unavailable(
-        "ydotool installed but ydotoold socket is not reachable",
+        detail,
         "start the ydotoold daemon (e.g. `systemctl --user start ydotool` or `ydotoold`)",
     )
 }
@@ -582,6 +626,95 @@ impl ScreenCapture for LinuxBackend {
                 return Ok(shot);
             }
             capture_screen(session).await
+        })
+    }
+
+    fn list_monitors(&self) -> BoxFuture<'_, CuResult<Vec<MonitorInfo>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if self.session == DisplayServer::X11 {
+                return self.run_x11(|c| c.list_monitors_x11()).await;
+            }
+
+            let wayland_monitors = crate::capture::list_monitors_wayland().await;
+            if !wayland_monitors.is_empty() {
+                return Ok(wayland_monitors);
+            }
+
+            let shot = self.capture_screen().await?;
+            let width = shot.width.unwrap_or(1920);
+            let height = shot.height.unwrap_or(1080);
+            Ok(vec![MonitorInfo {
+                id: "monitor-0".to_string(),
+                name: "Primary".to_string(),
+                is_primary: true,
+                geometry: DisplayGeometry {
+                    origin_x: 0,
+                    origin_y: 0,
+                    width_pt: width,
+                    height_pt: height,
+                    scale_factor: 1.0,
+                    physical_origin_x: 0,
+                    physical_origin_y: 0,
+                    physical_width: width,
+                    physical_height: height,
+                    input_space: InputCoordSpace::PhysicalPixels,
+                },
+            }])
+        })
+    }
+
+    fn capture_monitor_raw<'a>(
+        &'a self,
+        monitor_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if self.session == DisplayServer::X11 {
+                let id = monitor_id.to_string();
+                return self
+                    .run_x11(move |c| c.capture_monitor_raw_x11(&id))
+                    .await
+                    .map(Some);
+            }
+            let _ = monitor_id;
+            Ok(None)
+        })
+    }
+
+    fn capture_monitor<'a>(&'a self, monitor_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if self.session == DisplayServer::X11 {
+                let raw = self.capture_monitor_raw(monitor_id).await?.ok_or_else(|| {
+                    CuError::Backend("X11 raw monitor capture failed".to_string())
+                })?;
+                return tokio::task::spawn_blocking(move || encode_raw_frame_png(&raw))
+                    .await
+                    .map_err(|e| CuError::Backend(format!("PNG encode task failed: {e}")))?;
+            }
+
+            let monitors = self.list_monitors().await?;
+            let monitor = monitors
+                .into_iter()
+                .find(|m| {
+                    if monitor_id == "primary" {
+                        m.is_primary
+                    } else {
+                        m.id == monitor_id
+                    }
+                })
+                .ok_or_else(|| {
+                    CuError::InvalidInput(format!("unknown monitor id: {monitor_id}"))
+                })?;
+
+            match crate::capture::capture_monitor_wayland(&monitor.name).await {
+                Ok(shot) => Ok(shot),
+                Err(_) if monitor_id == "primary" || monitor.is_primary => {
+                    self.capture_screen().await
+                }
+                Err(err) => Err(err),
+            }
         })
     }
 
@@ -1055,6 +1188,21 @@ impl InputInjector for LinuxBackend {
 }
 
 impl A11yReader for LinuxBackend {
+    fn subscribe_a11y_events(
+        &self,
+        tx: tokio::sync::mpsc::Sender<A11yEvent>,
+    ) -> CuResult<Option<A11yEventSubscription>> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::a11y_events::subscribe_a11y_events_linux(tx)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = tx;
+            Ok(None)
+        }
+    }
+
     fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
         Box::pin(async move {
             #[cfg(target_os = "linux")]
@@ -1259,6 +1407,177 @@ pub fn parse_wmctrl_list(output: &str) -> Vec<WindowInfo> {
     windows
 }
 
+/// Validates a Hyprland window address (`0x` followed by 1+ ASCII hex digits).
+#[must_use]
+pub fn is_valid_hyprland_address(id: &str) -> bool {
+    id.strip_prefix("0x")
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Validates a Sway container ID (non-empty ASCII digits).
+#[must_use]
+pub fn is_valid_sway_con_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Parses `hyprctl clients -j` output into [`WindowInfo`] entries.
+pub fn parse_hyprland_clients_json(raw: &str) -> CuResult<Vec<WindowInfo>> {
+    let arr: Vec<serde_json::Value> = serde_json::from_str(raw)
+        .map_err(|e| CuError::Protocol(format!("invalid hyprctl clients JSON: {e}")))?;
+    let mut windows = Vec::new();
+    for item in arr {
+        let Some(addr) = item
+            .get("address")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| is_valid_hyprland_address(s))
+        else {
+            continue;
+        };
+        let title = item
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let app_name = item
+            .get("class")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let pid = item
+            .get("pid")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let at = item.get("at").and_then(serde_json::Value::as_array);
+        let size = item.get("size").and_then(serde_json::Value::as_array);
+        let bounds = match (at, size) {
+            (Some(a), Some(s)) if a.len() >= 2 && s.len() >= 2 => {
+                let x = a[0]
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(0);
+                let y = a[1]
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(0);
+                let w = s[0]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let h = s[1]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                (w > 0 && h > 0).then_some(Rect {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                })
+            }
+            _ => None,
+        };
+        let focused = item
+            .get("focusHistoryID")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|v| v == 0);
+        windows.push(WindowInfo {
+            window_id: Some(addr.to_string()),
+            title: title.unwrap_or_default(),
+            app_name,
+            pid,
+            bounds,
+            coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
+            focused,
+        });
+    }
+    Ok(windows)
+}
+
+fn collect_sway_nodes(node: &serde_json::Value, out: &mut Vec<WindowInfo>) {
+    let is_con = matches!(
+        node.get("type").and_then(serde_json::Value::as_str),
+        Some("con" | "floating_con")
+    );
+    let has_app_or_pid = node
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .is_some()
+        || node
+            .get("app_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some();
+    if is_con
+        && has_app_or_pid
+        && let Some(id) = node.get("id").and_then(serde_json::Value::as_u64)
+    {
+        let title = node
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let app_name = node
+            .get("app_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let pid = node
+            .get("pid")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let bounds = node.get("rect").and_then(|r| {
+            let x = r.get("x")?.as_i64().and_then(|v| i32::try_from(v).ok())?;
+            let y = r.get("y")?.as_i64().and_then(|v| i32::try_from(v).ok())?;
+            let w = r
+                .get("width")?
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())?;
+            let h = r
+                .get("height")?
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())?;
+            (w > 0 && h > 0).then_some(Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            })
+        });
+        let focused = node
+            .get("focused")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        out.push(WindowInfo {
+            window_id: Some(id.to_string()),
+            title: title.unwrap_or_default(),
+            app_name,
+            pid,
+            bounds,
+            coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
+            focused,
+        });
+    }
+
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(children) = node.get(key).and_then(serde_json::Value::as_array) {
+            for child in children {
+                collect_sway_nodes(child, out);
+            }
+        }
+    }
+}
+
+/// Parses `swaymsg -t get_tree` output into [`WindowInfo`] entries.
+pub fn parse_sway_tree_json(raw: &str) -> CuResult<Vec<WindowInfo>> {
+    let root: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| CuError::Protocol(format!("invalid sway tree JSON: {e}")))?;
+    let mut windows = Vec::new();
+    collect_sway_nodes(&root, &mut windows);
+    Ok(windows)
+}
+
+#[cfg(target_os = "linux")]
+fn is_pure_wayland(session: DisplayServer) -> bool {
+    session == DisplayServer::Wayland && std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty())
+}
+
 impl WindowManager for LinuxBackend {
     fn list_windows(&self) -> BoxFuture<'_, CuResult<Vec<WindowInfo>>> {
         Box::pin(async move {
@@ -1268,6 +1587,42 @@ impl WindowManager for LinuxBackend {
             }
             #[cfg(target_os = "linux")]
             {
+                if is_pure_wayland(self.session) {
+                    if let Ok(Ok(out)) = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tokio::process::Command::new("hyprctl")
+                            .args(["clients", "-j"])
+                            .kill_on_drop(true)
+                            .output(),
+                    )
+                    .await
+                        && out.status.success()
+                        && let Ok(text) = std::str::from_utf8(&out.stdout)
+                        && let Ok(windows) = parse_hyprland_clients_json(text)
+                    {
+                        return Ok(windows);
+                    }
+
+                    if let Ok(Ok(out)) = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tokio::process::Command::new("swaymsg")
+                            .args(["-t", "get_tree"])
+                            .kill_on_drop(true)
+                            .output(),
+                    )
+                    .await
+                        && out.status.success()
+                        && let Ok(text) = std::str::from_utf8(&out.stdout)
+                        && let Ok(windows) = parse_sway_tree_json(text)
+                    {
+                        return Ok(windows);
+                    }
+
+                    return Err(CuError::Unsupported(
+                        "window enumeration requires X11, Sway, or Hyprland on Wayland".to_string(),
+                    ));
+                }
+
                 if let Ok(Ok(out)) = tokio::time::timeout(
                     Duration::from_secs(2),
                     tokio::process::Command::new("wmctrl").arg("-lGp").output(),
@@ -1316,6 +1671,50 @@ impl WindowManager for LinuxBackend {
                 let wid = matched.window_id.as_deref().ok_or_else(|| {
                     CuError::Backend("matched window has no window_id".to_string())
                 })?;
+
+                if is_pure_wayland(self.session) {
+                    if is_valid_hyprland_address(wid) {
+                        let out = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tokio::process::Command::new("hyprctl")
+                                .args(["dispatch", "focuswindow", &format!("address:{wid}")])
+                                .kill_on_drop(true)
+                                .output(),
+                        )
+                        .await
+                        .map_err(|_| CuError::Backend("hyprctl focuswindow timed out".to_string()))?
+                        .map_err(|e| {
+                            CuError::Backend(format!("hyprctl focuswindow failed: {e}"))
+                        })?;
+                        if out.status.success() {
+                            return Ok(matched);
+                        }
+                        return Err(CuError::Backend(
+                            "hyprctl focuswindow returned non-zero".to_string(),
+                        ));
+                    }
+                    if is_valid_sway_con_id(wid) {
+                        let out = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tokio::process::Command::new("swaymsg")
+                                .args([&format!("[con_id={wid}]"), "focus"])
+                                .kill_on_drop(true)
+                                .output(),
+                        )
+                        .await
+                        .map_err(|_| CuError::Backend("swaymsg focus timed out".to_string()))?
+                        .map_err(|e| CuError::Backend(format!("swaymsg focus failed: {e}")))?;
+                        if out.status.success() {
+                            return Ok(matched);
+                        }
+                        return Err(CuError::Backend(
+                            "swaymsg focus returned non-zero".to_string(),
+                        ));
+                    }
+                    return Err(CuError::Unsupported(
+                        "window focus requires X11, Sway, or Hyprland on Wayland".to_string(),
+                    ));
+                }
 
                 let wmctrl_ok = matches!(
                     tokio::time::timeout(
@@ -1439,5 +1838,72 @@ mod tests {
         ));
         assert!(backend.a11y_invoke("a11y:deadbeef").await.is_err());
         assert!(backend.a11y_set_value("deadbeef", "hello").await.is_err());
+    }
+
+    #[test]
+    fn wayland_window_id_validators_reject_unsafe_inputs() {
+        assert!(is_valid_hyprland_address("0x55a3b2c1d0"));
+        assert!(!is_valid_hyprland_address("0x"));
+        assert!(!is_valid_hyprland_address("55a3b2c1d0"));
+        assert!(!is_valid_hyprland_address("0x1234;rm"));
+
+        assert!(is_valid_sway_con_id("42"));
+        assert!(!is_valid_sway_con_id(""));
+        assert!(!is_valid_sway_con_id("42] focus; exec"));
+    }
+
+    #[test]
+    fn parse_hyprland_clients_json_extracts_windows() {
+        let json = r#"[
+            {"address": "0x1a2b3c", "title": "Terminal", "class": "kitty", "pid": 1234, "at": [10, 20], "size": [800, 600]},
+            {"address": "invalid", "title": "SkipMe"}
+        ]"#;
+        let windows = parse_hyprland_clients_json(json).expect("valid hyprctl clients json");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].window_id.as_deref(), Some("0x1a2b3c"));
+        assert_eq!(windows[0].title, "Terminal");
+        assert_eq!(windows[0].app_name.as_deref(), Some("kitty"));
+        assert_eq!(windows[0].pid, Some(1234));
+        assert_eq!(
+            windows[0].bounds,
+            Some(Rect {
+                x: 10,
+                y: 20,
+                width: 800,
+                height: 600
+            })
+        );
+    }
+
+    #[test]
+    fn parse_sway_tree_json_extracts_containers() {
+        let json = r#"{
+            "type": "root",
+            "nodes": [
+                {
+                    "type": "workspace",
+                    "nodes": [
+                        {
+                            "id": 99,
+                            "type": "con",
+                            "name": "Firefox",
+                            "app_id": "firefox",
+                            "pid": 5678,
+                            "rect": {"x": 0, "y": 24, "width": 1920, "height": 1056},
+                            "nodes": [],
+                            "floating_nodes": []
+                        }
+                    ],
+                    "floating_nodes": []
+                }
+            ],
+            "floating_nodes": []
+        }"#;
+        let windows = parse_sway_tree_json(json).expect("valid sway tree json");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].window_id.as_deref(), Some("99"));
+        assert_eq!(windows[0].title, "Firefox");
+        assert_eq!(windows[0].app_name.as_deref(), Some("firefox"));
+        assert_eq!(windows[0].pid, Some(5678));
     }
 }

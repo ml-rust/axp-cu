@@ -94,14 +94,15 @@ curl -sS -X POST http://127.0.0.1:7878/ \
 
 ### 4. Read desktop accessibility state (`state.read`)
 
-`axp-cu-server` caches accessibility snapshots (with proactive invalidation after mutating capabilities) and serves three URIs:
+`axp-cu-server` caches accessibility snapshots (with proactive invalidation and OS push events) and serves five URIs:
 
 | URI | Payload | Purpose |
 | :--- | :--- | :--- |
 | `desktop://a11y` | Raw `A11ySnapshot` (`{ nodes, truncated }`) | Full backwards-compatible accessibility tree |
 | `desktop://a11y/compact` / `?format=lines` | `{ seq, nodes, total_nodes, truncated? }` (or line-delimited text) | Filtered interactive controls with deterministic short IDs, `[x, y, w, h]` bounds, and truncated text (empty `name`/`text` omitted); `?format=lines` returns compact line-delimited text |
 | `desktop://a11y/delta` / `desktop://a11y/delta?since=<seq>&format=lines` | `A11yDelta` (`{ seq, since_seq?, unchanged, full_reset?, added?, changed?, removed?, total_nodes }`) | Incremental diff against cached `since` sequence (`unchanged: true` when current, `full_reset: true` when `since` is omitted or evicted from history); `?format=lines` returns compact line-delimited text |
-| `desktop://scene` / `desktop://scene?format=lines\|json&ocr=auto\|on\|off` | `{ format, text, has_modal, regions, candidates }` (or full `UiScene` JSON) | Compartmented UI scene analysis (modal/primary/chrome/peripheral regions + saliency-weighted candidates); `ocr=auto` (default) runs local `qppocr` when `--ocr-models-dir` (or `AXP_CU_OCR_MODELS_DIR`, `--ocr-tier tiny\|small`) is set and a11y yields `< 3` candidates |
+| `desktop://scene` / `desktop://scene?format=lines\|json&ocr=auto\|on\|off&since=<seq>` | `{ format, text, has_modal, regions, candidates }` (or full `UiScene` JSON) | Compartmented UI scene analysis (modal/primary/chrome/peripheral regions + saliency-weighted candidates); `since=<seq>` returns unchanged marker when screen is static; `ocr=auto` runs local `qppocr` when `--ocr-models-dir` is set and a11y yields `< 3` candidates |
+| `desktop://monitors` | `{ monitors: MonitorInfo[] }` | Connected display monitors with stable IDs, names, primary flag, and physical/logical `DisplayGeometry` |
 
 ```sh
 curl -sS -X POST http://127.0.0.1:7878/ \
@@ -118,7 +119,7 @@ curl -sS -X POST http://127.0.0.1:7878/ \
   }'
 ```
 
-## Core capabilities (20)
+## Core capabilities (23)
 
 `coord_space` supports `"physical"`, `"logical"`, `"image"`, and `"window_norm"` (normalized `[0.0, 1.0]` coordinates relative to the active window). Visual-verification actions also support `diff_crop: true` to return a JPEG crop of the changed region.
 
@@ -142,6 +143,9 @@ curl -sS -X POST http://127.0.0.1:7878/ \
 | `screen_capture` | `—` | Capture a PNG screenshot (`{ mime_type, base64 }`) |
 | `screen_observe` | `q?`, `max_w?`, `since_seq?` | Capture a resized JPEG frame and optional tile delta with sequence metadata |
 | `screen_crop` | `x`, `y`, `w`, `h`, `q?`, `seq?`, `coord_space?`, `image_width?`, `image_height?` | Crop a region from the current or cached `seq` frame |
+| `screen_monitors` | `—` | List connected monitors with IDs, names, primary flag, and `DisplayGeometry` |
+| `ui_a11y_invoke` | `node_id` | Invoke the default accessibility action on a node without stealing focus |
+| `ui_a11y_set_value` | `node_id`, `text` | Set text/value on an editable accessibility node without stealing focus |
 | `resource_inspect_state` | `path` | Inspect file locks, open handles, and sync strategy |
 | `resource_coherent_exec` | `path?`, `command`, `reopen?`, `readiness_command?`, `verify_command?`, `verify_timeout_ms?`, `verify_poll_interval_ms?` | Close owning app (if `path` set), run command, reopen cleanly, and report 4-stage postcondition verification (`applied` → `persisted` → `effective` → `verified`) |
 
@@ -160,7 +164,7 @@ Multiplexed WebSocket endpoint for subscribing to live frames/a11y events and in
 
 | Endpoint | Query parameters | Purpose |
 | :--- | :--- | :--- |
-| `GET /media/screen.jpg` | `q` (`1..=100`, default `75`), `max_w` (`64..=3840`, default `1280`) | Cached resized JPEG frame with `ETag: "<seq>"`, `Cache-Control: no-cache`, `X-Frame-Seq`, `X-Image-Width`, `X-Image-Height`, and (when reported by the backend) `X-Display-Origin-X`, `X-Display-Origin-Y`, `X-Physical-Width`, `X-Physical-Height`, `X-Display-Width-Pt`, `X-Display-Height-Pt`, and `X-Display-Scale`; `If-None-Match` returns `304 Not Modified` with `ETag`, `Cache-Control`, and `X-Frame-Seq` |
+| `GET /media/screen.jpg` | `q` (`1..=100`, default `75`), `max_w` (`64..=3840`, default `1280`), `monitor` (optional monitor ID) | Cached resized JPEG frame with `ETag: "<seq>"`, `Cache-Control: no-cache`, `X-Frame-Seq`, `X-Image-Width`, `X-Image-Height`, and `X-Display-*` geometry headers (`If-None-Match` returns `304 Not Modified`); when `monitor=<id>` is set, bypasses primary cache and returns the target monitor's JPEG, weak monitor `ETag`, and monitor `X-Display-*` headers |
 | `GET /media/crop` | `x`, `y`, `w`, `h`, `q` (`1..=100`, default `85`), `seq` (optional) | Crop a region from the current or cached `seq` frame as JPEG |
 | `GET /media/delta` | `since` (optional `seq`), `q` (`1..=100`, default `75`), `max_w` (`64..=3840`, default `1280`) | JSON tile delta (`{ seq, unchanged, width, height, changed_ratio, dirty_rects, changed_tiles, total_tiles, jpeg_bytes_len }`) against cached `since` frame (falls back to full-frame if `since` is absent, evicted, or resized) |
 | `GET /media/history` | `limit` (optional) | List recent cached frame metadata (`seq`, `timestamp_ms`, `width`, `height`) |

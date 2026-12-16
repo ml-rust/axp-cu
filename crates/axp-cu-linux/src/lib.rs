@@ -5,6 +5,7 @@
 
 pub mod a11y;
 pub mod a11y_dbus;
+pub mod a11y_events;
 pub mod backend;
 pub mod capture;
 pub mod input;

@@ -363,6 +363,9 @@ impl SnapshotBuilder {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use linux_dbus::connect_atspi_bus;
+
+#[cfg(target_os = "linux")]
 mod linux_dbus {
     use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -411,7 +414,7 @@ mod linux_dbus {
         msg.body().deserialize::<R>().ok()
     }
 
-    async fn connect_atspi_bus(deadline: tokio::time::Instant) -> CuResult<Connection> {
+    pub(crate) async fn connect_atspi_bus(deadline: tokio::time::Instant) -> CuResult<Connection> {
         let addr = if let Some(env_addr) = std::env::var("AT_SPI_BUS_ADDRESS")
             .ok()
             .and_then(|s| sanitize_bus_address(&s))

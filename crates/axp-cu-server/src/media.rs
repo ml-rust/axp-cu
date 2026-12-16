@@ -41,6 +41,8 @@ const MAX_PNG_BURST_FRAMES: usize = 3;
 struct ScreenQuery {
     q: Option<u8>,
     max_w: Option<u32>,
+    #[serde(default)]
+    monitor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -186,6 +188,12 @@ pub struct MediaCache<B> {
 }
 
 impl<B> MediaCache<B> {
+    /// Returns a reference to the underlying screen capture backend.
+    #[must_use]
+    pub fn backend(&self) -> &Arc<B> {
+        &self.backend
+    }
+
     /// Creates a new empty cache backed by `backend`.
     #[must_use]
     pub fn new(backend: Arc<B>) -> Self {
@@ -1076,6 +1084,108 @@ fn if_none_match_value_matches(raw: &str, seq_str: &str) -> bool {
     false
 }
 
+async fn handle_monitor_screen_jpg<B: ScreenCapture + Send + Sync + 'static>(
+    backend: &B,
+    monitor_id: &str,
+    q: u8,
+    max_w: u32,
+) -> Response {
+    let (rgb, width, height, hash, display) = match backend.capture_monitor_raw(monitor_id).await {
+        Ok(Some(raw)) => {
+            let (rgb, hash) = convert_and_hash_rgb8(&raw.bytes, raw.format);
+            (rgb, raw.width, raw.height, hash, raw.display)
+        }
+        Ok(None) | Err(_) => match backend.capture_monitor(monitor_id).await {
+            Ok(shot) => {
+                let decoded = match image::load_from_memory(&shot.bytes) {
+                    Ok(img) => img.to_rgb8(),
+                    Err(err) => {
+                        return (StatusCode::BAD_GATEWAY, format!("decode error: {err}"))
+                            .into_response();
+                    }
+                };
+                let w = decoded.width();
+                let h = decoded.height();
+                let rgb = decoded.into_raw();
+                let hash = hash_frame(&rgb);
+                (
+                    rgb,
+                    w,
+                    h,
+                    hash,
+                    Some(DisplayGeometry::from_dimensions(w, h)),
+                )
+            }
+            Err(err) => return (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
+        },
+    };
+
+    let (img_w, img_h) = resized_dimensions(width, height, max_w);
+    let jpeg = match encode_jpeg_from_rgb(&rgb, width, height, q, max_w) {
+        Ok(jpeg) => jpeg,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    };
+
+    let sanitized_id: String = monitor_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let etag_str = format!("W/\"mon-{sanitized_id}-{hash:016x}\"");
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(etag) = HeaderValue::from_str(&etag_str) {
+        resp_headers.insert(header::ETAG, etag);
+    }
+    resp_headers.insert(
+        HeaderName::from_static("x-image-width"),
+        header_value_or_zero(img_w),
+    );
+    resp_headers.insert(
+        HeaderName::from_static("x-image-height"),
+        header_value_or_zero(img_h),
+    );
+    if let Some(d) = display {
+        let (phys_w, phys_h) = d.effective_physical_size();
+        resp_headers.insert(
+            HeaderName::from_static("x-display-origin-x"),
+            header_value_or_zero(d.origin_x),
+        );
+        resp_headers.insert(
+            HeaderName::from_static("x-display-origin-y"),
+            header_value_or_zero(d.origin_y),
+        );
+        resp_headers.insert(
+            HeaderName::from_static("x-physical-width"),
+            header_value_or_zero(if phys_w > 0 { phys_w } else { width }),
+        );
+        resp_headers.insert(
+            HeaderName::from_static("x-physical-height"),
+            header_value_or_zero(if phys_h > 0 { phys_h } else { height }),
+        );
+        resp_headers.insert(
+            HeaderName::from_static("x-display-width-pt"),
+            header_value_or_zero(d.width_pt),
+        );
+        resp_headers.insert(
+            HeaderName::from_static("x-display-height-pt"),
+            header_value_or_zero(d.height_pt),
+        );
+        resp_headers.insert(
+            HeaderName::from_static("x-display-scale"),
+            header_value_or_zero(d.effective_scale()),
+        );
+    }
+
+    (StatusCode::OK, resp_headers, jpeg).into_response()
+}
+
 async fn screen_jpg_handler<B: ScreenCapture + Send + Sync + 'static>(
     State(cache): State<Arc<MediaCache<B>>>,
     headers: HeaderMap,
@@ -1086,6 +1196,12 @@ async fn screen_jpg_handler<B: ScreenCapture + Send + Sync + 'static>(
         .max_w
         .unwrap_or(DEFAULT_MAX_WIDTH)
         .clamp(MIN_WIDTH, MAX_WIDTH);
+
+    if let Some(monitor_id) = &query.monitor
+        && !monitor_id.is_empty()
+    {
+        return handle_monitor_screen_jpg(cache.backend().as_ref(), monitor_id, q, max_w).await;
+    }
 
     let frame = match cache.get_or_refresh().await {
         Ok(frame) => frame,
@@ -1791,6 +1907,7 @@ mod tests {
             Query(ScreenQuery {
                 q: Some(75),
                 max_w: Some(1280),
+                monitor: None,
             }),
         )
         .await;
@@ -1812,6 +1929,7 @@ mod tests {
             Query(ScreenQuery {
                 q: None,
                 max_w: None,
+                monitor: None,
             }),
         )
         .await;
@@ -1837,6 +1955,7 @@ mod tests {
             Query(ScreenQuery {
                 q: None,
                 max_w: None,
+                monitor: None,
             }),
         )
         .await;
@@ -1862,6 +1981,7 @@ mod tests {
             Query(ScreenQuery {
                 q: None,
                 max_w: None,
+                monitor: None,
             }),
         )
         .await;
@@ -2197,6 +2317,7 @@ mod tests {
             Query(ScreenQuery {
                 q: Some(75),
                 max_w: Some(1280),
+                monitor: None,
             }),
         )
         .await;
@@ -2247,6 +2368,7 @@ mod tests {
             Query(ScreenQuery {
                 q: Some(75),
                 max_w: Some(1280),
+                monitor: None,
             }),
         )
         .await;
@@ -2457,6 +2579,7 @@ mod tests {
             Query(ScreenQuery {
                 q: Some(75),
                 max_w: Some(80),
+                monitor: None,
             }),
         )
         .await;

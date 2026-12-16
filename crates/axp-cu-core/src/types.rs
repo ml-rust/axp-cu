@@ -659,6 +659,19 @@ pub struct A11ySnapshot {
     pub truncated: bool,
 }
 
+/// Metadata for a single display monitor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    /// Stable backend-assigned monitor identifier (e.g. `"monitor-0"` or `"primary"`).
+    pub id: String,
+    /// Human-readable monitor or output name.
+    pub name: String,
+    /// Whether this monitor is the primary display.
+    pub is_primary: bool,
+    /// Display geometry and coordinate mapping metadata for this monitor.
+    pub geometry: DisplayGeometry,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,5 +911,18 @@ mod tests {
         assert_eq!(m.pid, Some(1234));
 
         assert!(match_window(&windows, "nonexistent").is_none());
+    }
+
+    #[test]
+    fn monitor_info_serde_round_trip() {
+        let info = MonitorInfo {
+            id: "monitor-0".to_string(),
+            name: "DP-1".to_string(),
+            is_primary: true,
+            geometry: DisplayGeometry::default(),
+        };
+        let json = serde_json::to_string(&info).expect("serialize MonitorInfo");
+        let decoded: MonitorInfo = serde_json::from_str(&json).expect("deserialize MonitorInfo");
+        assert_eq!(decoded, info);
     }
 }

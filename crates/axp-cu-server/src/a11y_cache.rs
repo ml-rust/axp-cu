@@ -28,6 +28,7 @@ struct A11yCacheState {
     next_seq: u64,
     captured_gen: u64,
     history: VecDeque<CachedA11y>,
+    last_refresh_completed: Option<std::time::Instant>,
 }
 
 /// Single-flight accessibility snapshot cache with bounded history and proactive invalidation.
@@ -58,6 +59,7 @@ impl<B> A11yCache<B> {
                 next_seq: 1,
                 captured_gen: 0,
                 history: VecDeque::with_capacity(MAX_HISTORY),
+                last_refresh_completed: None,
             }),
             invalidation_gen: AtomicU64::new(1),
             filter,
@@ -113,6 +115,19 @@ impl<B> A11yCache<B> {
             .then(|| state.history.back().map(|entry| entry.seq))
             .flatten()
     }
+
+    /// Returns `true` if a refresh is currently in progress.
+    #[must_use]
+    pub fn is_refreshing(&self) -> bool {
+        self.refresh_lock.try_lock().is_err()
+    }
+
+    /// Returns the timestamp when the most recent refresh completed, if any.
+    #[must_use]
+    pub fn last_refresh_completed(&self) -> Option<std::time::Instant> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state.last_refresh_completed
+    }
 }
 
 impl<B: A11yReader + Send + Sync + 'static> A11yCache<B> {
@@ -127,10 +142,15 @@ impl<B: A11yReader + Send + Sync + 'static> A11yCache<B> {
         self.refresh_inner().await
     }
 
+    /// Marks the cache dirty without spawning a background prefetch.
+    pub fn invalidate(&self) {
+        self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Marks the cache dirty and spawns a background prefetch when running on a
     /// multi-threaded Tokio runtime.
     pub fn invalidate_and_prefetch(self: &Arc<Self>) {
-        self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
+        self.invalidate();
         if let Ok(handle) = tokio::runtime::Handle::try_current()
             && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         {
@@ -157,6 +177,7 @@ impl<B: A11yReader + Send + Sync + 'static> A11yCache<B> {
 
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         state.captured_gen = state.captured_gen.max(capture_gen);
+        state.last_refresh_completed = Some(std::time::Instant::now());
         if let Some(prev) = state
             .history
             .back()
@@ -420,5 +441,18 @@ mod tests {
             assert_eq!(entry.seq, kept);
             assert_eq!(entry.compact.nodes[0].name, format!("Btn-{kept}"));
         }
+    }
+
+    #[tokio::test]
+    async fn last_refresh_completed_tracks_initial_none_and_post_refresh_some() {
+        let backend = Arc::new(MockA11y::new(snap_with_button("Btn-0")));
+        let cache = A11yCache::new(backend);
+
+        assert!(cache.last_refresh_completed().is_none());
+        assert!(!cache.is_refreshing());
+
+        let _ = cache.get_or_refresh().await.expect("initial refresh");
+        assert!(cache.last_refresh_completed().is_some());
+        assert!(!cache.is_refreshing());
     }
 }
