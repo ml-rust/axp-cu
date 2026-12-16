@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "plugins/*"]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -31,15 +31,15 @@ axp-proto = "0.10"
 axp-core = "0.10"
 axp-transport = "0.10"
 
-axp-cu-core = { version = "0.9.0", path = "crates/axp-cu-core" }
-axp-cu-reactive = { version = "0.9.0", path = "crates/axp-cu-reactive" }
-axp-cu-linux = { version = "0.9.0", path = "crates/axp-cu-linux" }
-axp-cu-macos = { version = "0.9.0", path = "crates/axp-cu-macos" }
-axp-cu-osworld = { version = "0.9.0", path = "crates/axp-cu-osworld" }
-axp-cu-windows = { version = "0.9.0", path = "crates/axp-cu-windows" }
-axp-cu-plugin-office = { version = "0.9.0", path = "plugins/office" }
-axp-cu-plugin-browser = { version = "0.9.0", path = "plugins/browser" }
-axp-cu-plugin-voice = { version = "0.9.0", path = "plugins/voice" }
+axp-cu-core = { version = "0.10.0", path = "crates/axp-cu-core" }
+axp-cu-reactive = { version = "0.10.0", path = "crates/axp-cu-reactive" }
+axp-cu-linux = { version = "0.10.0", path = "crates/axp-cu-linux" }
+axp-cu-macos = { version = "0.10.0", path = "crates/axp-cu-macos" }
+axp-cu-osworld = { version = "0.10.0", path = "crates/axp-cu-osworld" }
+axp-cu-windows = { version = "0.10.0", path = "crates/axp-cu-windows" }
+axp-cu-plugin-office = { version = "0.10.0", path = "plugins/office" }
+axp-cu-plugin-browser = { version = "0.10.0", path = "plugins/browser" }
+axp-cu-plugin-voice = { version = "0.10.0", path = "plugins/voice" }
 
 
 [workspace.lints.clippy]
