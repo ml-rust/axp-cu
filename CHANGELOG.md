@@ -6,6 +6,16 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-16
+
+### Added
+- **User-takeover safety monitor.** `axp-cu-core` now provides `UserTakeoverMonitor` to detect physical user mouse drift (with in-flight agent drag suppression) and global double-Escape killswitch presses (`ScreenCapture::is_escape_pressed`), letting desktop apps pause automation immediately when a human takes over.
+- **Pre-click pixel-patch verification.** Added `verify_patch(frame_a, frame_b, x, y, config)` in `axp-cu-core` so library callers can verify local pixels around a target coordinate did not shift between planning and click injection without full-frame allocation.
+- **Continuous change-gated frame stream.** Added `ScreenStream` in `axp-cu-core` to keep the latest `RawFrame` warm in memory via a `tokio::sync::watch` channel (~0 ms on-demand reads) with luma-grid change-gating and adaptive idle backoff.
+- **Structured OS permissions check API.** Added `PermissionReport` (`PermissionState`, `PermissionCheck`) and `ScreenCapture::check_permissions()` across Linux, macOS, Windows, OSWorld, `HostBackend`, and `axp-cu-server doctor` so embedders can inspect Screen Recording, Accessibility, and Input readiness without platform FFI boilerplate.
+- **Focus-free background accessibility actions.** Added `A11yReader::a11y_invoke` and `a11y_set_value` with native Linux D-Bus AT-SPI2 support (`Action.DoAction` / `EditableText.SetTextContents`) and `ui_a11y_invoke` / `ui_a11y_set_value` capabilities in `axp-cu-server`.
+- **Cached `desktop://scene?since=<seq>` reads.** `desktop://scene` now includes a monotonic `seq` and short-circuits unchanged frames (`{"seq": ..., "unchanged": true}`) before running OCR or window/cursor probes.
+
 ## [0.8.0] - 2026-12-16
 
 ### Added
@@ -126,7 +136,8 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Desktop input.** The Windows, macOS, and Linux backends check input before passing it to platform tools.
 - **Protocol routes.** JPEG endpoints use `/media/*`. JSON-RPC commands use `/`.
 
-[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/ml-rust/axp-cu/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/ml-rust/axp-cu/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/ml-rust/axp-cu/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/ml-rust/axp-cu/compare/v0.5.0...v0.6.0
