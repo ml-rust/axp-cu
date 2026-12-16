@@ -24,7 +24,8 @@ pub mod types;
 
 pub use a11y_delta::{
     A11yDelta, A11yFilter, CompactA11yNode, CompactA11ySnapshot, compact_a11y_snapshot,
-    compute_a11y_delta, hash_a11y_snapshot, is_interactive_role,
+    compute_a11y_delta, format_compact_lines, format_delta_lines, hash_a11y_snapshot,
+    is_interactive_role,
 };
 pub use coherence::{
     CoherenceVerification, CompletionStage, DEFAULT_POSTCONDITION_POLL_MS,

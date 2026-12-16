@@ -1,6 +1,6 @@
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, ExecResult, InputInjector,
-    RawFrame, ScreenCapture, Screenshot, ShellExecutor,
+    A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, CursorState, ExecResult,
+    InputInjector, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo,
 };
 use axp_cu_linux::LinuxBackend;
 use axp_cu_macos::MacOsBackend;
@@ -80,6 +80,24 @@ impl ScreenCapture for CuBackend {
             Self::Windows(b) => b.capture_raw(),
         }
     }
+
+    fn cursor_state(&self) -> BoxFuture<'_, CuResult<Option<CursorState>>> {
+        match self {
+            Self::OsWorld(b) => b.cursor_state(),
+            Self::Linux(b) => b.cursor_state(),
+            Self::MacOs(b) => b.cursor_state(),
+            Self::Windows(b) => b.cursor_state(),
+        }
+    }
+
+    fn active_window(&self) -> BoxFuture<'_, CuResult<Option<WindowInfo>>> {
+        match self {
+            Self::OsWorld(b) => b.active_window(),
+            Self::Linux(b) => b.active_window(),
+            Self::MacOs(b) => b.active_window(),
+            Self::Windows(b) => b.active_window(),
+        }
+    }
 }
 
 impl InputInjector for CuBackend {
@@ -122,6 +140,120 @@ impl InputInjector for CuBackend {
             Self::Linux(b) => b.scroll(x, y, clicks),
             Self::MacOs(b) => b.scroll(x, y, clicks),
             Self::Windows(b) => b.scroll(x, y, clicks),
+        }
+    }
+
+    fn mouse_move(&self, x: i32, y: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::OsWorld(b) => b.mouse_move(x, y),
+            Self::Linux(b) => b.mouse_move(x, y),
+            Self::MacOs(b) => b.mouse_move(x, y),
+            Self::Windows(b) => b.mouse_move(x, y),
+        }
+    }
+
+    fn mouse_move_rel(&self, dx: i32, dy: i32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::OsWorld(b) => b.mouse_move_rel(dx, dy),
+            Self::Linux(b) => b.mouse_move_rel(dx, dy),
+            Self::MacOs(b) => b.mouse_move_rel(dx, dy),
+            Self::Windows(b) => b.mouse_move_rel(dx, dy),
+        }
+    }
+
+    fn mouse_down(
+        &self,
+        x: i32,
+        y: i32,
+        button: ClickButton,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::OsWorld(b) => b.mouse_down(x, y, button),
+            Self::Linux(b) => b.mouse_down(x, y, button),
+            Self::MacOs(b) => b.mouse_down(x, y, button),
+            Self::Windows(b) => b.mouse_down(x, y, button),
+        }
+    }
+
+    fn mouse_up(&self, x: i32, y: i32, button: ClickButton) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::OsWorld(b) => b.mouse_up(x, y, button),
+            Self::Linux(b) => b.mouse_up(x, y, button),
+            Self::MacOs(b) => b.mouse_up(x, y, button),
+            Self::Windows(b) => b.mouse_up(x, y, button),
+        }
+    }
+
+    fn mouse_drag(
+        &self,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: ClickButton,
+        duration_ms: u32,
+        steps: u16,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::OsWorld(b) => {
+                b.mouse_drag(from_x, from_y, to_x, to_y, button, duration_ms, steps)
+            }
+            Self::Linux(b) => b.mouse_drag(from_x, from_y, to_x, to_y, button, duration_ms, steps),
+            Self::MacOs(b) => b.mouse_drag(from_x, from_y, to_x, to_y, button, duration_ms, steps),
+            Self::Windows(b) => {
+                b.mouse_drag(from_x, from_y, to_x, to_y, button, duration_ms, steps)
+            }
+        }
+    }
+
+    fn key_press(&self, key: &str, hold_ms: u32) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::OsWorld(b) => b.key_press(key, hold_ms),
+            Self::Linux(b) => b.key_press(key, hold_ms),
+            Self::MacOs(b) => b.key_press(key, hold_ms),
+            Self::Windows(b) => b.key_press(key, hold_ms),
+        }
+    }
+
+    fn key_down(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::OsWorld(b) => b.key_down(key),
+            Self::Linux(b) => b.key_down(key),
+            Self::MacOs(b) => b.key_down(key),
+            Self::Windows(b) => b.key_down(key),
+        }
+    }
+
+    fn key_up(&self, key: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::OsWorld(b) => b.key_up(key),
+            Self::Linux(b) => b.key_up(key),
+            Self::MacOs(b) => b.key_up(key),
+            Self::Windows(b) => b.key_up(key),
+        }
+    }
+
+    fn type_text_with_mode(
+        &self,
+        text: &str,
+        press_enter: bool,
+        mode: TypeMode,
+        restore_clipboard: bool,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::OsWorld(b) => b.type_text_with_mode(text, press_enter, mode, restore_clipboard),
+            Self::Linux(b) => b.type_text_with_mode(text, press_enter, mode, restore_clipboard),
+            Self::MacOs(b) => b.type_text_with_mode(text, press_enter, mode, restore_clipboard),
+            Self::Windows(b) => b.type_text_with_mode(text, press_enter, mode, restore_clipboard),
+        }
+    }
+
+    fn release_all_inputs(&self) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::OsWorld(b) => b.release_all_inputs(),
+            Self::Linux(b) => b.release_all_inputs(),
+            Self::MacOs(b) => b.release_all_inputs(),
+            Self::Windows(b) => b.release_all_inputs(),
         }
     }
 }

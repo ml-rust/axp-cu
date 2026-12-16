@@ -403,6 +403,104 @@ pub fn compute_a11y_delta(
     }
 }
 
+fn sanitize_line_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' | '\r' => out.push(' '),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn format_node_line(node: &CompactA11yNode) -> String {
+    use std::fmt::Write as _;
+
+    let mut line = String::new();
+    let _ = write!(line, "{} {}", node.id, node.role);
+    if !node.name.is_empty() {
+        let _ = write!(line, " \"{}\"", sanitize_line_value(&node.name));
+    }
+    let [x, y, w, h] = node.bounds;
+    let _ = write!(line, " [{x},{y},{w},{h}]");
+    if !node.text.is_empty() {
+        let _ = write!(line, " v=\"{}\"", sanitize_line_value(&node.text));
+    }
+    line
+}
+
+/// Formats a [`CompactA11ySnapshot`] as a compact, line-delimited text representation.
+#[must_use]
+pub fn format_compact_lines(snap: &CompactA11ySnapshot) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "#total={} kept={} truncated={}",
+        snap.total_nodes,
+        snap.nodes.len(),
+        snap.truncated
+    );
+    for node in &snap.nodes {
+        out.push('\n');
+        out.push_str(&format_node_line(node));
+    }
+    out
+}
+
+/// Formats an [`A11yDelta`] as a compact, line-delimited text representation.
+///
+/// When `delta.unchanged` is `true`, only the single header line is emitted.
+#[must_use]
+pub fn format_delta_lines(delta: &A11yDelta) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let base = delta
+        .since_seq
+        .map_or_else(|| "none".to_string(), |s| s.to_string());
+    let _ = write!(
+        out,
+        "#seq={} base={} unchanged={} full={} +{} ~{} -{}",
+        delta.seq,
+        base,
+        delta.unchanged,
+        delta.full_reset,
+        delta.added.len(),
+        delta.changed.len(),
+        delta.removed.len()
+    );
+
+    if delta.unchanged {
+        return out;
+    }
+
+    if delta.full_reset {
+        for node in &delta.added {
+            out.push('\n');
+            out.push_str(&format_node_line(node));
+        }
+        return out;
+    }
+
+    for node in &delta.added {
+        out.push_str("\n+ ");
+        out.push_str(&format_node_line(node));
+    }
+    for node in &delta.changed {
+        out.push_str("\n~ ");
+        out.push_str(&format_node_line(node));
+    }
+    if !delta.removed.is_empty() {
+        out.push_str("\n- ");
+        out.push_str(&delta.removed.join(" "));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,5 +774,120 @@ mod tests {
 
         let delta = compute_a11y_delta(Some(&prev), &curr, 2, Some(1));
         assert_eq!(delta.removed, vec!["deadbeef".to_string()]);
+    }
+
+    #[test]
+    fn format_compact_lines_escapes_and_omits_empty_fields() {
+        let snap = CompactA11ySnapshot {
+            nodes: vec![
+                CompactA11yNode {
+                    id: "a1".to_string(),
+                    role: "push-button".to_string(),
+                    name: "Save\n\"Now\"".to_string(),
+                    text: "val\r\n1".to_string(),
+                    bounds: [10, 20, 80, 30],
+                },
+                CompactA11yNode {
+                    id: "b2".to_string(),
+                    role: "text".to_string(),
+                    name: String::new(),
+                    text: String::new(),
+                    bounds: [0, 0, 100, 20],
+                },
+            ],
+            truncated: false,
+            total_nodes: 2,
+        };
+
+        let formatted = format_compact_lines(&snap);
+        let lines: Vec<&str> = formatted.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "#total=2 kept=2 truncated=false");
+        assert_eq!(
+            lines[1],
+            "a1 push-button \"Save \\\"Now\\\"\" [10,20,80,30] v=\"val  1\""
+        );
+        assert_eq!(lines[2], "b2 text [0,0,100,20]");
+    }
+
+    #[test]
+    fn format_delta_lines_unchanged_is_single_line() {
+        let delta = A11yDelta {
+            seq: 5,
+            since_seq: Some(4),
+            unchanged: true,
+            full_reset: false,
+            added: Vec::new(),
+            changed: Vec::new(),
+            removed: Vec::new(),
+            total_nodes: 12,
+        };
+
+        let formatted = format_delta_lines(&delta);
+        assert_eq!(
+            formatted,
+            "#seq=5 base=4 unchanged=true full=false +0 ~0 -0"
+        );
+        assert!(!formatted.contains('\n'));
+    }
+
+    #[test]
+    fn format_delta_lines_incremental_and_full_reset() {
+        let added_node = CompactA11yNode {
+            id: "n1".to_string(),
+            role: "push-button".to_string(),
+            name: "OK".to_string(),
+            text: String::new(),
+            bounds: [1, 2, 3, 4],
+        };
+        let changed_node = CompactA11yNode {
+            id: "n2".to_string(),
+            role: "text".to_string(),
+            name: "Input".to_string(),
+            text: "abc".to_string(),
+            bounds: [5, 6, 7, 8],
+        };
+
+        let inc = A11yDelta {
+            seq: 3,
+            since_seq: Some(2),
+            unchanged: false,
+            full_reset: false,
+            added: vec![added_node.clone()],
+            changed: vec![changed_node],
+            removed: vec!["old1".to_string(), "old2".to_string()],
+            total_nodes: 2,
+        };
+        let inc_str = format_delta_lines(&inc);
+        let inc_lines: Vec<&str> = inc_str.lines().collect();
+        assert_eq!(
+            inc_lines,
+            vec![
+                "#seq=3 base=2 unchanged=false full=false +1 ~1 -2",
+                "+ n1 push-button \"OK\" [1,2,3,4]",
+                "~ n2 text \"Input\" [5,6,7,8] v=\"abc\"",
+                "- old1 old2",
+            ]
+        );
+
+        let full = A11yDelta {
+            seq: 1,
+            since_seq: None,
+            unchanged: false,
+            full_reset: true,
+            added: vec![added_node],
+            changed: Vec::new(),
+            removed: Vec::new(),
+            total_nodes: 1,
+        };
+        let full_str = format_delta_lines(&full);
+        let full_lines: Vec<&str> = full_str.lines().collect();
+        assert_eq!(
+            full_lines,
+            vec![
+                "#seq=1 base=none unchanged=false full=true +1 ~0 -0",
+                "n1 push-button \"OK\" [1,2,3,4]",
+            ]
+        );
     }
 }

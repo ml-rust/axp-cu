@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use axp_core::StateProvider;
-use axp_cu_core::{A11yReader, CompactA11ySnapshot, CuError, compute_a11y_delta};
+use axp_cu_core::{
+    A11yReader, CompactA11ySnapshot, CuError, compute_a11y_delta, format_compact_lines,
+    format_delta_lines,
+};
 use axp_proto::{StateEntry, StateSummary};
 use serde::Serialize;
 use serde_json::json;
@@ -11,14 +14,24 @@ use crate::a11y_cache::A11yCache;
 const A11Y_URI: &str = "desktop://a11y";
 const A11Y_COMPACT_URI: &str = "desktop://a11y/compact";
 const A11Y_DELTA_URI: &str = "desktop://a11y/delta";
-const A11Y_DELTA_QUERY_PREFIX: &str = "desktop://a11y/delta?";
 const LISTED_URIS: [&str; 3] = [A11Y_URI, A11Y_COMPACT_URI, A11Y_DELTA_URI];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum A11yFormat {
+    Json,
+    Lines,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum A11yRoute {
     Raw,
-    Compact,
-    Delta { since: Option<u64> },
+    Compact {
+        format: A11yFormat,
+    },
+    Delta {
+        since: Option<u64>,
+        format: A11yFormat,
+    },
 }
 
 #[derive(Serialize)]
@@ -28,30 +41,59 @@ struct CompactStatePayload<'a> {
     snapshot: &'a CompactA11ySnapshot,
 }
 
-fn parse_a11y_uri(uri: &str) -> Option<A11yRoute> {
-    match uri {
-        A11Y_URI => Some(A11yRoute::Raw),
-        A11Y_COMPACT_URI => Some(A11yRoute::Compact),
-        A11Y_DELTA_URI => Some(A11yRoute::Delta { since: None }),
-        other => {
-            let query = other.strip_prefix(A11Y_DELTA_QUERY_PREFIX)?;
-            if query.is_empty() {
-                return Some(A11yRoute::Delta { since: None });
-            }
-            let mut since: Option<u64> = None;
-            for pair in query.split('&') {
-                let (key, val) = pair.split_once('=')?;
-                if key != "since"
-                    || since.is_some()
-                    || val.is_empty()
-                    || !val.bytes().all(|b| b.is_ascii_digit())
-                {
+fn parse_query_params(query: &str, allow_since: bool) -> Option<(Option<u64>, A11yFormat)> {
+    if query.is_empty() {
+        return Some((None, A11yFormat::Json));
+    }
+    let mut since: Option<u64> = None;
+    let mut format: Option<A11yFormat> = None;
+    for pair in query.split('&') {
+        let (key, val) = pair.split_once('=')?;
+        match key {
+            "since" if allow_since => {
+                if since.is_some() || val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
                 since = Some(val.parse::<u64>().ok()?);
             }
-            Some(A11yRoute::Delta { since })
+            "format" => {
+                if format.is_some() {
+                    return None;
+                }
+                format = Some(match val {
+                    "json" => A11yFormat::Json,
+                    "lines" => A11yFormat::Lines,
+                    _ => return None,
+                });
+            }
+            _ => return None,
         }
+    }
+    Some((since, format.unwrap_or(A11yFormat::Json)))
+}
+
+fn parse_a11y_uri(uri: &str) -> Option<A11yRoute> {
+    let (base, query) = match uri.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (uri, None),
+    };
+    match base {
+        A11Y_URI if query.is_none() => Some(A11yRoute::Raw),
+        A11Y_COMPACT_URI => {
+            let (_, format) = match query {
+                Some(q) => parse_query_params(q, false)?,
+                None => (None, A11yFormat::Json),
+            };
+            Some(A11yRoute::Compact { format })
+        }
+        A11Y_DELTA_URI => {
+            let (since, format) = match query {
+                Some(q) => parse_query_params(q, true)?,
+                None => (None, A11yFormat::Json),
+            };
+            Some(A11yRoute::Delta { since, format })
+        }
+        _ => None,
     }
 }
 
@@ -130,11 +172,20 @@ impl<B: A11yReader + Send + Sync + 'static> StateProvider for DesktopA11yProvide
 
         let value = match route {
             A11yRoute::Raw => serde_json::to_value(curr.raw.as_ref()),
-            A11yRoute::Compact => serde_json::to_value(CompactStatePayload {
+            A11yRoute::Compact {
+                format: A11yFormat::Json,
+            } => serde_json::to_value(CompactStatePayload {
                 seq: curr.seq,
                 snapshot: curr.compact.as_ref(),
             }),
-            A11yRoute::Delta { since } => {
+            A11yRoute::Compact {
+                format: A11yFormat::Lines,
+            } => Ok(json!({
+                "seq": curr.seq,
+                "format": "lines",
+                "text": format_compact_lines(curr.compact.as_ref()),
+            })),
+            A11yRoute::Delta { since, format } => {
                 let prev_owned = since.and_then(|s| {
                     if s == curr.seq {
                         None
@@ -148,7 +199,15 @@ impl<B: A11yReader + Send + Sync + 'static> StateProvider for DesktopA11yProvide
                     prev_owned.as_ref().map(|p| p.compact.as_ref())
                 };
                 let delta = compute_a11y_delta(prev_ref, curr.compact.as_ref(), curr.seq, since);
-                serde_json::to_value(&delta)
+                match format {
+                    A11yFormat::Json => serde_json::to_value(&delta),
+                    A11yFormat::Lines => Ok(json!({
+                        "seq": delta.seq,
+                        "format": "lines",
+                        "unchanged": delta.unchanged,
+                        "text": format_delta_lines(&delta),
+                    })),
+                }
             }
         }
         .unwrap_or_else(|e| json!({ "error": e.to_string(), "nodes": [] }));
@@ -378,5 +437,41 @@ mod tests {
                 .read("desktop://a11y/delta?since=1&since=2")
                 .is_none()
         );
+        assert!(provider.read("desktop://a11y/compact?format=xml").is_none());
+        assert!(provider.read("desktop://a11y/compact?since=1").is_none());
+
+        // 9. format=lines works for compact and delta (order-independent query params).
+        let compact_lines_entry = provider
+            .read("desktop://a11y/compact?format=lines")
+            .expect("compact lines");
+        assert_eq!(compact_lines_entry.value["format"], "lines");
+        assert_eq!(compact_lines_entry.value["seq"], 20);
+        let compact_text = compact_lines_entry.value["text"]
+            .as_str()
+            .expect("text string");
+        assert!(compact_text.starts_with("#total="));
+
+        let delta_unchanged = provider
+            .read("desktop://a11y/delta?format=lines&since=20")
+            .expect("delta lines unchanged");
+        assert_eq!(delta_unchanged.value["format"], "lines");
+        assert_eq!(delta_unchanged.value["seq"], 20);
+        assert_eq!(delta_unchanged.value["unchanged"], true);
+        let unchanged_text = delta_unchanged.value["text"].as_str().expect("text string");
+        assert_eq!(
+            unchanged_text,
+            "#seq=20 base=20 unchanged=true full=false +0 ~0 -0"
+        );
+
+        let delta_lines_entry = provider
+            .read("desktop://a11y/delta?format=lines&since=19")
+            .expect("delta lines");
+        assert_eq!(delta_lines_entry.value["format"], "lines");
+        assert_eq!(delta_lines_entry.value["seq"], 20);
+        assert_eq!(delta_lines_entry.value["unchanged"], false);
+        let delta_text = delta_lines_entry.value["text"]
+            .as_str()
+            .expect("text string");
+        assert!(delta_text.starts_with("#seq=20 base=19 unchanged=false"));
     }
 }
