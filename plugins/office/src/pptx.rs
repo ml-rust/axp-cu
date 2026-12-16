@@ -296,7 +296,7 @@ try:
     lo_pids = [int(p) for p in pg.stdout.split() if p.isdigit()]
 except OSError:
     lo_pids = []
-if had_lock or lo_pids:
+if had_lock:
     for pid in lo_pids:
         try:
             os.kill(pid, signal.SIGTERM)
@@ -1020,5 +1020,11 @@ with zipfile.ZipFile(sys.argv[1], "r") as zf:
         assert!(leftovers.is_empty(), "temp file leaked: {leftovers:?}");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn edit_script_only_kills_soffice_when_had_lock() {
+        assert!(EDIT_SLIDES_SCRIPT.contains("if had_lock:"));
+        assert!(!EDIT_SLIDES_SCRIPT.contains("if had_lock or lo_pids:"));
     }
 }

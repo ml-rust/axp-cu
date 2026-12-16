@@ -1078,6 +1078,7 @@ where
     {
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
         builder = builder.capability(
             "ui_mouse_down",
             "Press and hold a mouse button at screen coordinates (x, y)",
@@ -1099,6 +1100,7 @@ where
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
+                let ac = ac.clone();
                 let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let x = require_coord_f64(args, "x")?;
@@ -1132,6 +1134,7 @@ where
                         .mouse_down(target.input_x, target.input_y, button)
                         .await
                         .map_err(map_cu_err)?;
+                    invalidate_caches(mc.as_ref(), ac.as_ref());
                     InProcessOutput::json(&res)
                 })
             },
@@ -1141,6 +1144,7 @@ where
     {
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
         builder = builder.capability(
             "ui_mouse_up",
             "Release a held mouse button at screen coordinates (x, y)",
@@ -1162,6 +1166,7 @@ where
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
+                let ac = ac.clone();
                 let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let x = require_coord_f64(args, "x")?;
@@ -1195,6 +1200,7 @@ where
                         .mouse_up(target.input_x, target.input_y, button)
                         .await
                         .map_err(map_cu_err)?;
+                    invalidate_caches(mc.as_ref(), ac.as_ref());
                     InProcessOutput::json(&res)
                 })
             },
@@ -1401,6 +1407,8 @@ where
 
     {
         let b = Arc::clone(&backend);
+        let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
         builder = builder.capability(
             "ui_key_down",
             "Press and hold a keyboard key without releasing it",
@@ -1414,6 +1422,8 @@ where
             }),
             move |args, ctx| {
                 let b = Arc::clone(&b);
+                let mc = mc.clone();
+                let ac = ac.clone();
                 let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let key = require_str(args, "key")?;
@@ -1421,6 +1431,7 @@ where
                         return dry_run_output("ui_key_down", args);
                     }
                     let res = b.key_down(key).await.map_err(map_cu_err)?;
+                    invalidate_caches(mc.as_ref(), ac.as_ref());
                     InProcessOutput::json(&res)
                 })
             },
@@ -1429,6 +1440,8 @@ where
 
     {
         let b = Arc::clone(&backend);
+        let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
         builder = builder.capability(
             "ui_key_up",
             "Release a previously held keyboard key",
@@ -1442,6 +1455,8 @@ where
             }),
             move |args, ctx| {
                 let b = Arc::clone(&b);
+                let mc = mc.clone();
+                let ac = ac.clone();
                 let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let key = require_str(args, "key")?;
@@ -1449,6 +1464,7 @@ where
                         return dry_run_output("ui_key_up", args);
                     }
                     let res = b.key_up(key).await.map_err(map_cu_err)?;
+                    invalidate_caches(mc.as_ref(), ac.as_ref());
                     InProcessOutput::json(&res)
                 })
             },
@@ -1457,6 +1473,8 @@ where
 
     {
         let b = Arc::clone(&backend);
+        let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
         builder = builder.capability(
             "ui_release_all",
             "Release all currently held mouse buttons and keyboard keys",
@@ -1467,12 +1485,15 @@ where
             }),
             move |args, ctx| {
                 let b = Arc::clone(&b);
+                let mc = mc.clone();
+                let ac = ac.clone();
                 let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     if is_dry_run {
                         return dry_run_output("ui_release_all", args);
                     }
                     let res = b.release_all_inputs().await.map_err(map_cu_err)?;
+                    invalidate_caches(mc.as_ref(), ac.as_ref());
                     InProcessOutput::json(&res)
                 })
             },

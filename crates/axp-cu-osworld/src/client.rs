@@ -176,7 +176,8 @@ fn normalize_pyautogui_key(key: &str) -> CuResult<String> {
         ));
     }
     if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_graphic() {
-        return Ok(trimmed.to_string());
+        let ch = trimmed.as_bytes()[0] as char;
+        return Ok(ch.to_ascii_lowercase().to_string());
     }
     let lower = trimmed.to_ascii_lowercase();
     let mapped = match lower.as_str() {
@@ -188,15 +189,30 @@ fn normalize_pyautogui_key(key: &str) -> CuResult<String> {
         "alt_r" | "ralt" | "option_r" => "altright",
         "meta" | "super" | "super_l" | "meta_l" | "cmd" | "windows" => "win",
         "super_r" | "meta_r" => "winright",
-        "return" => "enter",
+        "return" | "kp_enter" => "enter",
         "escape" => "esc",
+        "spacebar" => "space",
         "page_up" | "prior" => "pageup",
         "page_down" | "next" => "pagedown",
         "caps_lock" => "capslock",
         "num_lock" => "numlock",
         "scroll_lock" => "scrolllock",
         "print_screen" => "printscreen",
-        "back" => "backspace",
+        "back" | "bs" => "backspace",
+        "ins" => "insert",
+        "menu" => "apps",
+        "minus" => "-",
+        "equal" | "equals" => "=",
+        "plus" => "+",
+        "bracketleft" => "[",
+        "bracketright" => "]",
+        "backslash" => "\\",
+        "semicolon" => ";",
+        "apostrophe" | "quote" => "'",
+        "comma" => ",",
+        "period" => ".",
+        "slash" => "/",
+        "grave" | "backquote" => "`",
         other if PYAUTOGUI_NAMED_KEYS.contains(&other) => other,
         _ => {
             return Err(CuError::InvalidInput(format!(
@@ -347,6 +363,23 @@ impl OsWorldBackend {
     }
 }
 
+fn check_exec_result(res: ExecResult) -> CuResult<ExecResult> {
+    if res.status.eq_ignore_ascii_case("error") || res.returncode != 0 {
+        let msg = if !res.error.is_empty() {
+            res.error
+        } else if !res.output.is_empty() {
+            res.output
+        } else {
+            format!(
+                "guest execution failed (status={}, returncode={})",
+                res.status, res.returncode
+            )
+        };
+        return Err(CuError::Backend(msg));
+    }
+    Ok(res)
+}
+
 impl ScreenCapture for OsWorldBackend {
     fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
         Box::pin(async move {
@@ -373,7 +406,7 @@ impl InputInjector for OsWorldBackend {
             let btn_lit = python_str_literal(button.as_str());
             let code = format!("pyautogui.click(x={x}, y={y}, clicks={clicks}, button={btn_lit})");
             let payload = Self::py_execute_payload(&code);
-            post_execute(&self.client, &self.vm_url, &payload).await
+            check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)
         })
     }
 
@@ -387,7 +420,7 @@ impl InputInjector for OsWorldBackend {
                 format!("pyautogui.write({text_lit}, interval=0.02)")
             };
             let payload = Self::py_execute_payload(&code);
-            post_execute(&self.client, &self.vm_url, &payload).await
+            check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)
         })
     }
 
@@ -415,7 +448,7 @@ impl InputInjector for OsWorldBackend {
             }
             let code = build_clipboard_type_script(&text, press_enter, restore_clipboard);
             let payload = Self::py_execute_payload(&code);
-            post_execute(&self.client, &self.vm_url, &payload).await
+            check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)
         })
     }
 
@@ -434,7 +467,7 @@ impl InputInjector for OsWorldBackend {
             }
             let code = format!("pyautogui.hotkey({})", args.join(", "));
             let payload = Self::py_execute_payload(&code);
-            post_execute(&self.client, &self.vm_url, &payload).await
+            check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)
         })
     }
 
@@ -448,7 +481,7 @@ impl InputInjector for OsWorldBackend {
             }
             let code = format!("pyautogui.scroll({clicks}, x={x}, y={y})");
             let payload = Self::py_execute_payload(&code);
-            post_execute(&self.client, &self.vm_url, &payload).await
+            check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)
         })
     }
 
@@ -457,7 +490,7 @@ impl InputInjector for OsWorldBackend {
             validate_coords(x, y)?;
             let code = format!("pyautogui.moveTo(x={x}, y={y})");
             let payload = Self::py_execute_payload(&code);
-            post_execute(&self.client, &self.vm_url, &payload).await
+            check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)
         })
     }
 
@@ -466,7 +499,7 @@ impl InputInjector for OsWorldBackend {
             validate_coords(dx, dy)?;
             let code = format!("pyautogui.moveRel(xOffset={dx}, yOffset={dy})");
             let payload = Self::py_execute_payload(&code);
-            post_execute(&self.client, &self.vm_url, &payload).await
+            check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)
         })
     }
 
@@ -481,7 +514,7 @@ impl InputInjector for OsWorldBackend {
             let btn_lit = python_str_literal(button.as_str());
             let code = format!("pyautogui.mouseDown(x={x}, y={y}, button={btn_lit})");
             let payload = Self::py_execute_payload(&code);
-            let res = post_execute(&self.client, &self.vm_url, &payload).await?;
+            let res = check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)?;
             if let Ok(mut st) = self.input_state.lock() {
                 st.set_button_down(button);
             }
@@ -495,7 +528,7 @@ impl InputInjector for OsWorldBackend {
             let btn_lit = python_str_literal(button.as_str());
             let code = format!("pyautogui.mouseUp(x={x}, y={y}, button={btn_lit})");
             let payload = Self::py_execute_payload(&code);
-            let res = post_execute(&self.client, &self.vm_url, &payload).await?;
+            let res = check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)?;
             if let Ok(mut st) = self.input_state.lock() {
                 st.set_button_up(button);
             }
@@ -519,17 +552,22 @@ impl InputInjector for OsWorldBackend {
             let code =
                 build_mouse_drag_script(from_x, from_y, to_x, to_y, button, duration_ms, steps);
             let payload = Self::py_execute_payload(&code);
-            post_execute(&self.client, &self.vm_url, &payload).await
+            check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)
         })
     }
 
     fn key_press(&self, key: &str, hold_ms: u32) -> BoxFuture<'_, CuResult<ExecResult>> {
         let key = key.to_string();
         Box::pin(async move {
+            if hold_ms > 25_000 {
+                return Err(CuError::InvalidInput(format!(
+                    "hold_ms {hold_ms} exceeds maximum 25000ms"
+                )));
+            }
             let py_key = normalize_pyautogui_key(&key)?;
             let code = build_key_press_script(&py_key, hold_ms);
             let payload = Self::py_execute_payload(&code);
-            post_execute(&self.client, &self.vm_url, &payload).await
+            check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)
         })
     }
 
@@ -540,7 +578,7 @@ impl InputInjector for OsWorldBackend {
             let key_lit = python_str_literal(&py_key);
             let code = format!("pyautogui.keyDown({key_lit})");
             let payload = Self::py_execute_payload(&code);
-            let res = post_execute(&self.client, &self.vm_url, &payload).await?;
+            let res = check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)?;
             if let Ok(mut st) = self.input_state.lock() {
                 st.set_key_down(&key);
             }
@@ -555,7 +593,7 @@ impl InputInjector for OsWorldBackend {
             let key_lit = python_str_literal(&py_key);
             let code = format!("pyautogui.keyUp({key_lit})");
             let payload = Self::py_execute_payload(&code);
-            let res = post_execute(&self.client, &self.vm_url, &payload).await?;
+            let res = check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)?;
             if let Ok(mut st) = self.input_state.lock() {
                 st.set_key_up(&key);
             }
@@ -603,7 +641,7 @@ impl InputInjector for OsWorldBackend {
             }
             let code = lines.join("\n");
             let payload = Self::py_execute_payload(&code);
-            post_execute(&self.client, &self.vm_url, &payload).await
+            check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)
         })
     }
 }
@@ -652,7 +690,16 @@ mod tests {
         assert_eq!(normalize_pyautogui_key("Shift_R").unwrap(), "shiftright");
         assert_eq!(normalize_pyautogui_key("Meta").unwrap(), "win");
         assert_eq!(normalize_pyautogui_key(" ").unwrap(), "space");
+        assert_eq!(normalize_pyautogui_key("spacebar").unwrap(), "space");
         assert_eq!(normalize_pyautogui_key("a").unwrap(), "a");
+        assert_eq!(normalize_pyautogui_key("A").unwrap(), "a");
+        assert_eq!(normalize_pyautogui_key("kp_enter").unwrap(), "enter");
+        assert_eq!(normalize_pyautogui_key("bs").unwrap(), "backspace");
+        assert_eq!(normalize_pyautogui_key("ins").unwrap(), "insert");
+        assert_eq!(normalize_pyautogui_key("menu").unwrap(), "apps");
+        assert_eq!(normalize_pyautogui_key("minus").unwrap(), "-");
+        assert_eq!(normalize_pyautogui_key("equals").unwrap(), "=");
+        assert_eq!(normalize_pyautogui_key("grave").unwrap(), "`");
         assert!(normalize_pyautogui_key("bad key").is_err());
 
         let drag = build_mouse_drag_script(10, 20, 110, 220, ClickButton::Left, 200, 5);

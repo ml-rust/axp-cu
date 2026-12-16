@@ -73,6 +73,8 @@ fn compiled_plugins() -> Vec<&'static str> {
         "office",
         #[cfg(feature = "plugin-browser")]
         "browser",
+        #[cfg(feature = "plugin-voice")]
+        "voice",
     ]
 }
 

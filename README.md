@@ -97,8 +97,9 @@ The server needs permission to bind its loopback listener. The agent needs permi
 
 Application-specific capabilities live outside the core server in `plugins/`:
 
-- `plugins/office` — `.xlsx` workbook and `.docx` document inspection and editing (`--plugin office`)
-- `plugins/browser` — Chrome DevTools Protocol (CDP) browser automation (`--plugin browser`)
+- `plugins/office` — `.xlsx` workbook, `.docx` document, and `.pptx` presentation inspection and editing (`--plugin office`)
+- `plugins/browser` — Chrome DevTools Protocol (CDP) browser automation with Shadow DOM support (`--plugin browser`)
+- `plugins/voice` — Opt-in local speech-to-text (`voxr`) voice input (`--plugin voice`, requires `--features plugin-voice`)
 
 You can also build and mount your own plugins — see [docs/PLUGINS.md](docs/PLUGINS.md).
 

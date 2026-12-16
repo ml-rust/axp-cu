@@ -90,7 +90,8 @@ impl CuPlugin for VoicePlugin {
                     "properties": {
                         "text": { "type": "string", "minLength": 1 },
                         "output_path": { "type": "string", "minLength": 1 },
-                        "model_dir": { "type": "string", "minLength": 1 }
+                        "model_dir": { "type": "string", "minLength": 1 },
+                        "voice": { "type": "string", "minLength": 1 }
                     },
                     "required": ["text", "output_path"]
                 }),
@@ -116,16 +117,30 @@ impl CuPlugin for VoicePlugin {
         params: Value,
         _shell: &dyn ShellExecutor,
     ) -> CuResult<Value> {
-        match capability {
+        let cap = match capability {
+            "voice_inspect_audio"
+            | "voice_resample"
+            | "voice_transcribe"
+            | "voice_speak"
+            | "voice_vad" => capability.to_string(),
+            _ => {
+                return Err(CuError::Unsupported(format!(
+                    "unknown voice capability: {capability}"
+                )));
+            }
+        };
+        tokio::task::spawn_blocking(move || match cap.as_str() {
             "voice_inspect_audio" => inspect_audio(&params),
             "voice_resample" => resample_audio(&params),
             "voice_transcribe" => transcribe_audio(&params),
             "voice_speak" => speak_text(&params),
             "voice_vad" => detect_vad(&params),
             _ => Err(CuError::Unsupported(format!(
-                "unknown voice capability: {capability}"
+                "unknown voice capability: {cap}"
             ))),
-        }
+        })
+        .await
+        .map_err(|e| CuError::Backend(format!("voice task failed: {e}")))?
     }
 }
 
@@ -155,14 +170,25 @@ fn resolve_model_dir(input: &Value, env_var: &str) -> CuResult<String> {
         })
 }
 
+fn parse_target_rate(input: &Value) -> CuResult<u32> {
+    match input.get("target_rate") {
+        None | Some(Value::Null) => Ok(16_000),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| (8_000..=192_000).contains(&n))
+            .ok_or_else(|| {
+                CuError::InvalidInput(
+                    "invalid 'target_rate': expected integer in 8000..=192000".to_string(),
+                )
+            }),
+    }
+}
+
 fn inspect_audio(input: &Value) -> CuResult<Value> {
     let path_str = require_non_empty_str(input, "path")?;
     let path = Path::new(path_str);
-    let target_rate = input
-        .get("target_rate")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(16_000);
+    let target_rate = parse_target_rate(input)?;
 
     let samples = voxr::decode::decode_audio_file_mono_at(path, target_rate)
         .map_err(|e| CuError::Backend(format!("audio decode failed: {e}")))?;
@@ -229,13 +255,17 @@ fn transcribe_audio(input: &Value) -> CuResult<Value> {
         .map_err(|e| CuError::Backend(format!("whisper load failed: {e}")))?;
         let samples = voxr::decode::decode_audio_file_mono_at(Path::new(_path), 16_000)
             .map_err(|e| CuError::Backend(format!("audio decode failed: {e}")))?;
+        let language = input
+            .get("language")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let opts = voxr::whisper::TranscribeOptions {
+            language,
+            ..Default::default()
+        };
         let transcription = model
-            .transcribe(
-                &client,
-                &samples,
-                16_000,
-                &voxr::whisper::TranscribeOptions::default(),
-            )
+            .transcribe(&client, &samples, 16_000, &opts)
             .map_err(|e| CuError::Backend(format!("whisper transcribe failed: {e}")))?;
         Ok(json!({ "text": transcription.text }))
     }
@@ -255,13 +285,13 @@ fn speak_text(input: &Value) -> CuResult<Value> {
 
     #[cfg(feature = "tts")]
     {
-        let sample_rate = 24_000u32;
         let voice_id = input
             .get("voice")
             .and_then(|v| v.as_str())
-            .unwrap_or("af_alloy");
-        let bundle =
-            voxr::tts::TtsBundle::scaffolding(voxr::tts::default_kokoro_voices(), sample_rate);
+            .unwrap_or("default");
+        let bundle = voxr::tts::vits::load_vits_from_dir(Path::new(&_model_dir))
+            .map_err(|e| CuError::Backend(format!("tts load failed: {e}")))?;
+        let sample_rate = bundle.sample_rate;
         let samples = bundle
             .synthesize(_text, voice_id, &voxr::tts::SynthesizeOptions::default())
             .map_err(|e| CuError::Backend(format!("tts synthesize failed: {e}")))?;
@@ -422,5 +452,37 @@ mod tests {
         assert!(out_wav.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_target_rate_validates_bounds_and_type() {
+        assert_eq!(parse_target_rate(&json!({})).unwrap(), 16_000);
+        assert_eq!(
+            parse_target_rate(&json!({ "target_rate": 16000 })).unwrap(),
+            16_000
+        );
+        assert_eq!(
+            parse_target_rate(&json!({ "target_rate": 8000 })).unwrap(),
+            8_000
+        );
+        assert_eq!(
+            parse_target_rate(&json!({ "target_rate": 192000 })).unwrap(),
+            192_000
+        );
+        assert!(parse_target_rate(&json!({ "target_rate": 0 })).is_err());
+        assert!(parse_target_rate(&json!({ "target_rate": -1 })).is_err());
+        assert!(parse_target_rate(&json!({ "target_rate": "16000" })).is_err());
+        assert!(parse_target_rate(&json!({ "target_rate": 16000.5 })).is_err());
+    }
+
+    #[test]
+    fn voice_speak_schema_includes_voice() {
+        let plugin = VoicePlugin::new();
+        let speak = plugin
+            .capabilities()
+            .into_iter()
+            .find(|c| c.name == "voice_speak")
+            .expect("voice_speak capability");
+        assert!(speak.input_schema["properties"]["voice"].is_object());
     }
 }

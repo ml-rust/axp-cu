@@ -9,7 +9,7 @@ readme.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Optional Office (.xlsx, .docx) application plugin for axp-cu"
+description = "Optional Office (.xlsx, .docx, .pptx) application plugin for axp-cu"
 
 [dependencies]
 async-trait = { workspace = true }

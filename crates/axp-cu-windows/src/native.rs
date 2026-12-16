@@ -199,6 +199,10 @@ fn map_enigo_button(button: ClickButton) -> Button {
 }
 
 fn map_enigo_key(key: &str) -> CuResult<Key> {
+    if key == " " {
+        return Ok(Key::Space);
+    }
+
     let trimmed = key.trim();
     if trimmed.is_empty() {
         return Err(CuError::InvalidInput("empty hotkey key".to_string()));
@@ -212,12 +216,19 @@ fn map_enigo_key(key: &str) -> CuResult<Key> {
         "shift" | "lshift" | "rshift" | "shift_l" | "shift_r" => Some(Key::Shift),
         "win" | "windows" | "meta" | "super" | "cmd" | "command" | "super_l" | "super_r"
         | "meta_l" | "meta_r" => Some(Key::Meta),
-        "enter" | "return" => Some(Key::Return),
+        "enter" | "return" | "kp_enter" => Some(Key::Return),
         "tab" => Some(Key::Tab),
         "esc" | "escape" => Some(Key::Escape),
         "space" | "spacebar" => Some(Key::Space),
-        "backspace" | "back" => Some(Key::Backspace),
+        "backspace" | "back" | "bs" => Some(Key::Backspace),
         "delete" | "del" => Some(Key::Delete),
+        "insert" | "ins" => Some(Key::Insert),
+        "capslock" | "caps_lock" => Some(Key::CapsLock),
+        "printscreen" | "print_screen" | "print" => Some(Key::PrintScr),
+        "numlock" | "num_lock" => Some(Key::Numlock),
+        "scrolllock" | "scroll_lock" => Some(Key::Scroll),
+        "pause" => Some(Key::Pause),
+        "menu" => Some(Key::Apps),
         "up" => Some(Key::UpArrow),
         "down" => Some(Key::DownArrow),
         "left" => Some(Key::LeftArrow),
@@ -226,6 +237,18 @@ fn map_enigo_key(key: &str) -> CuResult<Key> {
         "end" => Some(Key::End),
         "pageup" | "page_up" | "pgup" => Some(Key::PageUp),
         "pagedown" | "page_down" | "pgdn" => Some(Key::PageDown),
+        "minus" => Some(Key::Unicode('-')),
+        "equal" | "equals" => Some(Key::Unicode('=')),
+        "plus" => Some(Key::Unicode('+')),
+        "bracketleft" => Some(Key::Unicode('[')),
+        "bracketright" => Some(Key::Unicode(']')),
+        "backslash" => Some(Key::Unicode('\\')),
+        "semicolon" => Some(Key::Unicode(';')),
+        "apostrophe" | "quote" => Some(Key::Unicode('\'')),
+        "comma" => Some(Key::Unicode(',')),
+        "period" => Some(Key::Unicode('.')),
+        "slash" => Some(Key::Unicode('/')),
+        "grave" | "backquote" => Some(Key::Unicode('`')),
         "f1" => Some(Key::F1),
         "f2" => Some(Key::F2),
         "f3" => Some(Key::F3),
@@ -442,4 +465,24 @@ pub(crate) fn scroll(
         }
         Ok(ok_exec_result())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_enigo_key_aliases_and_space() {
+        assert_eq!(map_enigo_key(" ").unwrap(), Key::Space);
+        assert_eq!(map_enigo_key("spacebar").unwrap(), Key::Space);
+        assert_eq!(map_enigo_key("Right").unwrap(), Key::RightArrow);
+        assert_eq!(map_enigo_key("kp_enter").unwrap(), Key::Return);
+        assert_eq!(map_enigo_key("bs").unwrap(), Key::Backspace);
+        assert_eq!(map_enigo_key("ins").unwrap(), Key::Insert);
+        assert_eq!(map_enigo_key("caps_lock").unwrap(), Key::CapsLock);
+        assert_eq!(map_enigo_key("minus").unwrap(), Key::Unicode('-'));
+        assert_eq!(map_enigo_key("equals").unwrap(), Key::Unicode('='));
+        assert_eq!(map_enigo_key("grave").unwrap(), Key::Unicode('`'));
+        assert!(map_enigo_key("   ").is_err());
+    }
 }

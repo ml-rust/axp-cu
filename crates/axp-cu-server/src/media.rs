@@ -153,7 +153,7 @@ enum RawRefreshOutcome {
     },
 }
 
-type EncodedJpegEntry = ((u64, u8, u32), Arc<Vec<u8>>);
+type EncodedJpegEntry = ((u64, u8, u32), bytes::Bytes);
 
 fn now_timestamp_ms() -> u64 {
     SystemTime::now()
@@ -212,16 +212,16 @@ impl<B> MediaCache<B> {
         frame: &CachedFrame,
         q: u8,
         max_w: u32,
-    ) -> Result<Arc<Vec<u8>>, String> {
+    ) -> Result<bytes::Bytes, String> {
         let key = (frame.seq, q, max_w);
         {
             let mut guard = self.encoded_jpeg.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = guard.iter().position(|(cached_key, _)| *cached_key == key)
                 && let Some(entry) = guard.remove(pos)
             {
-                let arc = Arc::clone(&entry.1);
+                let bytes = entry.1.clone();
                 guard.push_back(entry);
-                return Ok(arc);
+                return Ok(bytes);
             }
         }
 
@@ -234,7 +234,7 @@ impl<B> MediaCache<B> {
         .await
         .map_err(|err| format!("jpeg encoding task failed: {err}"))??;
 
-        let arc = Arc::new(encoded);
+        let bytes = bytes::Bytes::from(encoded);
         {
             let mut guard = self.encoded_jpeg.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = guard.iter().position(|(cached_key, _)| *cached_key == key) {
@@ -242,9 +242,9 @@ impl<B> MediaCache<B> {
             } else if guard.len() >= MAX_ENCODED_JPEG_CACHE {
                 guard.pop_front();
             }
-            guard.push_back((key, Arc::clone(&arc)));
+            guard.push_back((key, bytes.clone()));
         }
-        Ok(arc)
+        Ok(bytes)
     }
 
     /// Records the last served image dimensions for `seq` (called only by `/media/screen.jpg`
@@ -1136,7 +1136,7 @@ async fn screen_jpg_handler<B: ScreenCapture + Send + Sync + 'static>(
                     header_value_or_zero(d.effective_scale()),
                 );
             }
-            (StatusCode::OK, resp_headers, (*jpeg).clone()).into_response()
+            (StatusCode::OK, resp_headers, jpeg).into_response()
         }
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     }
@@ -1579,7 +1579,7 @@ async fn handle_stream<B: ScreenCapture + Send + Sync + 'static>(
                 let Ok(jpeg) = cache.get_encoded_jpeg(&frame, q, max_w).await else {
                     continue;
                 };
-                if socket.send(Message::Binary((*jpeg).clone().into())).await.is_err() {
+                if socket.send(Message::Binary(jpeg)).await.is_err() {
                     break;
                 }
                 last_seq = Some(seq);
@@ -1605,7 +1605,7 @@ async fn handle_stream_h264<B: ScreenCapture + Send + Sync + 'static>(
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let mut encoder = crate::video::H264StreamEncoder::new();
+    let encoder = Arc::new(Mutex::new(crate::video::H264StreamEncoder::new()));
     let mut last_seq: Option<u64> = None;
 
     loop {
@@ -1618,7 +1618,13 @@ async fn handle_stream_h264<B: ScreenCapture + Send + Sync + 'static>(
                     continue;
                 }
                 let seq = frame.seq;
-                let Ok(pkt) = encoder.encode_frame(&frame) else {
+                let enc = Arc::clone(&encoder);
+                let Ok(Ok(pkt)) = tokio::task::spawn_blocking(move || {
+                    let mut guard = enc.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.encode_frame(&frame)
+                })
+                .await
+                else {
                     continue;
                 };
                 if !pkt.is_empty() && socket.send(Message::Binary(pkt.into())).await.is_err() {
@@ -2368,7 +2374,7 @@ mod tests {
             .await
             .expect("cache hit");
         assert!(
-            Arc::ptr_eq(&a, &b),
+            std::ptr::eq(a.as_ptr(), b.as_ptr()),
             "identical (seq, q, max_w) must hit cache"
         );
 
@@ -2377,14 +2383,14 @@ mod tests {
             .get_encoded_jpeg(&f1, 50, 64)
             .await
             .expect("encode q=50");
-        assert!(!Arc::ptr_eq(&a, &c));
+        assert!(!std::ptr::eq(a.as_ptr(), c.as_ptr()));
 
         // Different max_w re-encodes.
         let d = cache
             .get_encoded_jpeg(&f1, 50, 32)
             .await
             .expect("encode w=32");
-        assert!(!Arc::ptr_eq(&c, &d));
+        assert!(!std::ptr::eq(c.as_ptr(), d.as_ptr()));
 
         // Different seq re-encodes.
         *backend.frame.lock().expect("lock") = make_raw_bgra(64, 64, [200, 200, 200, 255], None);
@@ -2393,14 +2399,14 @@ mod tests {
             .get_encoded_jpeg(&f2, 50, 32)
             .await
             .expect("encode f2");
-        assert!(!Arc::ptr_eq(&d, &e));
+        assert!(!std::ptr::eq(d.as_ptr(), e.as_ptr()));
 
         // 4-entry LRU: a, c, d, e are now cached (a was touched by b); adding one more evicts c.
         let f = cache
             .get_encoded_jpeg(&f2, 80, 32)
             .await
             .expect("encode f2 q=80");
-        assert!(!Arc::ptr_eq(&e, &f));
+        assert!(!std::ptr::eq(e.as_ptr(), f.as_ptr()));
     }
 
     #[tokio::test]

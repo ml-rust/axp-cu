@@ -105,9 +105,8 @@ impl Grounder for OnnxGrounder {
     ) -> BoxFuture<'a, Result<Option<GroundingTarget>, GroundingError>> {
         Box::pin(async move {
             let started = Instant::now();
-            let rgb = convert_to_rgb8(&frame.bytes, frame.width, frame.height, frame.format)
-                .map_err(|e| GroundingError::InvalidInput(e.to_string()))?;
-
+            let frame_bytes = frame.bytes.clone();
+            let frame_format = frame.format;
             let in_w = self.config.input_width;
             let in_h = self.config.input_height;
             let frame_w = frame.width;
@@ -118,6 +117,8 @@ impl Grounder for OnnxGrounder {
 
             let target = tokio::task::spawn_blocking(
                 move || -> Result<Option<GroundingTarget>, GroundingError> {
+                    let rgb = convert_to_rgb8(&frame_bytes, frame_w, frame_h, frame_format)
+                        .map_err(|e| GroundingError::InvalidInput(e.to_string()))?;
                     let img = RgbImage::from_raw(frame_w, frame_h, rgb).ok_or_else(|| {
                         GroundingError::InvalidInput("RGB buffer size mismatch".to_owned())
                     })?;
