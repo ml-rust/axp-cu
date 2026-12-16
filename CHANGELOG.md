@@ -6,6 +6,14 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-16
+
+### Added
+- **Pure-Rust local OCR (`qppocr`).** Enabled by default in `axp-cu-reactive` with Apache-2.0 PP-OCRv6 model support (`Tiny` and `Small` tiers, zero C++/Python dependencies), plus `candidates_from_ocr`, `merge_candidates`, and `OcrBox` for canvas, web, and game UIs where accessibility trees are empty.
+- **Universal UI scene compartmentalization (`analyze_scene`).** Classifies any desktop GUI or game screen into weighted regions (`ForegroundModal`, `PrimaryContent`, `Chrome`, `Peripheral`, `Background`) in under 100 µs with zero LLM calls, detecting dimmed-backdrop modals and boost-ranking active foreground controls ahead of dimmed background or peripheral distractors.
+- **Server `desktop://scene` state provider & optional OCR fallback.** `axp-cu-server` now exposes `desktop://scene` (`?format=lines|json&ocr=auto|on|off`) and `--ocr-models-dir` / `--ocr-tier` (or `AXP_CU_OCR_MODELS_DIR`), bringing compartmented scene analysis and optional local OCR directly to remote AXP clients and OSWorld agents.
+- **Full default feature set.** `axp-cu` now enables `axp-cu-reactive` (including `qppocr` OCR) and native host backends by default for zero-boilerplate embedding.
+
 ## [0.7.0] - 2026-12-16
 
 ### Added
@@ -118,7 +126,8 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Desktop input.** The Windows, macOS, and Linux backends check input before passing it to platform tools.
 - **Protocol routes.** JPEG endpoints use `/media/*`. JSON-RPC commands use `/`.
 
-[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/ml-rust/axp-cu/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/ml-rust/axp-cu/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/ml-rust/axp-cu/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/ml-rust/axp-cu/compare/v0.4.0...v0.5.0
