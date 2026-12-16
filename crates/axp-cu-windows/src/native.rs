@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,30 +14,32 @@ const DOUBLE_CLICK_DELAY: Duration = Duration::from_millis(30);
 const MONITOR_CACHE_TTL: Duration = Duration::from_secs(2);
 const WINDOW_CACHE_TTL: Duration = Duration::from_millis(300);
 
-static MONITOR_CACHE: LazyLock<Mutex<Option<(Instant, Vec<Monitor>)>>> =
-    LazyLock::new(|| Mutex::new(None));
-static WINDOW_CACHE: LazyLock<Mutex<Option<(Instant, Option<WindowInfo>)>>> =
-    LazyLock::new(|| Mutex::new(None));
+type WindowCache = Mutex<Option<(Instant, Option<WindowInfo>)>>;
+
+thread_local! {
+    static MONITOR_CACHE: RefCell<Option<(Instant, Vec<Monitor>)>> = const { RefCell::new(None) };
+}
+static WINDOW_CACHE: LazyLock<WindowCache> = LazyLock::new(|| Mutex::new(None));
 
 fn cached_monitors() -> CuResult<Vec<Monitor>> {
-    let mut guard = MONITOR_CACHE
-        .lock()
-        .map_err(|_| CuError::Backend("monitor cache lock poisoned".to_string()))?;
-    if let Some((ts, monitors)) = guard.as_ref()
-        && ts.elapsed() < MONITOR_CACHE_TTL
-    {
-        return Ok(monitors.clone());
-    }
-    let monitors = Monitor::all()
-        .map_err(|err| CuError::Backend(format!("xcap Monitor::all failed: {err}")))?;
-    *guard = Some((Instant::now(), monitors.clone()));
-    Ok(monitors)
+    MONITOR_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some((ts, monitors)) = guard.as_ref()
+            && ts.elapsed() < MONITOR_CACHE_TTL
+        {
+            return Ok(monitors.clone());
+        }
+        let monitors = Monitor::all()
+            .map_err(|err| CuError::Backend(format!("xcap Monitor::all failed: {err}")))?;
+        *guard = Some((Instant::now(), monitors.clone()));
+        Ok(monitors)
+    })
 }
 
 fn invalidate_monitor_cache() {
-    if let Ok(mut guard) = MONITOR_CACHE.lock() {
-        *guard = None;
-    }
+    MONITOR_CACHE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
 }
 
 fn ok_exec_result() -> ExecResult {

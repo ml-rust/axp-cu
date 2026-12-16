@@ -17,13 +17,16 @@ use xcap::{Monitor, Window};
 const MONITOR_CACHE_TTL: Duration = Duration::from_secs(2);
 const WINDOW_CACHE_TTL: Duration = Duration::from_millis(300);
 
-fn monitor_cache() -> &'static Mutex<Option<(Instant, Vec<Monitor>)>> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<Monitor>)>>> = OnceLock::new();
+type MonitorCache = Mutex<Option<(Instant, Vec<Monitor>)>>;
+type WindowCache = Mutex<Option<(Instant, Option<WindowInfo>)>>;
+
+fn monitor_cache() -> &'static MonitorCache {
+    static CACHE: OnceLock<MonitorCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-fn window_cache() -> &'static Mutex<Option<(Instant, Option<WindowInfo>)>> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, Option<WindowInfo>)>>> = OnceLock::new();
+fn window_cache() -> &'static WindowCache {
+    static CACHE: OnceLock<WindowCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 

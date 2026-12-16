@@ -343,13 +343,12 @@ impl ScreenCapture for MacOsBackend {
         Box::pin(async move {
             #[cfg(target_os = "macos")]
             {
-                if let Ok(Ok(raw)) = tokio::task::spawn_blocking(crate::native::capture_raw).await {
-                    if let Ok(Ok(shot)) =
+                if let Ok(Ok(raw)) = tokio::task::spawn_blocking(crate::native::capture_raw).await
+                    && let Ok(Ok(shot)) =
                         tokio::task::spawn_blocking(move || capture::encode_raw_frame_png(&raw))
                             .await
-                    {
-                        return Ok(shot);
-                    }
+                {
+                    return Ok(shot);
                 }
             }
             capture::capture_screen().await

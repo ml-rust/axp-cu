@@ -310,13 +310,12 @@ impl ScreenCapture for WindowsBackend {
         Box::pin(async move {
             #[cfg(target_os = "windows")]
             {
-                if let Ok(Some(raw)) = self.capture_raw().await {
-                    if let Ok(Ok(shot)) =
+                if let Ok(Some(raw)) = self.capture_raw().await
+                    && let Ok(Ok(shot)) =
                         tokio::task::spawn_blocking(move || capture::encode_raw_frame_png(&raw))
                             .await
-                    {
-                        return Ok(shot);
-                    }
+                {
+                    return Ok(shot);
                 }
             }
             capture::capture_screen().await

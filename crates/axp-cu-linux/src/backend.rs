@@ -127,6 +127,8 @@ impl LinuxBackend {
     }
 
     async fn mouse_move_inner(&self, x: i32, y: i32, sync: bool) -> CuResult<ExecResult> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = sync;
         let session = self.session;
         #[cfg(target_os = "linux")]
         if session == DisplayServer::X11 {
