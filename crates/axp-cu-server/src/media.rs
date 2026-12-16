@@ -1315,6 +1315,7 @@ fn coord_space_label(space: CoordSpace) -> &'static str {
         CoordSpace::Physical => "physical",
         CoordSpace::Norm1000 => "norm1000",
         CoordSpace::Image => "image",
+        CoordSpace::WindowNorm => "window_norm",
     }
 }
 

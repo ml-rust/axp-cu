@@ -339,6 +339,9 @@ fn map_rect_to_frame_pixels(
             let sy = f64::from(frame_h) / f64::from(ih);
             Ok((x * sx, y * sy, (x + w) * sx, (y + h) * sy))
         }
+        CoordSpace::WindowNorm => Err(CropError::InvalidParams(
+            "window_norm coord_space is not supported for crop; use logical, physical, norm1000, or image".to_string(),
+        )),
     }
 }
 
@@ -411,6 +414,7 @@ fn compute_crop_origin(
                 (f64::from(cx0), f64::from(cy0))
             }
         }
+        CoordSpace::WindowNorm => (f64::from(cx0), f64::from(cy0)),
     }
 }
 
@@ -501,6 +505,7 @@ fn draw_ruler_gutter(
         CoordSpace::Physical => "PHYS",
         CoordSpace::Norm1000 => "NORM1000",
         CoordSpace::Image => "IMG",
+        CoordSpace::WindowNorm => "WIN_NORM",
     };
     let badge_w = (badge.len() as u32) * 6 + 3;
     fill_rect(buf, out_w, out_h, 1, 1, badge_w.min(out_w), 11, badge_bg);
@@ -638,6 +643,7 @@ fn axis_mapping(
                 (0.0, f64::from(ih) / f64::from(frame_h.max(1)))
             }
         }
+        CoordSpace::WindowNorm => (0.0, 1.0),
     }
 }
 

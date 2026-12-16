@@ -89,6 +89,52 @@ pub trait InputInjector: Send + Sync {
         Box::pin(async { Err(CuError::Unsupported("mouse_drag not supported".to_string())) })
     }
 
+    /// Drags the mouse along a sequence of waypoints `(x, y)` with `button` held.
+    ///
+    /// Validates `2 <= points.len() <= 256` and caps `duration_ms` at `10_000`.
+    /// Guarantees `mouse_up` is called even if an intermediate `mouse_move` fails.
+    fn mouse_drag_path(
+        &self,
+        points: &[(i32, i32)],
+        button: ClickButton,
+        duration_ms: u32,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let points = points.to_vec();
+        Box::pin(async move {
+            if points.len() < 2 || points.len() > 256 {
+                return Err(CuError::InvalidInput(format!(
+                    "mouse_drag_path requires 2..=256 waypoints, got {}",
+                    points.len()
+                )));
+            }
+            let total_ms = duration_ms.min(10_000);
+            let segments = (points.len() - 1) as u32;
+            let per_seg_ms = total_ms.checked_div(segments).unwrap_or(0);
+            let first = points[0];
+            let last = points[points.len() - 1];
+
+            self.mouse_move(first.0, first.1).await?;
+            self.mouse_down(first.0, first.1, button).await?;
+
+            let mut move_err: Option<CuError> = None;
+            for pt in &points[1..] {
+                if per_seg_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(per_seg_ms)));
+                }
+                if let Err(err) = self.mouse_move(pt.0, pt.1).await {
+                    move_err = Some(err);
+                    break;
+                }
+            }
+
+            let up_res = self.mouse_up(last.0, last.1, button).await;
+            if let Some(err) = move_err {
+                return Err(err);
+            }
+            up_res
+        })
+    }
+
     fn key_press(&self, key: &str, hold_ms: u32) -> BoxFuture<'_, CuResult<ExecResult>> {
         let _ = (key, hold_ms);
         Box::pin(async { Err(CuError::Unsupported("key_press not supported".to_string())) })

@@ -390,9 +390,91 @@ impl ScreenCapture for OsWorldBackend {
             })
         })
     }
+
+    fn active_window(&self) -> BoxFuture<'_, CuResult<Option<axp_cu_core::WindowInfo>>> {
+        Box::pin(async move {
+            let code = concat!(
+                "import json, subprocess\n",
+                "try:\n",
+                "    wid = subprocess.check_output(['xdotool', 'getactivewindow'], text=True, timeout=2).strip()\n",
+                "    title = subprocess.check_output(['xdotool', 'getwindowname', wid], text=True, timeout=2).rstrip('\\n')\n",
+                "    geom = subprocess.check_output(['xdotool', 'getwindowgeometry', '--shell', wid], text=True, timeout=2)\n",
+                "    kv = dict(line.split('=', 1) for line in geom.splitlines() if '=' in line)\n",
+                "    print(json.dumps({'title': title, 'x': int(kv['X']), 'y': int(kv['Y']), 'w': int(kv['WIDTH']), 'h': int(kv['HEIGHT'])}))\n",
+                "except Exception:\n",
+                "    print('')\n",
+            );
+            let payload = Self::py_execute_payload(code);
+            let Ok(res) = post_execute(&self.client, &self.vm_url, &payload).await else {
+                return Ok(None);
+            };
+            if res.returncode != 0 {
+                return Ok(None);
+            }
+            let trimmed = res.output.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                return Ok(None);
+            };
+            let title = v["title"].as_str().unwrap_or_default().to_string();
+            let bounds = match (
+                v["x"].as_i64(),
+                v["y"].as_i64(),
+                v["w"].as_u64(),
+                v["h"].as_u64(),
+            ) {
+                (Some(x), Some(y), Some(w), Some(h)) => Some(axp_cu_core::Rect {
+                    x: x as i32,
+                    y: y as i32,
+                    width: w as u32,
+                    height: h as u32,
+                }),
+                _ => None,
+            };
+            Ok(Some(axp_cu_core::WindowInfo {
+                title,
+                bounds,
+                focused: true,
+                coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
+            }))
+        })
+    }
 }
 
 impl InputInjector for OsWorldBackend {
+    fn mouse_drag_path(
+        &self,
+        points: &[(i32, i32)],
+        button: ClickButton,
+        duration_ms: u32,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        let points = points.to_vec();
+        Box::pin(async move {
+            if points.len() < 2 || points.len() > 256 {
+                return Err(CuError::InvalidInput(format!(
+                    "mouse_drag_path requires 2..=256 waypoints, got {}",
+                    points.len()
+                )));
+            }
+            for &(x, y) in &points {
+                validate_coords(x, y)?;
+            }
+            let total_ms = duration_ms.min(10_000);
+            let segments = (points.len() - 1) as f64;
+            let seg_dur = (f64::from(total_ms) / 1000.0) / segments;
+            let btn_lit = python_str_literal(button.as_str());
+            let pts_lit: Vec<String> = points.iter().map(|(x, y)| format!("({x}, {y})")).collect();
+            let pts_arr = format!("[{}]", pts_lit.join(", "));
+            let code = format!(
+                "pts = {pts_arr}\npyautogui.moveTo(pts[0][0], pts[0][1])\npyautogui.mouseDown(button={btn_lit})\ntry:\n    for px, py in pts[1:]:\n        pyautogui.moveTo(px, py, duration={seg_dur:.4})\nfinally:\n    pyautogui.mouseUp(button={btn_lit})\n"
+            );
+            let payload = Self::py_execute_payload(&code);
+            check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)
+        })
+    }
+
     fn click(
         &self,
         x: i32,

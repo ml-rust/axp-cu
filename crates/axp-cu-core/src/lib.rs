@@ -16,6 +16,7 @@
 
 pub mod a11y_delta;
 pub mod coherence;
+pub mod coords;
 pub mod error;
 pub mod frame_delta;
 pub mod plugin;
@@ -34,6 +35,7 @@ pub use coherence::{
     PostconditionSpec, ResourceOwner, ResourceState, SyncStrategy, is_known_document_app,
     known_app_family, recommend_sync_strategy,
 };
+pub use coords::map_window_norm_to_input;
 pub use error::{CuError, CuResult};
 pub use frame_delta::{
     DEFAULT_LUMA_THRESHOLD, DirtyRect, FrameDelta, FrameDeltaConfig, LUMA_GRID_HEIGHT,

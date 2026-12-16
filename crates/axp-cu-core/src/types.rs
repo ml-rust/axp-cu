@@ -191,6 +191,8 @@ pub enum CoordSpace {
     Physical,
     Norm1000,
     Image,
+    /// `[0.0..=1000.0]` normalized relative to the active window's bounds.
+    WindowNorm,
 }
 
 /// Stale-target check policy when `frame_seq` is supplied on pointer actions.
@@ -259,6 +261,9 @@ pub struct WindowInfo {
     pub title: String,
     pub bounds: Option<Rect>,
     pub focused: bool,
+    /// Coordinate space of `bounds` (e.g. `LogicalPoints` on macOS, `PhysicalPixels` on Windows/Linux).
+    #[serde(default)]
+    pub coord_space: InputCoordSpace,
 }
 
 /// Logical display geometry and HiDPI scale factor for a captured screen.
@@ -372,6 +377,7 @@ impl DisplayGeometry {
                     (y / f64::from(ih)) * f64::from(frame_h),
                 )
             }
+            CoordSpace::WindowNorm => return None,
         };
         let px = fx.round();
         let py = fy.round();
@@ -438,6 +444,8 @@ impl DisplayGeometry {
                     (x, y)
                 }
             }
+            // WindowNorm requires active WindowInfo context via `map_window_norm_to_input`.
+            (_, CoordSpace::WindowNorm) => (x, y),
         };
         (tx.round() as i32, ty.round() as i32)
     }

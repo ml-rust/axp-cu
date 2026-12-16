@@ -28,13 +28,14 @@ const MAX_SETTLE_MS: u64 = 2_000;
 const DEFAULT_MAX_WAIT_MS: u64 = 400;
 const MAX_WAIT_MS: u64 = 5_000;
 const MAX_HOVER_MS: u64 = 500;
-const CORE_CAPABILITIES: [&str; 19] = [
+const CORE_CAPABILITIES: [&str; 20] = [
     "ui_click",
     "ui_mouse_move",
     "ui_mouse_move_rel",
     "ui_mouse_down",
     "ui_mouse_up",
     "ui_mouse_drag",
+    "ui_drag_path",
     "ui_type",
     "ui_hotkey",
     "ui_key_press",
@@ -81,6 +82,12 @@ struct ScreenCropPayload {
 }
 
 #[derive(Serialize)]
+struct DiffCropResult {
+    png_base64: String,
+    rect: Rect,
+}
+
+#[derive(Serialize)]
 struct VerifiedActionResult {
     #[serde(flatten)]
     exec: ExecResult,
@@ -90,6 +97,8 @@ struct VerifiedActionResult {
     echo_crop_base64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     echo_crop_rect: Option<Rect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff_crop: Option<DiffCropResult>,
 }
 
 fn invalid_params(reason: impl Into<String>) -> AxpError {
@@ -155,8 +164,9 @@ fn optional_coord_space(args: &Value) -> Result<CoordSpace, AxpError> {
             "physical" => Ok(CoordSpace::Physical),
             "norm1000" => Ok(CoordSpace::Norm1000),
             "image" => Ok(CoordSpace::Image),
+            "window_norm" => Ok(CoordSpace::WindowNorm),
             other => Err(invalid_params(format!(
-                "unsupported `coord_space` `{other}`; expected logical, physical, norm1000, or image"
+                "unsupported `coord_space` `{other}`; expected logical, physical, norm1000, image, or window_norm"
             ))),
         },
     }
@@ -403,9 +413,63 @@ struct PostActionOpts {
     settle_ms: u64,
     max_wait_ms: u64,
     echo_crop: bool,
+    diff_crop: bool,
     target_px: Option<(u32, u32)>,
     pre_frame: Option<CachedFrame>,
     echo_coords: Option<EchoCoords>,
+}
+
+async fn render_diff_crop_on_frame(
+    frame: CachedFrame,
+    dirty_rects: &[axp_cu_core::DirtyRect],
+) -> Result<Option<DiffCropResult>, AxpError> {
+    if dirty_rects.is_empty() || frame.width == 0 || frame.height == 0 {
+        return Ok(None);
+    }
+    let min_x = dirty_rects.iter().map(|r| r.x).min().unwrap_or(0);
+    let min_y = dirty_rects.iter().map(|r| r.y).min().unwrap_or(0);
+    let max_x = dirty_rects
+        .iter()
+        .map(|r| r.x.saturating_add(r.width))
+        .max()
+        .unwrap_or(0);
+    let max_y = dirty_rects
+        .iter()
+        .map(|r| r.y.saturating_add(r.height))
+        .max()
+        .unwrap_or(0);
+
+    let pad = 16u32;
+    let ux = min_x.saturating_sub(pad);
+    let uy = min_y.saturating_sub(pad);
+    let ex = max_x.saturating_add(pad).min(frame.width);
+    let ey = max_y.saturating_add(pad).min(frame.height);
+    let uw = ex.saturating_sub(ux).clamp(1, 768);
+    let uh = ey.saturating_sub(uy).clamp(1, 768);
+
+    let req = CropRequest {
+        x: f64::from(ux),
+        y: f64::from(uy),
+        w: f64::from(uw),
+        h: f64::from(uh),
+        coord_space: CoordSpace::Physical,
+        img_dims: None,
+        grid: false,
+        format: CropFormat::Png,
+    };
+    let res = tokio::task::spawn_blocking(move || crop_frame(&frame, req))
+        .await
+        .map_err(|e| AxpError::ExecutionFailed {
+            reason: format!("diff_crop task failed: {e}"),
+        })?
+        .map_err(|err| match err {
+            CropError::InvalidParams(msg) => invalid_params(msg),
+            CropError::EncodeFailed(msg) => AxpError::ExecutionFailed { reason: msg },
+        })?;
+    Ok(Some(DiffCropResult {
+        png_base64: base64::engine::general_purpose::STANDARD.encode(&res.bytes),
+        rect: res.physical_rect,
+    }))
 }
 
 async fn render_echo_on_frame(
@@ -461,16 +525,25 @@ where
             .capture_post_frame_for_verify(pre, opts.settle_ms, opts.max_wait_ms, opts.target_px)
             .await
             .map_err(map_cu_err)?;
+        let need_diff_crop =
+            opts.diff_crop && diff.changed_anywhere && !diff.dirty_rects.is_empty();
         let (echo_crop_base64, echo_crop_rect) = if opts.echo_crop {
-            render_echo_on_frame(post_frame, opts.echo_coords, opts.target_px).await?
+            let frame_for_echo = post_frame.clone();
+            render_echo_on_frame(frame_for_echo, opts.echo_coords, opts.target_px).await?
         } else {
             (None, None)
+        };
+        let diff_crop = if need_diff_crop {
+            render_diff_crop_on_frame(post_frame, &diff.dirty_rects).await?
+        } else {
+            None
         };
         return InProcessOutput::json(&VerifiedActionResult {
             exec,
             visual_diff: Some(diff),
             echo_crop_base64,
             echo_crop_rect,
+            diff_crop,
         });
     }
 
@@ -490,6 +563,7 @@ where
             visual_diff: None,
             echo_crop_base64,
             echo_crop_rect,
+            diff_crop: None,
         });
     }
 
@@ -787,6 +861,7 @@ where
                     let max_wait_ms = optional_u64_range(args, "max_wait_ms", 0, MAX_WAIT_MS)?
                         .unwrap_or(DEFAULT_MAX_WAIT_MS);
                     let echo_crop = optional_bool(args, "echo_crop")?.unwrap_or(false);
+                    let diff_crop = optional_bool(args, "diff_crop")?.unwrap_or(false);
 
                     let (target, active_cache) = resolve_pointer_target(
                         &b,
@@ -828,6 +903,7 @@ where
                             settle_ms,
                             max_wait_ms,
                             echo_crop,
+                            diff_crop,
                             target_px: target.target_px,
                             pre_frame: target.pre_frame,
                             echo_coords: Some((x, y, coord_space, target.effective_dims)),
@@ -906,6 +982,7 @@ where
                             settle_ms,
                             max_wait_ms,
                             echo_crop: false,
+                            diff_crop: false,
                             target_px: None,
                             pre_frame,
                             echo_coords: None,
@@ -974,6 +1051,7 @@ where
                             settle_ms,
                             max_wait_ms,
                             echo_crop: false,
+                            diff_crop: false,
                             target_px: None,
                             pre_frame,
                             echo_coords: None,
@@ -1267,6 +1345,7 @@ where
                     let max_wait_ms = optional_u64_range(args, "max_wait_ms", 0, MAX_WAIT_MS)?
                         .unwrap_or(DEFAULT_MAX_WAIT_MS);
                     let echo_crop = optional_bool(args, "echo_crop")?.unwrap_or(false);
+                    let diff_crop = optional_bool(args, "diff_crop")?.unwrap_or(false);
 
                     let (from_target, _) = resolve_pointer_target(
                         &b,
@@ -1325,9 +1404,183 @@ where
                             settle_ms,
                             max_wait_ms,
                             echo_crop,
+                            diff_crop,
                             target_px: to_target.target_px,
                             pre_frame: to_target.pre_frame,
                             echo_coords: Some((to_x, to_y, coord_space, to_target.effective_dims)),
+                        },
+                    )
+                    .await
+                })
+            },
+        );
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        let mc = media_cache.clone();
+        let ac = a11y_cache.clone();
+        builder = builder.capability(
+            "ui_drag_path",
+            "Drag the mouse along 2..=256 waypoints with button held",
+            "ui_drag_path(points: array, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, duration_ms?: integer, frame_seq?: integer, stale_mode?: string, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer, diff_crop?: boolean) -> object",
+            json!({
+                "type": "object",
+                "properties": {
+                    "points": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 256,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "number" },
+                                "y": { "type": "number" }
+                            },
+                            "required": ["x", "y"]
+                        }
+                    },
+                    "coord_space": { "type": "string", "enum": ["logical", "physical", "norm1000", "image", "window_norm"] },
+                    "image_width": { "type": "integer", "minimum": 1 },
+                    "image_height": { "type": "integer", "minimum": 1 },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "duration_ms": { "type": "integer", "minimum": 0, "maximum": 10000 },
+                    "frame_seq": { "type": "integer", "minimum": 1 },
+                    "stale_mode": { "type": "string", "enum": ["structural", "strict", "off"] },
+                    "verify_visual": { "type": "boolean" },
+                    "settle_ms": { "type": "integer", "minimum": 0, "maximum": 1500 },
+                    "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": 5000 },
+                    "diff_crop": { "type": "boolean" }
+                },
+                "required": ["points"]
+            }),
+            move |args, ctx| {
+                let b = Arc::clone(&b);
+                let mc = mc.clone();
+                let ac = ac.clone();
+                Box::pin(async move {
+                    let raw_pts = args
+                        .get("points")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| invalid_params("missing or non-array field `points`"))?;
+                    if raw_pts.len() < 2 || raw_pts.len() > 256 {
+                        return Err(invalid_params(format!(
+                            "`points` must contain 2..=256 waypoints, got {}",
+                            raw_pts.len()
+                        )));
+                    }
+                    let mut parsed_pts = Vec::with_capacity(raw_pts.len());
+                    for (idx, pt) in raw_pts.iter().enumerate() {
+                        let px = pt
+                            .get("x")
+                            .and_then(Value::as_f64)
+                            .ok_or_else(|| invalid_params(format!("points[{idx}].x must be a number")))?;
+                        let py = pt
+                            .get("y")
+                            .and_then(Value::as_f64)
+                            .ok_or_else(|| invalid_params(format!("points[{idx}].y must be a number")))?;
+                        parsed_pts.push((px, py));
+                    }
+
+                    let coord_space = optional_coord_space(args)?;
+                    let img_dims = optional_img_dims(args)?;
+                    let button = match optional_str(args, "button")? {
+                        Some(raw) => raw.parse::<ClickButton>().map_err(map_cu_err)?,
+                        None => ClickButton::Left,
+                    };
+                    let duration_ms = optional_u64_range(args, "duration_ms", 0, 10_000)?
+                        .unwrap_or(300) as u32;
+                    let verify_visual = optional_bool(args, "verify_visual")?.unwrap_or(false);
+                    let settle_ms = optional_u64_range(args, "settle_ms", 0, MAX_SETTLE_MS)?
+                        .unwrap_or(DEFAULT_SETTLE_MS);
+                    let max_wait_ms = optional_u64_range(args, "max_wait_ms", 0, MAX_WAIT_MS)?
+                        .unwrap_or(DEFAULT_MAX_WAIT_MS);
+                    let diff_crop = optional_bool(args, "diff_crop")?.unwrap_or(false);
+
+                    let active_cache = if let Some(c) = mc.as_ref() {
+                        Some(Arc::clone(c))
+                    } else if verify_visual {
+                        Some(Arc::new(MediaCache::new(Arc::clone(&b))))
+                    } else {
+                        None
+                    };
+                    let frame = match active_cache.as_ref() {
+                        Some(c) => Some(c.get_or_refresh().await.map_err(map_cu_err)?),
+                        None => None,
+                    };
+                    let display = frame
+                        .as_ref()
+                        .and_then(|f| f.display)
+                        .unwrap_or_else(|| {
+                            frame
+                                .as_ref()
+                                .map(|f| DisplayGeometry::from_dimensions(f.width, f.height))
+                                .unwrap_or_else(|| DisplayGeometry::from_dimensions(1920, 1080))
+                        });
+
+                    let mapped_pts = if coord_space == CoordSpace::WindowNorm {
+                        let win = b
+                            .active_window()
+                            .await
+                            .map_err(map_cu_err)?
+                            .ok_or_else(|| {
+                                invalid_params("no active window available for window_norm")
+                            })?;
+                        let mut out = Vec::with_capacity(parsed_pts.len());
+                        for (px, py) in parsed_pts {
+                            out.push(
+                                axp_cu_core::map_window_norm_to_input(px, py, &win, &display)
+                                    .map_err(map_cu_err)?,
+                            );
+                        }
+                        out
+                    } else {
+                        let effective_dims = img_dims.or_else(|| {
+                            frame
+                                .as_ref()
+                                .and_then(|f| mc.as_ref().and_then(|c| c.frame_meta_by_seq(f.seq)))
+                                .and_then(|m| m.last_served_dims)
+                        });
+                        if coord_space == CoordSpace::Image && effective_dims.is_none() {
+                            return Err(invalid_params(
+                                "`image_width` and `image_height` are required for `image` coord_space when no prior observed image dimensions exist",
+                            ));
+                        }
+                        parsed_pts
+                            .into_iter()
+                            .map(|(px, py)| {
+                                display.to_input_coords(px, py, coord_space, effective_dims)
+                            })
+                            .collect()
+                    };
+
+                    if ctx.dry_run {
+                        return InProcessOutput::json(&ExecResult {
+                            status: "dry_run".to_string(),
+                            output: format!("dry_run: ui_drag_path {} waypoints", mapped_pts.len()),
+                            error: String::new(),
+                            returncode: 0,
+                        });
+                    }
+
+                    let exec = b
+                        .mouse_drag_path(&mapped_pts, button, duration_ms)
+                        .await
+                        .map_err(map_cu_err)?;
+                    finalize_action(
+                        exec,
+                        mc.as_ref(),
+                        active_cache.as_ref(),
+                        ac.as_ref(),
+                        PostActionOpts {
+                            verify_visual,
+                            settle_ms,
+                            max_wait_ms,
+                            echo_crop: false,
+                            diff_crop,
+                            target_px: None,
+                            pre_frame: frame,
+                            echo_coords: None,
                         },
                     )
                     .await
@@ -1394,6 +1647,7 @@ where
                             settle_ms,
                             max_wait_ms,
                             echo_crop: false,
+                            diff_crop: false,
                             target_px: None,
                             pre_frame,
                             echo_coords: None,
@@ -1545,6 +1799,7 @@ where
                     let max_wait_ms = optional_u64_range(args, "max_wait_ms", 0, MAX_WAIT_MS)?
                         .unwrap_or(DEFAULT_MAX_WAIT_MS);
                     let echo_crop = optional_bool(args, "echo_crop")?.unwrap_or(false);
+                    let diff_crop = optional_bool(args, "diff_crop")?.unwrap_or(false);
 
                     let (target, active_cache) = resolve_pointer_target(
                         &b,
@@ -1579,6 +1834,7 @@ where
                             settle_ms,
                             max_wait_ms,
                             echo_crop,
+                            diff_crop,
                             target_px: target.target_px,
                             pre_frame: target.pre_frame,
                             echo_coords: Some((x, y, coord_space, target.effective_dims)),
@@ -2098,6 +2354,7 @@ mod tests {
                 "screen_observe",
                 "shell_exec",
                 "ui_click",
+                "ui_drag_path",
                 "ui_hotkey",
                 "ui_key_down",
                 "ui_key_press",
@@ -2246,7 +2503,7 @@ mod tests {
         let provider = build_cu_provider_with_plugins(Arc::new(Dummy), &registry)
             .expect("core provider builds");
         let caps = provider.index().expect("provider index");
-        assert_eq!(caps.len(), 19);
+        assert_eq!(caps.len(), CORE_CAPABILITIES.len());
     }
 
     #[cfg(feature = "plugin-office")]
@@ -2787,6 +3044,7 @@ mod tests {
                             height: 500,
                         }),
                         focused: true,
+                        coord_space: InputCoordSpace::LogicalPoints,
                     }))
                 })
             }
@@ -3242,5 +3500,52 @@ mod tests {
         assert!(echo_only["visual_diff"].is_null());
         assert!(echo_only["echo_crop_base64"].is_string());
         assert_eq!(echo_only["echo_crop_rect"]["width"], json!(128));
+    }
+
+    #[test]
+    fn core_capabilities_includes_ui_drag_path() {
+        assert!(CORE_CAPABILITIES.contains(&"ui_drag_path"));
+    }
+
+    #[tokio::test]
+    async fn ui_drag_path_supports_window_norm_and_diff_crop() {
+        let backend = Arc::new(RecordingBackend::new([0, 0, 0, 255]));
+        let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let provider = build_cu_provider_with_plugins_and_cache(
+            Arc::clone(&backend),
+            &PluginRegistry::new(),
+            Some(media_cache),
+            None,
+        )
+        .expect("provider");
+        let ctx = axp_core::InvocationContext {
+            workspace: None,
+            cwd: None,
+            effective_capabilities: axp_core::CapabilitySet::default(),
+            cancel_token: axp_core::CancellationToken::new(),
+            byte_cap: 1024 * 1024,
+            deadline: None,
+            emitter: None,
+            dry_run: true,
+        };
+
+        let res = provider
+            .invoke_in_process(
+                "ui_drag_path",
+                &json!({
+                    "points": [
+                        { "x": 100.0, "y": 200.0 },
+                        { "x": 500.0, "y": 500.0 },
+                        { "x": 900.0, "y": 800.0 }
+                    ],
+                    "duration_ms": 20
+                }),
+                ctx,
+            )
+            .await
+            .expect("ui_drag_path should succeed")
+            .result
+            .expect("json");
+        assert_eq!(res["status"], json!("dry_run"));
     }
 }

@@ -206,6 +206,20 @@ impl InputInjector for CuBackend {
         }
     }
 
+    fn mouse_drag_path(
+        &self,
+        points: &[(i32, i32)],
+        button: ClickButton,
+        duration_ms: u32,
+    ) -> BoxFuture<'_, CuResult<ExecResult>> {
+        match self {
+            Self::OsWorld(b) => b.mouse_drag_path(points, button, duration_ms),
+            Self::Linux(b) => b.mouse_drag_path(points, button, duration_ms),
+            Self::MacOs(b) => b.mouse_drag_path(points, button, duration_ms),
+            Self::Windows(b) => b.mouse_drag_path(points, button, duration_ms),
+        }
+    }
+
     fn key_press(&self, key: &str, hold_ms: u32) -> BoxFuture<'_, CuResult<ExecResult>> {
         match self {
             Self::OsWorld(b) => b.key_press(key, hold_ms),
