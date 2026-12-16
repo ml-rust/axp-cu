@@ -1056,14 +1056,28 @@ mod tests {
             backend.a11y_invoke("a11y:   ").await,
             Err(CuError::InvalidInput(_))
         ));
-        assert!(matches!(
-            backend.a11y_invoke("a11y:deadbeef").await,
-            Err(CuError::Unsupported(_))
-        ));
-        assert!(matches!(
-            backend.a11y_set_value("deadbeef", "ok").await,
-            Err(CuError::Unsupported(_))
-        ));
+        #[cfg(target_os = "windows")]
+        {
+            assert!(matches!(
+                backend.a11y_invoke("a11y:deadbeef").await,
+                Err(CuError::InvalidInput(_) | CuError::Backend(_))
+            ));
+            assert!(matches!(
+                backend.a11y_set_value("deadbeef", "ok").await,
+                Err(CuError::InvalidInput(_) | CuError::Backend(_))
+            ));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(matches!(
+                backend.a11y_invoke("a11y:deadbeef").await,
+                Err(CuError::Unsupported(_))
+            ));
+            assert!(matches!(
+                backend.a11y_set_value("deadbeef", "ok").await,
+                Err(CuError::Unsupported(_))
+            ));
+        }
         assert!(matches!(
             backend.a11y_set_value("deadbeef", "bad\0").await,
             Err(CuError::InvalidInput(_))

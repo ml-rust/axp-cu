@@ -331,7 +331,18 @@ mod tests {
                 matches!(set_res, Err(crate::CuError::InvalidInput(msg)) if msg.contains("deadbeef") && !msg.contains("a11y:"))
             );
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            assert!(matches!(
+                invoke_res,
+                Err(crate::CuError::InvalidInput(_) | crate::CuError::Backend(_))
+            ));
+            assert!(matches!(
+                set_res,
+                Err(crate::CuError::InvalidInput(_) | crate::CuError::Backend(_))
+            ));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             assert!(matches!(invoke_res, Err(crate::CuError::Unsupported(_))));
             assert!(matches!(set_res, Err(crate::CuError::Unsupported(_))));

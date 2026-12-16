@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "windows"))]
 use axp_cu_core::{A11ySnapshot, CuError, CuResult};
 
 /// Maps a Windows UI Automation `ControlType` name to a normalized lowercase role string.
@@ -164,7 +165,7 @@ mod imp {
 
                 match reply_rx.recv_timeout(WORKER_TIMEOUT) {
                     Ok(res) => res,
-                    Err(RecvTimeoutError::Timeout) => Err(CuError::Timeout(
+                    Err(RecvTimeoutError::Timeout) => Err(CuError::Backend(
                         "native UIA read_tree timed out".to_string(),
                     )),
                     Err(RecvTimeoutError::Disconnected) => {
@@ -193,7 +194,7 @@ mod imp {
                 match reply_rx.recv_timeout(WORKER_TIMEOUT) {
                     Ok(res) => res,
                     Err(RecvTimeoutError::Timeout) => {
-                        Err(CuError::Timeout("native UIA invoke timed out".to_string()))
+                        Err(CuError::Backend("native UIA invoke timed out".to_string()))
                     }
                     Err(RecvTimeoutError::Disconnected) => {
                         Err(CuError::Backend("UIA worker disconnected".to_string()))
@@ -221,7 +222,7 @@ mod imp {
 
                 match reply_rx.recv_timeout(WORKER_TIMEOUT) {
                     Ok(res) => res,
-                    Err(RecvTimeoutError::Timeout) => Err(CuError::Timeout(
+                    Err(RecvTimeoutError::Timeout) => Err(CuError::Backend(
                         "native UIA set_value timed out".to_string(),
                     )),
                     Err(RecvTimeoutError::Disconnected) => {
@@ -285,6 +286,7 @@ mod imp {
             .get_root_element()
             .map_err(|err| CuError::Backend(format!("UIA root element failed: {err}")))?;
 
+        let desktop_root_id = desktop_root.get_runtime_id().ok();
         let root = match (
             automation.get_focused_element(),
             automation.get_control_view_walker(),
@@ -293,7 +295,12 @@ mod imp {
                 let mut curr = focused;
                 for _ in 0..64 {
                     match walker.get_parent(&curr) {
-                        Ok(parent) if parent == desktop_root => break,
+                        Ok(parent)
+                            if desktop_root_id.is_some()
+                                && parent.get_runtime_id().ok() == desktop_root_id =>
+                        {
+                            break;
+                        }
                         Ok(parent) => curr = parent,
                         Err(_) => break,
                     }
