@@ -1,6 +1,7 @@
 //! Lossless ROI cropping and optional 28 px bitmap coordinate ruler gutter.
 
 use axp_cu_core::{CoordSpace, DisplayGeometry, Rect};
+use base64::Engine as _;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder as _};
@@ -199,6 +200,94 @@ pub fn crop_frame(frame: &CachedFrame, req: CropRequest) -> Result<CropResult, C
         logical_rect,
         physical_rect,
     })
+}
+
+/// Crops a `128×128` logical-point patch centered on `(phys_x, phys_y)` clamped to frame
+/// bounds, draws a 1-px high-contrast crosshair with dark outline at the exact target pixel
+/// `(phys_x - crop_x, phys_y - crop_y)`, encodes as fast lossless PNG, and returns
+/// `(base64_png, physical_rect)`.
+pub fn render_echo_crop(
+    frame: &CachedFrame,
+    phys_x: u32,
+    phys_y: u32,
+) -> Result<(String, Rect), CropError> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err(CropError::InvalidParams(
+            "captured frame has zero dimensions".to_string(),
+        ));
+    }
+
+    let display = frame
+        .display
+        .unwrap_or_else(|| DisplayGeometry::from_dimensions(frame.width, frame.height));
+    let scale = f64::from(display.effective_scale());
+    let target_size = ((128.0 * scale).round() as u32).max(1);
+    let crop_w = target_size.min(frame.width);
+    let crop_h = target_size.min(frame.height);
+
+    let tx = phys_x.min(frame.width - 1);
+    let ty = phys_y.min(frame.height - 1);
+    let max_x0 = i64::from(frame.width.saturating_sub(crop_w));
+    let max_y0 = i64::from(frame.height.saturating_sub(crop_h));
+    let cx0 = (i64::from(tx) - i64::from(crop_w) / 2).clamp(0, max_x0) as u32;
+    let cy0 = (i64::from(ty) - i64::from(crop_h) / 2).clamp(0, max_y0) as u32;
+
+    let mut canvas = build_crop_canvas(
+        &frame.rgb,
+        frame.width,
+        frame.height,
+        cx0,
+        cy0,
+        crop_w,
+        crop_h,
+        0,
+    )?;
+
+    let rx = (tx - cx0) as i32;
+    let ry = (ty - cy0) as i32;
+    draw_crosshair(&mut canvas, crop_w, crop_h, rx, ry);
+
+    let png_bytes = encode_crop_bytes(&canvas, crop_w, crop_h, CropFormat::Png)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    let rect = Rect {
+        x: display.physical_origin_x.saturating_add(cx0 as i32),
+        y: display.physical_origin_y.saturating_add(cy0 as i32),
+        width: crop_w,
+        height: crop_h,
+    };
+    Ok((encoded, rect))
+}
+
+fn draw_crosshair(buf: &mut [u8], w: u32, h: u32, rx: i32, ry: i32) {
+    const ARM: i32 = 9;
+    const OUTLINE: [u8; 3] = [16, 16, 16];
+    const MAGENTA: [u8; 3] = [255, 0, 255];
+    const WHITE: [u8; 3] = [255, 255, 255];
+
+    for d in -(ARM + 1)..=(ARM + 1) {
+        put_px_i32(buf, w, h, rx + d, ry - 1, OUTLINE);
+        put_px_i32(buf, w, h, rx + d, ry + 1, OUTLINE);
+        put_px_i32(buf, w, h, rx - 1, ry + d, OUTLINE);
+        put_px_i32(buf, w, h, rx + 1, ry + d, OUTLINE);
+    }
+    put_px_i32(buf, w, h, rx - (ARM + 1), ry, OUTLINE);
+    put_px_i32(buf, w, h, rx + (ARM + 1), ry, OUTLINE);
+    put_px_i32(buf, w, h, rx, ry - (ARM + 1), OUTLINE);
+    put_px_i32(buf, w, h, rx, ry + (ARM + 1), OUTLINE);
+
+    for d in -ARM..=ARM {
+        if d != 0 {
+            put_px_i32(buf, w, h, rx + d, ry, MAGENTA);
+            put_px_i32(buf, w, h, rx, ry + d, MAGENTA);
+        }
+    }
+    put_px_i32(buf, w, h, rx, ry, WHITE);
+}
+
+fn put_px_i32(buf: &mut [u8], w: u32, h: u32, x: i32, y: i32, color: [u8; 3]) {
+    if x >= 0 && y >= 0 {
+        put_px(buf, w, h, x as u32, y as u32, color);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -787,7 +876,9 @@ mod tests {
     use axp_cu_core::{CoordSpace, DisplayGeometry, InputCoordSpace, LumaGrid, PixelFormat, Rect};
     use image::ImageFormat;
 
-    use super::{CropError, CropFormat, CropRequest, GUTTER_PX, crop_frame};
+    use base64::Engine as _;
+
+    use super::{CropError, CropFormat, CropRequest, GUTTER_PX, crop_frame, render_echo_crop};
     use crate::media::CachedFrame;
 
     fn make_frame(width: u32, height: u32, display: Option<DisplayGeometry>) -> CachedFrame {
@@ -919,5 +1010,70 @@ mod tests {
         assert_eq!(decoded.dimensions(), (78, 68));
         // Target pixel (0, 0) of crop (source 10, 20) sits at (28, 28) unoccluded.
         assert_eq!(decoded.get_pixel(28, 28).0, [10, 20, 30]);
+    }
+
+    #[test]
+    fn echo_crop_edge_clamped_crosshair_lands_at_exact_target_and_hidpi_2x_is_256() {
+        let frame_1x = make_frame(300, 300, None);
+        let (b64, rect) = render_echo_crop(&frame_1x, 5, 5).expect("edge echo crop");
+        assert_eq!(
+            rect,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 128,
+                height: 128,
+            }
+        );
+
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("decode b64");
+        let decoded = image::load_from_memory_with_format(&png, ImageFormat::Png)
+            .expect("decode PNG")
+            .into_rgb8();
+        assert_eq!(decoded.dimensions(), (128, 128));
+        // Crosshair center is at exact (5, 5), NOT (64, 64).
+        assert_eq!(decoded.get_pixel(5, 5).0, [255, 255, 255]);
+        assert_eq!(decoded.get_pixel(4, 5).0, [255, 0, 255]);
+        assert_eq!(decoded.get_pixel(6, 5).0, [255, 0, 255]);
+        assert_eq!(decoded.get_pixel(5, 4).0, [255, 0, 255]);
+        assert_eq!(decoded.get_pixel(5, 6).0, [255, 0, 255]);
+        assert_eq!(decoded.get_pixel(6, 6).0, [16, 16, 16]);
+        // (64, 64) retains original background pixel.
+        assert_eq!(decoded.get_pixel(64, 64).0, [64, 64, 128]);
+
+        // HiDPI 2x crop produces 256x256 physical pixels.
+        let display_2x = DisplayGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            width_pt: 300,
+            height_pt: 300,
+            scale_factor: 2.0,
+            physical_origin_x: 0,
+            physical_origin_y: 0,
+            physical_width: 600,
+            physical_height: 600,
+            input_space: InputCoordSpace::LogicalPoints,
+        };
+        let frame_2x = make_frame(600, 600, Some(display_2x));
+        let (b64_2x, rect_2x) = render_echo_crop(&frame_2x, 300, 300).expect("2x echo crop");
+        assert_eq!(
+            rect_2x,
+            Rect {
+                x: 172,
+                y: 172,
+                width: 256,
+                height: 256,
+            }
+        );
+        let png_2x = base64::engine::general_purpose::STANDARD
+            .decode(b64_2x)
+            .expect("decode 2x b64");
+        let decoded_2x = image::load_from_memory_with_format(&png_2x, ImageFormat::Png)
+            .expect("decode 2x PNG")
+            .into_rgb8();
+        assert_eq!(decoded_2x.dimensions(), (256, 256));
+        assert_eq!(decoded_2x.get_pixel(128, 128).0, [255, 255, 255]);
     }
 }

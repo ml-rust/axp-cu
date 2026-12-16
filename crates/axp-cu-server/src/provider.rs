@@ -1,26 +1,33 @@
 use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axp_core::{Error as AxpError, InProcessOutput, InProcessProvider};
 use axp_cu_core::{
     A11yReader, ClickButton, CoordSpace, CuError, CursorState, DEFAULT_POSTCONDITION_POLL_MS,
-    DEFAULT_POSTCONDITION_TIMEOUT_MS, DisplayGeometry, InputInjector, MAX_POSTCONDITION_POLL_MS,
-    MAX_POSTCONDITION_TIMEOUT_MS, MIN_POSTCONDITION_POLL_MS, PluginRegistry, PostconditionSpec,
-    Rect, ScreenCapture, ShellExecutor, WindowInfo,
+    DEFAULT_POSTCONDITION_TIMEOUT_MS, DisplayGeometry, ExecResult, InputInjector,
+    MAX_POSTCONDITION_POLL_MS, MAX_POSTCONDITION_TIMEOUT_MS, MIN_POSTCONDITION_POLL_MS,
+    PluginRegistry, PostconditionSpec, Rect, ScreenCapture, ShellExecutor, StaleMode, VisualDiff,
+    WindowInfo,
 };
 use base64::Engine as _;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::a11y_cache::A11yCache;
-use crate::crop::{CropError, CropFormat, CropRequest, crop_frame};
-use crate::media::MediaCache;
+use crate::crop::{CropError, CropFormat, CropRequest, crop_frame, render_echo_crop};
+use crate::media::{CachedFrame, MediaCache};
 
 const MIN_SCREEN_COORD: f64 = -32_768.0;
 const MAX_SCREEN_COORD: f64 = 32_767.0;
 const MIN_SCROLL_CLICKS: i64 = -1_000;
 const MAX_SCROLL_CLICKS: i64 = 1_000;
+const DEFAULT_SETTLE_MS: u64 = 80;
+const MAX_SETTLE_MS: u64 = 2_000;
+const DEFAULT_MAX_WAIT_MS: u64 = 400;
+const MAX_WAIT_MS: u64 = 5_000;
+const MAX_HOVER_MS: u64 = 500;
 const CORE_CAPABILITIES: [&str; 10] = [
     "ui_click",
     "ui_type",
@@ -62,6 +69,18 @@ struct ScreenCropPayload {
     logical_rect: Rect,
     physical_rect: Rect,
     base64: String,
+}
+
+#[derive(Serialize)]
+struct VerifiedActionResult {
+    #[serde(flatten)]
+    exec: ExecResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visual_diff: Option<VisualDiff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    echo_crop_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    echo_crop_rect: Option<Rect>,
 }
 
 fn invalid_params(reason: impl Into<String>) -> AxpError {
@@ -163,50 +182,161 @@ fn observed_image_dims(frame_w: u32, frame_h: u32, max_w: u32) -> (u32, u32) {
     }
 }
 
-async fn resolve_pointer_input_coords<B: ScreenCapture + Send + Sync + 'static>(
-    cache: Option<&Arc<MediaCache<B>>>,
+struct PointerQuery {
     frame_seq: Option<u64>,
+    stale_mode: StaleMode,
     x: f64,
     y: f64,
     coord_space: CoordSpace,
     img_dims: Option<(u32, u32)>,
+    verify_visual: bool,
+    echo_crop: bool,
     is_dry_run: bool,
-) -> Result<(i32, i32), AxpError> {
-    if let (Some(seq), Some(c)) = (frame_seq, cache) {
-        let frame = c.get_or_refresh().await.map_err(map_cu_err)?;
-        let effective_dims = img_dims
-            .or_else(|| c.frame_meta_by_seq(seq).and_then(|m| m.last_served_dims))
-            .or_else(|| {
-                c.frame_meta_by_seq(frame.seq)
-                    .and_then(|m| m.last_served_dims)
-            });
-        if coord_space == CoordSpace::Image && effective_dims.is_none() {
-            return Err(invalid_params(
-                "`image_width` and `image_height` are required for `image` coord_space when no prior observed image dimensions exist",
+}
+
+struct PointerTarget {
+    input_x: i32,
+    input_y: i32,
+    target_px: Option<(u32, u32)>,
+    pre_frame: Option<CachedFrame>,
+    effective_dims: Option<(u32, u32)>,
+}
+
+async fn resolve_pointer_target<B: ScreenCapture + Send + Sync + 'static>(
+    backend: &Arc<B>,
+    media_cache: Option<&Arc<MediaCache<B>>>,
+    q: PointerQuery,
+) -> Result<(PointerTarget, Option<Arc<MediaCache<B>>>), AxpError> {
+    if q.is_dry_run {
+        if let (Some(seq), Some(c)) = (q.frame_seq, media_cache) {
+            let frame = c.get_or_refresh().await.map_err(map_cu_err)?;
+            let effective_dims = q
+                .img_dims
+                .or_else(|| c.frame_meta_by_seq(seq).and_then(|m| m.last_served_dims))
+                .or_else(|| {
+                    c.frame_meta_by_seq(frame.seq)
+                        .and_then(|m| m.last_served_dims)
+                });
+            if q.coord_space == CoordSpace::Image && effective_dims.is_none() {
+                return Err(invalid_params(
+                    "`image_width` and `image_height` are required for `image` coord_space when no prior observed image dimensions exist",
+                ));
+            }
+            if c.is_region_stale_in_space(
+                seq,
+                q.x,
+                q.y,
+                q.coord_space,
+                effective_dims,
+                q.stale_mode,
+            ) {
+                return Err(invalid_params(format!(
+                    "stale_target: screen region around ({}, {}) changed since frame_seq {seq}",
+                    q.x, q.y
+                )));
+            }
+            let display = frame
+                .display
+                .unwrap_or_else(|| DisplayGeometry::from_dimensions(frame.width, frame.height));
+            let (input_x, input_y) =
+                display.to_input_coords(q.x, q.y, q.coord_space, effective_dims);
+            return Ok((
+                PointerTarget {
+                    input_x,
+                    input_y,
+                    target_px: None,
+                    pre_frame: None,
+                    effective_dims,
+                },
+                media_cache.cloned(),
             ));
         }
-        if c.is_region_stale_in_space(seq, x, y, coord_space, effective_dims, 8) {
-            return Err(invalid_params(format!(
-                "stale_target: screen region around ({x}, {y}) changed since frame_seq {seq}"
-            )));
+        return Ok((
+            PointerTarget {
+                input_x: q.x.round() as i32,
+                input_y: q.y.round() as i32,
+                target_px: None,
+                pre_frame: None,
+                effective_dims: q.img_dims,
+            },
+            media_cache.cloned(),
+        ));
+    }
+
+    let active_cache = media_cache.cloned().or_else(|| {
+        (q.verify_visual || q.echo_crop).then(|| Arc::new(MediaCache::new(Arc::clone(backend))))
+    });
+
+    if let Some(c) = active_cache.as_ref() {
+        if let Some(seq) = q.frame_seq {
+            let frame = c.get_or_refresh().await.map_err(map_cu_err)?;
+            let effective_dims = q
+                .img_dims
+                .or_else(|| c.frame_meta_by_seq(seq).and_then(|m| m.last_served_dims))
+                .or_else(|| {
+                    c.frame_meta_by_seq(frame.seq)
+                        .and_then(|m| m.last_served_dims)
+                });
+            if q.coord_space == CoordSpace::Image && effective_dims.is_none() {
+                return Err(invalid_params(
+                    "`image_width` and `image_height` are required for `image` coord_space when no prior observed image dimensions exist",
+                ));
+            }
+            if c.is_region_stale_in_space(
+                seq,
+                q.x,
+                q.y,
+                q.coord_space,
+                effective_dims,
+                q.stale_mode,
+            ) {
+                return Err(invalid_params(format!(
+                    "stale_target: screen region around ({}, {}) changed since frame_seq {seq}",
+                    q.x, q.y
+                )));
+            }
+            let pre_frame = if q.verify_visual {
+                Some(c.capture_pre_frame_for_verify().await.map_err(map_cu_err)?)
+            } else {
+                None
+            };
+            let ref_frame = pre_frame.as_ref().unwrap_or(&frame);
+            let display = ref_frame.display.unwrap_or_else(|| {
+                DisplayGeometry::from_dimensions(ref_frame.width, ref_frame.height)
+            });
+            let (input_x, input_y) =
+                display.to_input_coords(q.x, q.y, q.coord_space, effective_dims);
+            let target_px = display.to_frame_pixel(
+                q.x,
+                q.y,
+                q.coord_space,
+                ref_frame.width,
+                ref_frame.height,
+                effective_dims,
+            );
+            return Ok((
+                PointerTarget {
+                    input_x,
+                    input_y,
+                    target_px,
+                    pre_frame,
+                    effective_dims,
+                },
+                active_cache,
+            ));
         }
-        let display = frame
-            .display
-            .unwrap_or_else(|| DisplayGeometry::from_dimensions(frame.width, frame.height));
-        return Ok(display.to_input_coords(x, y, coord_space, effective_dims));
-    }
 
-    if is_dry_run {
-        return Ok((x.round() as i32, y.round() as i32));
-    }
-
-    if let Some(c) = cache {
-        let frame = c.get_or_refresh().await.map_err(map_cu_err)?;
-        let effective_dims = img_dims.or_else(|| {
+        let (frame, pre_frame) = if q.verify_visual {
+            let pre = c.capture_pre_frame_for_verify().await.map_err(map_cu_err)?;
+            (pre.clone(), Some(pre))
+        } else {
+            (c.get_or_refresh().await.map_err(map_cu_err)?, None)
+        };
+        let effective_dims = q.img_dims.or_else(|| {
             c.frame_meta_by_seq(frame.seq)
                 .and_then(|m| m.last_served_dims)
         });
-        if coord_space == CoordSpace::Image && effective_dims.is_none() {
+        if q.coord_space == CoordSpace::Image && effective_dims.is_none() {
             return Err(invalid_params(
                 "`image_width` and `image_height` are required for `image` coord_space when no prior observed image dimensions exist",
             ));
@@ -214,20 +344,147 @@ async fn resolve_pointer_input_coords<B: ScreenCapture + Send + Sync + 'static>(
         let display = frame
             .display
             .unwrap_or_else(|| DisplayGeometry::from_dimensions(frame.width, frame.height));
-        return Ok(display.to_input_coords(x, y, coord_space, effective_dims));
+        let (input_x, input_y) = display.to_input_coords(q.x, q.y, q.coord_space, effective_dims);
+        let target_px = display.to_frame_pixel(
+            q.x,
+            q.y,
+            q.coord_space,
+            frame.width,
+            frame.height,
+            effective_dims,
+        );
+        return Ok((
+            PointerTarget {
+                input_x,
+                input_y,
+                target_px,
+                pre_frame,
+                effective_dims,
+            },
+            active_cache,
+        ));
     }
 
-    if coord_space == CoordSpace::Norm1000 {
+    if q.coord_space == CoordSpace::Norm1000 {
         return Err(invalid_params(
             "`norm1000` coord_space requires an active screen cache",
         ));
     }
-    if coord_space == CoordSpace::Image {
-        let _ = img_dims.ok_or_else(|| {
+    if q.coord_space == CoordSpace::Image {
+        let _ = q.img_dims.ok_or_else(|| {
             invalid_params("`image_width` and `image_height` are required for `image` coord_space")
         })?;
     }
-    Ok((x.round() as i32, y.round() as i32))
+    Ok((
+        PointerTarget {
+            input_x: q.x.round() as i32,
+            input_y: q.y.round() as i32,
+            target_px: None,
+            pre_frame: None,
+            effective_dims: q.img_dims,
+        },
+        None,
+    ))
+}
+
+type EchoCoords = (f64, f64, CoordSpace, Option<(u32, u32)>);
+
+struct PostActionOpts {
+    verify_visual: bool,
+    settle_ms: u64,
+    max_wait_ms: u64,
+    echo_crop: bool,
+    target_px: Option<(u32, u32)>,
+    pre_frame: Option<CachedFrame>,
+    echo_coords: Option<EchoCoords>,
+}
+
+async fn render_echo_on_frame(
+    frame: CachedFrame,
+    echo_coords: Option<EchoCoords>,
+    fallback_px: Option<(u32, u32)>,
+) -> Result<(Option<String>, Option<Rect>), AxpError> {
+    let target_px = if let Some((x, y, space, dims)) = echo_coords {
+        let display = frame
+            .display
+            .unwrap_or_else(|| DisplayGeometry::from_dimensions(frame.width, frame.height));
+        display.to_frame_pixel(x, y, space, frame.width, frame.height, dims)
+    } else {
+        fallback_px
+    };
+    let Some((tx, ty)) = target_px else {
+        return Ok((None, None));
+    };
+    let (b64, rect) = tokio::task::spawn_blocking(move || render_echo_crop(&frame, tx, ty))
+        .await
+        .map_err(|e| AxpError::ExecutionFailed {
+            reason: format!("echo_crop task failed: {e}"),
+        })?
+        .map_err(|err| match err {
+            CropError::InvalidParams(msg) => invalid_params(msg),
+            CropError::EncodeFailed(msg) => AxpError::ExecutionFailed { reason: msg },
+        })?;
+    Ok((Some(b64), Some(rect)))
+}
+
+async fn finalize_action<B>(
+    exec: ExecResult,
+    media_cache: Option<&Arc<MediaCache<B>>>,
+    active_cache: Option<&Arc<MediaCache<B>>>,
+    a11y_cache: Option<&Arc<A11yCache<B>>>,
+    opts: PostActionOpts,
+) -> axp_core::Result<InProcessOutput>
+where
+    B: ScreenCapture + A11yReader + Send + Sync + 'static,
+{
+    if opts.verify_visual {
+        // Suppress MediaCache invalidate_and_prefetch(): capture_post_frame_for_verify
+        // already updates MediaCache with the settled post_frame.
+        if let Some(ac) = a11y_cache {
+            ac.invalidate_and_prefetch();
+        }
+        let (Some(c), Some(pre)) = (active_cache, opts.pre_frame.as_ref()) else {
+            return Err(AxpError::ExecutionFailed {
+                reason: "verify_visual missing active cache or pre_frame".to_string(),
+            });
+        };
+        let (post_frame, diff) = c
+            .capture_post_frame_for_verify(pre, opts.settle_ms, opts.max_wait_ms, opts.target_px)
+            .await
+            .map_err(map_cu_err)?;
+        let (echo_crop_base64, echo_crop_rect) = if opts.echo_crop {
+            render_echo_on_frame(post_frame, opts.echo_coords, opts.target_px).await?
+        } else {
+            (None, None)
+        };
+        return InProcessOutput::json(&VerifiedActionResult {
+            exec,
+            visual_diff: Some(diff),
+            echo_crop_base64,
+            echo_crop_rect,
+        });
+    }
+
+    invalidate_caches(media_cache, a11y_cache);
+    if opts.echo_crop
+        && let Some(c) = active_cache
+    {
+        let post_frame = if media_cache.is_some() {
+            c.get_or_refresh().await.map_err(map_cu_err)?
+        } else {
+            c.refresh_force().await.map_err(map_cu_err)?
+        };
+        let (echo_crop_base64, echo_crop_rect) =
+            render_echo_on_frame(post_frame, opts.echo_coords, opts.target_px).await?;
+        return InProcessOutput::json(&VerifiedActionResult {
+            exec,
+            visual_diff: None,
+            echo_crop_base64,
+            echo_crop_rect,
+        });
+    }
+
+    InProcessOutput::json(&exec)
 }
 
 fn require_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, AxpError> {
@@ -266,6 +523,28 @@ fn optional_u64(args: &Value, field: &str) -> Result<Option<u64>, AxpError> {
         Some(val) => val.as_u64().map(Some).ok_or_else(|| {
             invalid_params(format!("field `{field}` must be a non-negative integer"))
         }),
+    }
+}
+
+fn optional_u64_range(
+    args: &Value,
+    field: &str,
+    min: u64,
+    max: u64,
+) -> Result<Option<u64>, AxpError> {
+    match optional_u64(args, field)? {
+        None => Ok(None),
+        Some(val) if (min..=max).contains(&val) => Ok(Some(val)),
+        Some(val) => Err(invalid_params(format!(
+            "`{field}` value {val} out of range [{min}, {max}]"
+        ))),
+    }
+}
+
+fn optional_stale_mode(args: &Value) -> Result<StaleMode, AxpError> {
+    match optional_str(args, "stale_mode")? {
+        None => Ok(StaleMode::default()),
+        Some(raw) => StaleMode::from_str(raw).map_err(map_cu_err),
     }
 }
 
@@ -435,7 +714,7 @@ where
         builder = builder.capability(
             "ui_click",
             "Click at screen coordinates (x, y) on the desktop",
-            "ui_click(x: number, y: number, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, double?: boolean, frame_seq?: integer) -> object",
+            "ui_click(x: number, y: number, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, double?: boolean, frame_seq?: integer, stale_mode?: string, hover_ms?: integer, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer, echo_crop?: boolean) -> object",
             json!({
                 "type": "object",
                 "properties": {
@@ -446,7 +725,13 @@ where
                     "image_height": { "type": "integer", "minimum": 1 },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
                     "double": { "type": "boolean" },
-                    "frame_seq": { "type": "integer", "minimum": 0 }
+                    "frame_seq": { "type": "integer", "minimum": 0 },
+                    "stale_mode": { "type": "string", "enum": ["structural", "strict", "off"] },
+                    "hover_ms": { "type": "integer", "minimum": 0, "maximum": MAX_HOVER_MS },
+                    "verify_visual": { "type": "boolean" },
+                    "settle_ms": { "type": "integer", "minimum": 0, "maximum": MAX_SETTLE_MS },
+                    "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS },
+                    "echo_crop": { "type": "boolean" }
                 },
                 "required": ["x", "y"]
             }),
@@ -464,22 +749,58 @@ where
                     let button = ClickButton::from_str(button_str).map_err(map_cu_err)?;
                     let double = optional_bool(args, "double")?.unwrap_or(false);
                     let frame_seq = optional_u64(args, "frame_seq")?;
-                    let (ix, iy) = resolve_pointer_input_coords(
+                    let stale_mode = optional_stale_mode(args)?;
+                    let hover_ms =
+                        optional_u64_range(args, "hover_ms", 0, MAX_HOVER_MS)?.unwrap_or(0);
+                    let verify_visual = optional_bool(args, "verify_visual")?.unwrap_or(false);
+                    let settle_ms = optional_u64_range(args, "settle_ms", 0, MAX_SETTLE_MS)?
+                        .unwrap_or(DEFAULT_SETTLE_MS);
+                    let max_wait_ms = optional_u64_range(args, "max_wait_ms", 0, MAX_WAIT_MS)?
+                        .unwrap_or(DEFAULT_MAX_WAIT_MS);
+                    let echo_crop = optional_bool(args, "echo_crop")?.unwrap_or(false);
+
+                    let (target, active_cache) = resolve_pointer_target(
+                        &b,
                         mc.as_ref(),
-                        frame_seq,
-                        x,
-                        y,
-                        coord_space,
-                        img_dims,
-                        is_dry_run,
+                        PointerQuery {
+                            frame_seq,
+                            stale_mode,
+                            x,
+                            y,
+                            coord_space,
+                            img_dims,
+                            verify_visual,
+                            echo_crop,
+                            is_dry_run,
+                        },
                     )
                     .await?;
                     if is_dry_run {
                         return dry_run_output("ui_click", args);
                     }
-                    let res = b.click(ix, iy, button, double).await.map_err(map_cu_err)?;
-                    invalidate_caches(mc.as_ref(), ac.as_ref());
-                    InProcessOutput::json(&res)
+                    if hover_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(hover_ms)).await;
+                    }
+                    let res = b
+                        .click(target.input_x, target.input_y, button, double)
+                        .await
+                        .map_err(map_cu_err)?;
+                    finalize_action(
+                        res,
+                        mc.as_ref(),
+                        active_cache.as_ref(),
+                        ac.as_ref(),
+                        PostActionOpts {
+                            verify_visual,
+                            settle_ms,
+                            max_wait_ms,
+                            echo_crop,
+                            target_px: target.target_px,
+                            pre_frame: target.pre_frame,
+                            echo_coords: Some((x, y, coord_space, target.effective_dims)),
+                        },
+                    )
+                    .await
                 })
             },
         );
@@ -492,12 +813,15 @@ where
         builder = builder.capability(
             "ui_type",
             "Type text into the currently focused element",
-            "ui_type(text: string, press_enter?: boolean) -> object",
+            "ui_type(text: string, press_enter?: boolean, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer) -> object",
             json!({
                 "type": "object",
                 "properties": {
                     "text": { "type": "string" },
-                    "press_enter": { "type": "boolean" }
+                    "press_enter": { "type": "boolean" },
+                    "verify_visual": { "type": "boolean" },
+                    "settle_ms": { "type": "integer", "minimum": 0, "maximum": MAX_SETTLE_MS },
+                    "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS }
                 },
                 "required": ["text"]
             }),
@@ -509,12 +833,40 @@ where
                 Box::pin(async move {
                     let text = require_str(args, "text")?;
                     let press_enter = optional_bool(args, "press_enter")?.unwrap_or(false);
+                    let verify_visual = optional_bool(args, "verify_visual")?.unwrap_or(false);
+                    let settle_ms = optional_u64_range(args, "settle_ms", 0, MAX_SETTLE_MS)?
+                        .unwrap_or(DEFAULT_SETTLE_MS);
+                    let max_wait_ms = optional_u64_range(args, "max_wait_ms", 0, MAX_WAIT_MS)?
+                        .unwrap_or(DEFAULT_MAX_WAIT_MS);
                     if is_dry_run {
                         return dry_run_output("ui_type", args);
                     }
+                    let (active_cache, pre_frame) = if verify_visual {
+                        let c = mc
+                            .clone()
+                            .unwrap_or_else(|| Arc::new(MediaCache::new(Arc::clone(&b))));
+                        let pre = c.capture_pre_frame_for_verify().await.map_err(map_cu_err)?;
+                        (Some(c), Some(pre))
+                    } else {
+                        (mc.clone(), None)
+                    };
                     let res = b.type_text(text, press_enter).await.map_err(map_cu_err)?;
-                    invalidate_caches(mc.as_ref(), ac.as_ref());
-                    InProcessOutput::json(&res)
+                    finalize_action(
+                        res,
+                        mc.as_ref(),
+                        active_cache.as_ref(),
+                        ac.as_ref(),
+                        PostActionOpts {
+                            verify_visual,
+                            settle_ms,
+                            max_wait_ms,
+                            echo_crop: false,
+                            target_px: None,
+                            pre_frame,
+                            echo_coords: None,
+                        },
+                    )
+                    .await
                 })
             },
         );
@@ -527,7 +879,7 @@ where
         builder = builder.capability(
             "ui_hotkey",
             "Press a keyboard shortcut combination",
-            "ui_hotkey(keys: string[]) -> object",
+            "ui_hotkey(keys: string[], verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer) -> object",
             json!({
                 "type": "object",
                 "properties": {
@@ -535,7 +887,10 @@ where
                         "type": "array",
                         "minItems": 1,
                         "items": { "type": "string", "minLength": 1 }
-                    }
+                    },
+                    "verify_visual": { "type": "boolean" },
+                    "settle_ms": { "type": "integer", "minimum": 0, "maximum": MAX_SETTLE_MS },
+                    "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS }
                 },
                 "required": ["keys"]
             }),
@@ -546,12 +901,40 @@ where
                 let is_dry_run = dry_run || ctx.dry_run;
                 Box::pin(async move {
                     let keys = require_keys(args)?;
+                    let verify_visual = optional_bool(args, "verify_visual")?.unwrap_or(false);
+                    let settle_ms = optional_u64_range(args, "settle_ms", 0, MAX_SETTLE_MS)?
+                        .unwrap_or(DEFAULT_SETTLE_MS);
+                    let max_wait_ms = optional_u64_range(args, "max_wait_ms", 0, MAX_WAIT_MS)?
+                        .unwrap_or(DEFAULT_MAX_WAIT_MS);
                     if is_dry_run {
                         return dry_run_output("ui_hotkey", args);
                     }
+                    let (active_cache, pre_frame) = if verify_visual {
+                        let c = mc
+                            .clone()
+                            .unwrap_or_else(|| Arc::new(MediaCache::new(Arc::clone(&b))));
+                        let pre = c.capture_pre_frame_for_verify().await.map_err(map_cu_err)?;
+                        (Some(c), Some(pre))
+                    } else {
+                        (mc.clone(), None)
+                    };
                     let res = b.hotkey(&keys).await.map_err(map_cu_err)?;
-                    invalidate_caches(mc.as_ref(), ac.as_ref());
-                    InProcessOutput::json(&res)
+                    finalize_action(
+                        res,
+                        mc.as_ref(),
+                        active_cache.as_ref(),
+                        ac.as_ref(),
+                        PostActionOpts {
+                            verify_visual,
+                            settle_ms,
+                            max_wait_ms,
+                            echo_crop: false,
+                            target_px: None,
+                            pre_frame,
+                            echo_coords: None,
+                        },
+                    )
+                    .await
                 })
             },
         );
@@ -564,7 +947,7 @@ where
         builder = builder.capability(
             "ui_scroll",
             "Scroll at screen coordinates (x, y)",
-            "ui_scroll(x: number, y: number, clicks: integer, coord_space?: string, image_width?: integer, image_height?: integer, frame_seq?: integer) -> object",
+            "ui_scroll(x: number, y: number, clicks: integer, coord_space?: string, image_width?: integer, image_height?: integer, frame_seq?: integer, stale_mode?: string, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer, echo_crop?: boolean) -> object",
             json!({
                 "type": "object",
                 "properties": {
@@ -574,7 +957,12 @@ where
                     "coord_space": { "type": "string", "enum": ["logical", "physical", "norm1000", "image"] },
                     "image_width": { "type": "integer", "minimum": 1 },
                     "image_height": { "type": "integer", "minimum": 1 },
-                    "frame_seq": { "type": "integer", "minimum": 0 }
+                    "frame_seq": { "type": "integer", "minimum": 0 },
+                    "stale_mode": { "type": "string", "enum": ["structural", "strict", "off"] },
+                    "verify_visual": { "type": "boolean" },
+                    "settle_ms": { "type": "integer", "minimum": 0, "maximum": MAX_SETTLE_MS },
+                    "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS },
+                    "echo_crop": { "type": "boolean" }
                 },
                 "required": ["x", "y", "clicks"]
             }),
@@ -591,22 +979,53 @@ where
                     let clicks =
                         require_i32_range(args, "clicks", MIN_SCROLL_CLICKS, MAX_SCROLL_CLICKS)?;
                     let frame_seq = optional_u64(args, "frame_seq")?;
-                    let (ix, iy) = resolve_pointer_input_coords(
+                    let stale_mode = optional_stale_mode(args)?;
+                    let verify_visual = optional_bool(args, "verify_visual")?.unwrap_or(false);
+                    let settle_ms = optional_u64_range(args, "settle_ms", 0, MAX_SETTLE_MS)?
+                        .unwrap_or(DEFAULT_SETTLE_MS);
+                    let max_wait_ms = optional_u64_range(args, "max_wait_ms", 0, MAX_WAIT_MS)?
+                        .unwrap_or(DEFAULT_MAX_WAIT_MS);
+                    let echo_crop = optional_bool(args, "echo_crop")?.unwrap_or(false);
+
+                    let (target, active_cache) = resolve_pointer_target(
+                        &b,
                         mc.as_ref(),
-                        frame_seq,
-                        x,
-                        y,
-                        coord_space,
-                        img_dims,
-                        is_dry_run,
+                        PointerQuery {
+                            frame_seq,
+                            stale_mode,
+                            x,
+                            y,
+                            coord_space,
+                            img_dims,
+                            verify_visual,
+                            echo_crop,
+                            is_dry_run,
+                        },
                     )
                     .await?;
                     if is_dry_run {
                         return dry_run_output("ui_scroll", args);
                     }
-                    let res = b.scroll(ix, iy, clicks).await.map_err(map_cu_err)?;
-                    invalidate_caches(mc.as_ref(), ac.as_ref());
-                    InProcessOutput::json(&res)
+                    let res = b
+                        .scroll(target.input_x, target.input_y, clicks)
+                        .await
+                        .map_err(map_cu_err)?;
+                    finalize_action(
+                        res,
+                        mc.as_ref(),
+                        active_cache.as_ref(),
+                        ac.as_ref(),
+                        PostActionOpts {
+                            verify_visual,
+                            settle_ms,
+                            max_wait_ms,
+                            echo_crop,
+                            target_px: target.target_px,
+                            pre_frame: target.pre_frame,
+                            echo_coords: Some((x, y, coord_space, target.effective_dims)),
+                        },
+                    )
+                    .await
                 })
             },
         );
@@ -1440,11 +1859,11 @@ mod tests {
         let f1 = cache.get_or_refresh().await.expect("frame 1");
         assert_eq!(f1.seq, 1);
 
-        // Mutate region around (50, 50) while leaving (10, 10) unchanged.
+        // Mutate structural region around (50, 50) (>30% of 25x25 patch) while leaving (10, 10) unchanged.
         {
             let mut raw = backend.raw.lock().expect("raw lock");
-            for y in 46..54 {
-                for x in 46..54 {
+            for y in 40..60 {
+                for x in 40..60 {
                     let idx = (y * 64 + x) * 4;
                     raw.bytes[idx] = 240;
                     raw.bytes[idx + 1] = 240;
@@ -1843,5 +2262,325 @@ mod tests {
             .await
             .expect("norm1000 click");
         assert_eq!(*backend.last_click.lock().expect("lock"), Some((400, 250)));
+    }
+
+    #[tokio::test]
+    async fn provider_wires_verify_visual_echo_crop_stale_mode_and_hover_ms() {
+        struct VerifyBackend {
+            raw: std::sync::Mutex<axp_cu_core::RawFrame>,
+            raw_captures: std::sync::atomic::AtomicUsize,
+        }
+
+        impl VerifyBackend {
+            fn new() -> Self {
+                let mut bytes = Vec::with_capacity(200 * 200 * 4);
+                for _ in 0..(200 * 200) {
+                    bytes.extend_from_slice(&[25, 25, 25, 255]);
+                }
+                Self {
+                    raw: std::sync::Mutex::new(axp_cu_core::RawFrame {
+                        width: 200,
+                        height: 200,
+                        format: axp_cu_core::PixelFormat::Bgra8,
+                        bytes,
+                        display: Some(DisplayGeometry::from_dimensions(200, 200)),
+                    }),
+                    raw_captures: std::sync::atomic::AtomicUsize::new(0),
+                }
+            }
+
+            fn paint_rect(&self, x0: usize, y0: usize, x1: usize, y1: usize, bgr: [u8; 3]) {
+                let mut raw = self.raw.lock().expect("lock");
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let idx = (y * 200 + x) * 4;
+                        raw.bytes[idx] = bgr[0];
+                        raw.bytes[idx + 1] = bgr[1];
+                        raw.bytes[idx + 2] = bgr[2];
+                    }
+                }
+            }
+        }
+
+        impl ScreenCapture for VerifyBackend {
+            fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+                Box::pin(async { unreachable!() })
+            }
+            fn capture_raw(&self) -> BoxFuture<'_, CuResult<Option<axp_cu_core::RawFrame>>> {
+                self.raw_captures
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let frame = self.raw.lock().expect("lock").clone();
+                Box::pin(async move { Ok(Some(frame)) })
+            }
+        }
+
+        impl InputInjector for VerifyBackend {
+            fn click(
+                &self,
+                x: i32,
+                y: i32,
+                _button: ClickButton,
+                _double: bool,
+            ) -> BoxFuture<'_, CuResult<ExecResult>> {
+                let ux = x.max(0) as usize;
+                let uy = y.max(0) as usize;
+                self.paint_rect(
+                    ux,
+                    uy,
+                    (ux + 20).min(200),
+                    (uy + 20).min(200),
+                    [240, 240, 240],
+                );
+                Box::pin(async {
+                    Ok(ExecResult {
+                        status: "ok".to_string(),
+                        output: String::new(),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+            fn type_text(
+                &self,
+                _text: &str,
+                _press_enter: bool,
+            ) -> BoxFuture<'_, CuResult<ExecResult>> {
+                self.paint_rect(10, 10, 30, 30, [200, 100, 50]);
+                Box::pin(async {
+                    Ok(ExecResult {
+                        status: "ok".to_string(),
+                        output: String::new(),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+            fn hotkey(&self, _keys: &[String]) -> BoxFuture<'_, CuResult<ExecResult>> {
+                Box::pin(async {
+                    Ok(ExecResult {
+                        status: "ok".to_string(),
+                        output: String::new(),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+            fn scroll(
+                &self,
+                _x: i32,
+                _y: i32,
+                _clicks: i32,
+            ) -> BoxFuture<'_, CuResult<ExecResult>> {
+                self.paint_rect(100, 100, 140, 140, [50, 220, 50]);
+                Box::pin(async {
+                    Ok(ExecResult {
+                        status: "ok".to_string(),
+                        output: String::new(),
+                        error: String::new(),
+                        returncode: 0,
+                    })
+                })
+            }
+        }
+
+        impl ShellExecutor for VerifyBackend {
+            fn exec_shell(&self, _command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+                Box::pin(async { unreachable!() })
+            }
+        }
+
+        impl A11yReader for VerifyBackend {
+            fn read_a11y(&self) -> BoxFuture<'_, CuResult<axp_cu_core::A11ySnapshot>> {
+                Box::pin(async { unreachable!() })
+            }
+        }
+
+        let backend = Arc::new(VerifyBackend::new());
+        let cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let f1 = cache.get_or_refresh().await.expect("frame 1");
+        assert_eq!(f1.seq, 1);
+
+        // Mutate a 2px caret at (50, 50) between frame 1 and frame 2.
+        backend.paint_rect(50, 44, 52, 56, [250, 250, 250]);
+        let f2 = cache.refresh_force().await.expect("frame 2");
+        assert_eq!(f2.seq, 2);
+
+        let provider = build_cu_provider_with_options(
+            Arc::clone(&backend),
+            &PluginRegistry::new(),
+            Some(Arc::clone(&cache)),
+            None,
+            false,
+        )
+        .expect("provider");
+
+        let ctx = axp_core::InvocationContext {
+            workspace: None,
+            cwd: None,
+            effective_capabilities: axp_core::CapabilitySet::default(),
+            cancel_token: axp_core::CancellationToken::new(),
+            byte_cap: 1024 * 1024,
+            deadline: None,
+            emitter: None,
+            dry_run: false,
+        };
+
+        // Out-of-range settle_ms / hover_ms / bad stale_mode are rejected.
+        assert!(
+            provider
+                .invoke_in_process(
+                    "ui_click",
+                    &json!({ "x": 50, "y": 50, "hover_ms": 600 }),
+                    ctx.clone(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            provider
+                .invoke_in_process(
+                    "ui_type",
+                    &json!({ "text": "hi", "settle_ms": 3000 }),
+                    ctx.clone(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            provider
+                .invoke_in_process(
+                    "ui_click",
+                    &json!({ "x": 50, "y": 50, "stale_mode": "invalid" }),
+                    ctx.clone(),
+                )
+                .await
+                .is_err()
+        );
+
+        // stale_mode="strict" rejects the 2px caret against frame_seq 1.
+        let strict_err = provider
+            .invoke_in_process(
+                "ui_click",
+                &json!({ "x": 50, "y": 50, "frame_seq": 1, "stale_mode": "strict" }),
+                ctx.clone(),
+            )
+            .await
+            .expect_err("strict stale_mode must reject 2px caret");
+        assert!(strict_err.to_string().contains("stale_target"));
+
+        // Default stale_mode="structural" allows click despite 2px caret, with verify_visual + echo_crop + hover_ms.
+        let captures_before = backend
+            .raw_captures
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let click_res = provider
+            .invoke_in_process(
+                "ui_click",
+                &json!({
+                    "x": 5.0,
+                    "y": 5.0,
+                    "coord_space": "physical",
+                    "frame_seq": 1,
+                    "hover_ms": 1,
+                    "verify_visual": true,
+                    "settle_ms": 0,
+                    "max_wait_ms": 200,
+                    "echo_crop": true
+                }),
+                ctx.clone(),
+            )
+            .await
+            .expect("structural click with verify_visual and echo_crop")
+            .result
+            .expect("json");
+        assert_eq!(click_res["status"], json!("ok"));
+        assert_eq!(click_res["visual_diff"]["pre_seq"], json!(2));
+        assert_eq!(click_res["visual_diff"]["post_seq"], json!(3));
+        assert_eq!(click_res["visual_diff"]["changed_anywhere"], json!(true));
+        assert_eq!(click_res["visual_diff"]["changed_near_target"], json!(true));
+        assert_eq!(
+            click_res["echo_crop_rect"],
+            json!({ "x": 0, "y": 0, "width": 128, "height": 128 })
+        );
+        assert!(click_res["echo_crop_base64"].is_string());
+        // Pre-frame was reused (no extra pre-capture) + 1 post-capture = +1 capture.
+        assert_eq!(
+            backend
+                .raw_captures
+                .load(std::sync::atomic::Ordering::SeqCst),
+            captures_before + 1
+        );
+        // verify_visual suppressed invalidate_and_prefetch, so post_frame (seq 3) remains fresh in cache.
+        let post_cached = cache.frame_by_seq(3).expect("post frame cached");
+        assert!(cache.is_frame_fresh(&post_cached));
+
+        // stale_mode="off" bypasses stale check even with missing frame_seq 999.
+        let scroll_res = provider
+            .invoke_in_process(
+                "ui_scroll",
+                &json!({
+                    "x": 110,
+                    "y": 110,
+                    "clicks": 2,
+                    "frame_seq": 999,
+                    "stale_mode": "off",
+                    "verify_visual": true,
+                    "settle_ms": 0,
+                    "max_wait_ms": 100,
+                    "echo_crop": true
+                }),
+                ctx.clone(),
+            )
+            .await
+            .expect("scroll with stale_mode off")
+            .result
+            .expect("json");
+        assert_eq!(scroll_res["visual_diff"]["changed_anywhere"], json!(true));
+        assert_eq!(
+            scroll_res["visual_diff"]["changed_near_target"],
+            json!(true)
+        );
+        assert!(scroll_res["echo_crop_base64"].is_string());
+
+        // ui_type with verify_visual returns visual_diff with changed_near_target = null.
+        let type_res = provider
+            .invoke_in_process(
+                "ui_type",
+                &json!({ "text": "abc", "verify_visual": true, "settle_ms": 0, "max_wait_ms": 100 }),
+                ctx.clone(),
+            )
+            .await
+            .expect("type with verify_visual")
+            .result
+            .expect("json");
+        assert_eq!(type_res["visual_diff"]["changed_anywhere"], json!(true));
+        assert!(type_res["visual_diff"]["changed_near_target"].is_null());
+
+        // ui_hotkey with verify_visual=true and unchanged screen returns changed_anywhere=false.
+        let hotkey_res = provider
+            .invoke_in_process(
+                "ui_hotkey",
+                &json!({ "keys": ["ctrl", "s"], "verify_visual": true, "settle_ms": 0, "max_wait_ms": 20 }),
+                ctx.clone(),
+            )
+            .await
+            .expect("hotkey with verify_visual")
+            .result
+            .expect("json");
+        assert_eq!(hotkey_res["visual_diff"]["changed_anywhere"], json!(false));
+
+        // echo_crop without verify_visual also attaches echo_crop_base64 + echo_crop_rect.
+        let echo_only = provider
+            .invoke_in_process(
+                "ui_click",
+                &json!({ "x": 100, "y": 100, "echo_crop": true }),
+                ctx,
+            )
+            .await
+            .expect("click with echo_crop only")
+            .result
+            .expect("json");
+        assert!(echo_only["visual_diff"].is_null());
+        assert!(echo_only["echo_crop_base64"].is_string());
+        assert_eq!(echo_only["echo_crop_rect"]["width"], json!(128));
     }
 }

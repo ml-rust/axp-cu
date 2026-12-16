@@ -5,8 +5,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axp_cu_core::{
     CoordSpace, CuError, CuResult, DEFAULT_LUMA_THRESHOLD, DirtyRect, DisplayGeometry,
-    FrameDeltaConfig, LumaGrid, PixelFormat, ScreenCapture, compute_frame_delta,
-    convert_and_hash_rgb8, hash_frame,
+    FrameDeltaConfig, LumaGrid, PixelFormat, ScreenCapture, StaleMode, VisualDiff,
+    compute_frame_delta, convert_and_hash_rgb8, hash_frame,
 };
 use axum::Json;
 use axum::Router;
@@ -100,7 +100,6 @@ pub struct CachedFrame {
     /// Optional logical display geometry associated with this capture.
     pub display: Option<DisplayGeometry>,
     /// Monotonic capture timestamp.
-    #[allow(dead_code)] // Used by Phase B verify_visual pre-frame age check.
     pub captured_at: Instant,
     /// Wall-clock Unix epoch timestamp in milliseconds.
     pub timestamp_ms: u64,
@@ -307,7 +306,6 @@ impl<B> MediaCache<B> {
     }
 
     /// Returns `true` if `frame` still satisfies the current cache invalidation generation.
-    #[allow(dead_code)] // Used by Phase B verify_visual pre-frame freshness guard.
     #[must_use]
     pub fn is_frame_fresh(&self, frame: &CachedFrame) -> bool {
         frame.captured_gen >= self.invalidation_gen.load(Ordering::Acquire)
@@ -353,9 +351,10 @@ impl<B> MediaCache<B> {
         region_differs(reference, current, ux, uy, scaled_half_box)
     }
 
-    /// Resolves `(x, y)` in `space` directly to frame pixels via `DisplayGeometry::to_frame_pixel`.
-    /// Returns `false` when `(x, y)` lies outside the captured display bounds (e.g. on an
-    /// uncaptured secondary monitor) so multi-monitor targets do not false-fail `stale_target`.
+    /// Resolves `(x, y)` in `space` directly to frame pixels via `DisplayGeometry::to_frame_pixel`
+    /// and checks staleness according to `mode`.
+    /// Returns `false` when `mode == StaleMode::Off` or when `(x, y)` lies outside the captured
+    /// display bounds (e.g. on an uncaptured secondary monitor).
     #[must_use]
     pub fn is_region_stale_in_space(
         &self,
@@ -364,8 +363,11 @@ impl<B> MediaCache<B> {
         y: f64,
         space: CoordSpace,
         img_dims: Option<(u32, u32)>,
-        half_box: u32,
+        mode: StaleMode,
     ) -> bool {
+        if mode == StaleMode::Off {
+            return false;
+        }
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         if state.captured_gen < self.invalidation_gen.load(Ordering::Acquire) {
             return true;
@@ -390,9 +392,20 @@ impl<B> MediaCache<B> {
         if reference.seq == current.seq {
             return false;
         }
-        let scaled_half_box =
-            scaled_half_box_for_display(&display, current.width, current.height, half_box);
-        region_differs(reference, current, ux, uy, scaled_half_box)
+        match mode {
+            StaleMode::Off => false,
+            StaleMode::Strict => {
+                let scaled_half_box =
+                    scaled_half_box_for_display(&display, current.width, current.height, 8);
+                region_differs(reference, current, ux, uy, scaled_half_box)
+            }
+            StaleMode::Structural => {
+                let scaled_half_box = (12.0 * f64::from(display.effective_scale()))
+                    .round()
+                    .clamp(1.0, f64::from(u32::MAX)) as u32;
+                region_differs_structural(reference, current, ux, uy, scaled_half_box)
+            }
+        }
     }
 
     /// Returns `true` if the backend has reported raw frame capture support.
@@ -479,6 +492,139 @@ fn region_differs(
     false
 }
 
+fn region_differs_structural(
+    reference: &CachedFrame,
+    current: &CachedFrame,
+    ux: u32,
+    uy: u32,
+    scaled_half_box: u32,
+) -> bool {
+    let x0 = ux.saturating_sub(scaled_half_box);
+    let y0 = uy.saturating_sub(scaled_half_box);
+    let x1 = ux
+        .saturating_add(scaled_half_box)
+        .min(current.width.saturating_sub(1));
+    let y1 = uy
+        .saturating_add(scaled_half_box)
+        .min(current.height.saturating_sub(1));
+    let Some(row_stride) = usize::try_from(current.width)
+        .ok()
+        .and_then(|w| w.checked_mul(3))
+    else {
+        return true;
+    };
+    let Some(col_start) = usize::try_from(x0).ok().and_then(|x| x.checked_mul(3)) else {
+        return true;
+    };
+    let Some(col_end) = usize::try_from(x1)
+        .ok()
+        .and_then(|x| x.checked_add(1))
+        .and_then(|x| x.checked_mul(3))
+    else {
+        return true;
+    };
+
+    let mut total_pixels: usize = 0;
+    let mut diff_pixels: usize = 0;
+
+    for py in y0..=y1 {
+        let Some(row_offset) = usize::try_from(py)
+            .ok()
+            .and_then(|y| y.checked_mul(row_stride))
+        else {
+            return true;
+        };
+        let (Some(start), Some(end)) = (
+            row_offset.checked_add(col_start),
+            row_offset.checked_add(col_end),
+        ) else {
+            return true;
+        };
+        let (Some(ref_row), Some(cur_row)) =
+            (reference.rgb.get(start..end), current.rgb.get(start..end))
+        else {
+            return true;
+        };
+        let (ref_pxs, _) = ref_row.as_chunks::<3>();
+        let (cur_pxs, _) = cur_row.as_chunks::<3>();
+        for (r, c) in ref_pxs.iter().zip(cur_pxs.iter()) {
+            total_pixels += 1;
+            if r[0].abs_diff(c[0]) > 12 || r[1].abs_diff(c[1]) > 12 || r[2].abs_diff(c[2]) > 12 {
+                diff_pixels += 1;
+            }
+        }
+    }
+
+    total_pixels > 0 && diff_pixels.saturating_mul(10) > total_pixels.saturating_mul(3)
+}
+
+async fn compute_cached_delta(
+    pre: &CachedFrame,
+    post: &CachedFrame,
+) -> CuResult<(bool, f32, Vec<DirtyRect>)> {
+    if pre.seq == post.seq {
+        return Ok((false, 0.0, Vec::new()));
+    }
+    if pre.width != post.width || pre.height != post.height {
+        return Ok((
+            true,
+            1.0,
+            vec![DirtyRect {
+                x: 0,
+                y: 0,
+                width: post.width,
+                height: post.height,
+            }],
+        ));
+    }
+    let pre_rgb = Arc::clone(&pre.rgb);
+    let post_rgb = Arc::clone(&post.rgb);
+    let width = post.width;
+    let height = post.height;
+    tokio::task::spawn_blocking(move || {
+        let cfg = FrameDeltaConfig {
+            tile_size: 16,
+            ..FrameDeltaConfig::default()
+        };
+        let delta =
+            compute_frame_delta(&pre_rgb, &post_rgb, width, height, PixelFormat::Rgb8, cfg)?;
+        Ok((!delta.unchanged, delta.changed_ratio, delta.dirty_rects))
+    })
+    .await
+    .map_err(|err| CuError::Backend(format!("visual diff computation task failed: {err}")))?
+}
+
+fn dirty_rects_near_target(
+    post: &CachedFrame,
+    dirty_rects: &[DirtyRect],
+    target_px: Option<(u32, u32)>,
+) -> Option<bool> {
+    let (tx, ty) = target_px?;
+    if post.width == 0 || post.height == 0 || dirty_rects.is_empty() {
+        return Some(false);
+    }
+    let display = post
+        .display
+        .unwrap_or_else(|| DisplayGeometry::from_dimensions(post.width, post.height));
+    let radius = (24.0 * f64::from(display.effective_scale()))
+        .round()
+        .clamp(1.0, f64::from(u32::MAX)) as u32;
+    let box_x0 = tx.saturating_sub(radius);
+    let box_y0 = ty.saturating_sub(radius);
+    let box_x1 = tx.saturating_add(radius).min(post.width.saturating_sub(1));
+    let box_y1 = ty.saturating_add(radius).min(post.height.saturating_sub(1));
+
+    let near = dirty_rects.iter().any(|r| {
+        r.width > 0
+            && r.height > 0
+            && r.x <= box_x1
+            && r.x.saturating_add(r.width) > box_x0
+            && r.y <= box_y1
+            && r.y.saturating_add(r.height) > box_y0
+    });
+    Some(near)
+}
+
 impl<B: ScreenCapture + Send + Sync + 'static> MediaCache<B> {
     /// Returns the current cached frame or refreshes once if empty or dirty.
     ///
@@ -497,6 +643,78 @@ impl<B: ScreenCapture + Send + Sync + 'static> MediaCache<B> {
     /// Keeps `seq` stable when decoded pixels match the latest cached frame.
     pub async fn refresh_force(&self) -> CuResult<CachedFrame> {
         self.refresh_inner(true).await
+    }
+
+    /// Reuses `latest` as the pre-action baseline only when it satisfies the current
+    /// invalidation generation and `captured_at.elapsed()` is within `pre_max_age`
+    /// (150 ms raw / 500 ms PNG-only); otherwise captures via [`Self::refresh_force`].
+    pub async fn capture_pre_frame_for_verify(&self) -> CuResult<CachedFrame> {
+        let pre_max_age = if self.supports_raw_capture() {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_millis(500)
+        };
+        let cached = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            state.history.back().cloned()
+        };
+        if let Some(latest) = cached
+            && self.is_frame_fresh(&latest)
+            && latest.captured_at.elapsed() <= pre_max_age
+        {
+            return Ok(latest);
+        }
+        self.refresh_force().await
+    }
+
+    /// Sleeps `settle_ms`, force-captures the post-action frame, and computes a [`VisualDiff`]
+    /// against `pre`. On backends with [`Self::supports_raw_capture()`], polls every 70 ms up to
+    /// `max_wait_ms` and exits immediately on the first non-empty `dirty_rects`.
+    pub async fn capture_post_frame_for_verify(
+        &self,
+        pre: &CachedFrame,
+        settle_ms: u64,
+        max_wait_ms: u64,
+        target_px: Option<(u32, u32)>,
+    ) -> CuResult<(CachedFrame, VisualDiff)> {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(max_wait_ms);
+        if settle_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+        }
+
+        let mut post = self.refresh_force().await?;
+        let (mut changed_anywhere, mut changed_ratio, mut dirty_rects) =
+            compute_cached_delta(pre, &post).await?;
+
+        if self.supports_raw_capture() {
+            while dirty_rects.is_empty() {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let step = (deadline - now).min(Duration::from_millis(70));
+                tokio::time::sleep(step).await;
+                post = self.refresh_force().await?;
+                let next = compute_cached_delta(pre, &post).await?;
+                changed_anywhere = next.0;
+                changed_ratio = next.1;
+                dirty_rects = next.2;
+            }
+        }
+
+        let settled_ms = start.elapsed().as_millis() as u64;
+        let changed_near_target = dirty_rects_near_target(&post, &dirty_rects, target_px);
+        let diff = VisualDiff {
+            pre_seq: pre.seq,
+            post_seq: post.seq,
+            settled_ms,
+            changed_anywhere,
+            changed_ratio,
+            dirty_rects,
+            changed_near_target,
+        };
+        Ok((post, diff))
     }
 
     /// Marks the cache dirty and spawns a background prefetch on the active Tokio runtime.
@@ -1362,9 +1580,10 @@ mod tests {
     use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
 
     use super::{
-        CropQuery, DeltaQuery, DeltaResponse, HistoryQuery, HistoryResponse, MediaCache,
-        ScreenCapture, ScreenQuery, crop_handler, delta_handler, encode_jpeg_resized,
-        history_handler, if_none_match_matches, media_router, screen_jpg_handler,
+        CoordSpace, CropQuery, DeltaQuery, DeltaResponse, DisplayGeometry, HistoryQuery,
+        HistoryResponse, MediaCache, ScreenCapture, ScreenQuery, StaleMode, crop_handler,
+        delta_handler, encode_jpeg_resized, history_handler, if_none_match_matches, media_router,
+        screen_jpg_handler,
     };
 
     struct MockScreen {
@@ -2249,5 +2468,173 @@ mod tests {
         assert_eq!(parsed.frames.len(), 2);
         assert_eq!(parsed.frames[0].delta_ms, 0);
         assert!(parsed.frames[1].delta_ms >= 5);
+    }
+
+    #[tokio::test]
+    async fn stale_mode_structural_ignores_blinking_caret_and_rejects_popup() {
+        let display = DisplayGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            width_pt: 64,
+            height_pt: 64,
+            scale_factor: 1.0,
+            ..DisplayGeometry::default()
+        };
+        let backend = Arc::new(RawMockScreen {
+            frame: Mutex::new(make_raw_bgra(64, 64, [20, 20, 20, 255], Some(display))),
+            raw_captures: AtomicUsize::new(0),
+            png_captures: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let f1 = cache.get_or_refresh().await.expect("frame 1");
+        assert_eq!(f1.seq, 1);
+
+        // Simulate a blinking 2px caret (2x12 = 24 px out of 25x25 = 625 px, ~3.8%).
+        let mut raw_caret = make_raw_bgra(64, 64, [20, 20, 20, 255], Some(display));
+        for y in 26..38 {
+            for x in 32..34 {
+                let idx = (y * 64 + x) * 4;
+                raw_caret.bytes[idx] = 240;
+                raw_caret.bytes[idx + 1] = 240;
+                raw_caret.bytes[idx + 2] = 240;
+            }
+        }
+        *backend.frame.lock().expect("lock") = raw_caret;
+        let f2 = cache.refresh_force().await.expect("frame 2");
+        assert_eq!(f2.seq, 2);
+
+        assert!(cache.is_region_stale_in_space(
+            1,
+            32.0,
+            32.0,
+            CoordSpace::Logical,
+            None,
+            StaleMode::Strict,
+        ));
+        assert!(!cache.is_region_stale_in_space(
+            1,
+            32.0,
+            32.0,
+            CoordSpace::Logical,
+            None,
+            StaleMode::Structural,
+        ));
+        assert!(!cache.is_region_stale_in_space(
+            1,
+            32.0,
+            32.0,
+            CoordSpace::Logical,
+            None,
+            StaleMode::Off,
+        ));
+
+        // Simulate a popup obscuring the region around (32, 32) (>30% changed).
+        let mut raw_popup = make_raw_bgra(64, 64, [20, 20, 20, 255], Some(display));
+        for y in 22..42 {
+            for x in 22..42 {
+                let idx = (y * 64 + x) * 4;
+                raw_popup.bytes[idx] = 230;
+                raw_popup.bytes[idx + 1] = 230;
+                raw_popup.bytes[idx + 2] = 230;
+            }
+        }
+        *backend.frame.lock().expect("lock") = raw_popup;
+        let f3 = cache.refresh_force().await.expect("frame 3");
+        assert_eq!(f3.seq, 3);
+
+        assert!(cache.is_region_stale_in_space(
+            1,
+            32.0,
+            32.0,
+            CoordSpace::Logical,
+            None,
+            StaleMode::Structural,
+        ));
+        assert!(cache.is_region_stale_in_space(
+            1,
+            32.0,
+            32.0,
+            CoordSpace::Logical,
+            None,
+            StaleMode::Strict,
+        ));
+        assert!(!cache.is_region_stale_in_space(
+            1,
+            32.0,
+            32.0,
+            CoordSpace::Logical,
+            None,
+            StaleMode::Off,
+        ));
+    }
+
+    #[tokio::test]
+    async fn capture_post_frame_for_verify_detects_change_and_early_exits_on_raw() {
+        let backend = Arc::new(RawMockScreen {
+            frame: Mutex::new(make_raw_bgra(64, 64, [30, 30, 30, 255], None)),
+            raw_captures: AtomicUsize::new(0),
+            png_captures: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+
+        let pre = cache.capture_pre_frame_for_verify().await.expect("pre");
+        assert_eq!(pre.seq, 1);
+        assert_eq!(backend.raw_captures.load(Ordering::SeqCst), 1);
+
+        // Reuse fresh pre frame within max_age.
+        let pre_reused = cache
+            .capture_pre_frame_for_verify()
+            .await
+            .expect("reused pre");
+        assert_eq!(pre_reused.seq, 1);
+        assert_eq!(backend.raw_captures.load(Ordering::SeqCst), 1);
+
+        // Mutate near (48, 48) and verify immediate exit (only 1 post capture).
+        let mut raw2 = make_raw_bgra(64, 64, [30, 30, 30, 255], None);
+        for y in 44..54 {
+            for x in 44..54 {
+                let idx = (y * 64 + x) * 4;
+                raw2.bytes[idx] = 220;
+                raw2.bytes[idx + 1] = 220;
+                raw2.bytes[idx + 2] = 220;
+            }
+        }
+        *backend.frame.lock().expect("lock") = raw2;
+
+        let (post, diff) = cache
+            .capture_post_frame_for_verify(&pre, 1, 500, Some((48, 48)))
+            .await
+            .expect("post verify");
+        assert_eq!(post.seq, 2);
+        assert_eq!(diff.pre_seq, 1);
+        assert_eq!(diff.post_seq, 2);
+        assert!(diff.changed_anywhere);
+        assert!(!diff.dirty_rects.is_empty());
+        assert_eq!(diff.changed_near_target, Some(true));
+        // Early-exit: only 1 post-capture needed because dirty_rects was non-empty.
+        assert_eq!(backend.raw_captures.load(Ordering::SeqCst), 2);
+
+        // Verify target far from dirty region reports changed_near_target = Some(false).
+        let (_, diff_far) = cache
+            .capture_post_frame_for_verify(&pre, 0, 100, Some((4, 4)))
+            .await
+            .expect("far target");
+        assert_eq!(diff_far.changed_near_target, Some(false));
+
+        // Verify PNG-only backend does single post-capture without polling even when unchanged.
+        let png = make_png(64, 64, [30, 30, 30], None);
+        let png_backend = Arc::new(MockScreen::new(png));
+        let png_cache = Arc::new(MediaCache::new(Arc::clone(&png_backend)));
+        let png_pre = png_cache
+            .capture_pre_frame_for_verify()
+            .await
+            .expect("png pre");
+        let (_, png_diff) = png_cache
+            .capture_post_frame_for_verify(&png_pre, 0, 250, None)
+            .await
+            .expect("png post");
+        assert!(!png_diff.changed_anywhere);
+        assert_eq!(png_diff.changed_near_target, None);
+        assert_eq!(png_backend.captures.load(Ordering::SeqCst), 2);
     }
 }

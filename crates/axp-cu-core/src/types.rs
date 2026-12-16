@@ -3,7 +3,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CuError;
-use crate::frame_delta::PixelFormat;
+use crate::frame_delta::{DirtyRect, PixelFormat};
 
 /// Mouse button for click actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +66,34 @@ pub enum CoordSpace {
     Physical,
     Norm1000,
     Image,
+}
+
+/// Stale-target check policy when `frame_seq` is supplied on pointer actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StaleMode {
+    /// Logical-pt scaled structural check (12 pt half-box, rejects when >30% of pixels differ by >12/ch).
+    #[default]
+    Structural,
+    /// Strict per-pixel check (8 pt half-box, rejects when any pixel differs by >8/ch).
+    Strict,
+    /// Disable stale-target checking.
+    Off,
+}
+
+impl FromStr for StaleMode {
+    type Err = CuError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "structural" => Ok(Self::Structural),
+            "strict" => Ok(Self::Strict),
+            "off" => Ok(Self::Off),
+            other => Err(CuError::InvalidInput(format!(
+                "unsupported stale_mode `{other}`; expected structural, strict, or off"
+            ))),
+        }
+    }
 }
 
 /// Semantic cursor shape.
@@ -312,6 +340,18 @@ pub struct ExecResult {
     pub output: String,
     pub error: String,
     pub returncode: i32,
+}
+
+/// Post-action visual delta computed between pre-action and post-action frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisualDiff {
+    pub pre_seq: u64,
+    pub post_seq: u64,
+    pub settled_ms: u64,
+    pub changed_anywhere: bool,
+    pub changed_ratio: f32,
+    pub dirty_rects: Vec<DirtyRect>,
+    pub changed_near_target: Option<bool>,
 }
 
 /// Single interactive accessibility tree node.
