@@ -10,5 +10,6 @@ pub mod input;
 #[cfg(target_os = "windows")]
 mod native;
 pub mod shell;
+mod uia_native;
 
 pub use backend::WindowsBackend;

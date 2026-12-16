@@ -23,7 +23,8 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.13", default-features = false, features = ["xtest", "randr", "xfixes"] }
+rustix = { version = "1", features = ["event"] }
+x11rb = { version = "0.13", default-features = false, features = ["xtest", "randr", "xfixes", "xinput"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [lints]

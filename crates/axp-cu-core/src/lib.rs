@@ -20,6 +20,7 @@ pub mod coords;
 pub mod crop;
 pub mod error;
 pub mod frame_delta;
+pub mod input_guard;
 pub mod launcher;
 pub mod media_encode;
 pub mod permissions;
@@ -29,6 +30,7 @@ pub mod stream;
 pub mod takeover;
 pub mod traits;
 pub mod types;
+pub mod verify;
 
 pub use a11y_delta::{
     A11yDelta, A11yFilter, CompactA11yNode, CompactA11ySnapshot, compact_a11y_snapshot,
@@ -52,6 +54,7 @@ pub use frame_delta::{
     LUMA_GRID_WIDTH, LumaGrid, PatchVerifyConfig, PatchVerifyResult, PixelFormat,
     compute_frame_delta, convert_and_hash_rgb8, convert_to_rgb8, hash_frame, verify_patch,
 };
+pub use input_guard::OwnedInputGuard;
 pub use launcher::{open_target, validate_open_target};
 pub use media_encode::{
     EncodedImage, capture_jpeg, encode_image_bytes_to_jpeg, encode_resized_jpeg,
@@ -60,12 +63,19 @@ pub use permissions::{PermissionCheck, PermissionReport, PermissionState};
 pub use plugin::{CuPlugin, PluginCapabilitySpec, PluginMetadata, PluginRegistry};
 pub use settle::{SettleOptions, SettleOutcome, wait_for_frame_settle};
 pub use stream::{ScreenStream, ScreenStreamConfig, StreamFrame};
-pub use takeover::{TakeoverConfig, TakeoverEvent, TakeoverReason, UserTakeoverMonitor};
+pub use takeover::{
+    PhysicalInputEvent, PhysicalInputSubscription, TakeoverConfig, TakeoverEvent, TakeoverReason,
+    UserTakeoverMonitor,
+};
 pub use traits::{
     A11yReader, BoxFuture, Clipboard, InputInjector, ScreenCapture, ShellExecutor, WindowManager,
 };
 pub use types::{
     A11yNode, A11ySnapshot, ClickButton, CoordSpace, CursorShape, CursorState, DisplayGeometry,
-    ExecResult, InputCoordSpace, InputState, RawFrame, Rect, Screenshot, StaleMode, TypeMode,
-    VisualDiff, WindowInfo, match_window, parse_image_dimensions,
+    ExecResult, HeldInput, InputCoordSpace, InputState, RawFrame, Rect, Screenshot, StaleMode,
+    TypeMode, VisualDiff, WindowInfo, match_window, parse_image_dimensions,
+};
+pub use verify::{
+    PostActionCheck, PreActionSnapshot, ProbeTarget, VerifyOutcome, capture_pre_action,
+    verify_post_action,
 };

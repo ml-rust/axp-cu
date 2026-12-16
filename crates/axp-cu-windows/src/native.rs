@@ -451,12 +451,17 @@ pub(crate) fn hotkey(slot: &Mutex<Option<Enigo>>, keys: &[String]) -> CuResult<E
     }
 
     with_enigo(slot, |enigo| {
+        let mut pressed = Vec::with_capacity(mapped.len());
         for &key in &mapped {
-            enigo
-                .key(key, Direction::Press)
-                .map_err(|err| CuError::Backend(format!("enigo key press failed: {err}")))?;
+            if let Err(err) = enigo.key(key, Direction::Press) {
+                for &held in pressed.iter().rev() {
+                    let _ = enigo.key(held, Direction::Release);
+                }
+                return Err(CuError::Backend(format!("enigo key press failed: {err}")));
+            }
+            pressed.push(key);
         }
-        for &key in mapped.iter().rev() {
+        for &key in pressed.iter().rev() {
             enigo
                 .key(key, Direction::Release)
                 .map_err(|err| CuError::Backend(format!("enigo key release failed: {err}")))?;

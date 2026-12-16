@@ -1,0 +1,518 @@
+use axp_cu_core::{A11ySnapshot, CuError, CuResult};
+
+/// Maps a Windows UI Automation `ControlType` name to a normalized lowercase role string.
+#[must_use]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn map_control_type_name(name: &str) -> &'static str {
+    let trimmed = name.trim();
+    let stripped = trimmed
+        .strip_prefix("ControlType.")
+        .or_else(|| trimmed.strip_prefix("controltype."))
+        .unwrap_or(trimmed);
+
+    if stripped.eq_ignore_ascii_case("Button") {
+        "button"
+    } else if stripped.eq_ignore_ascii_case("Edit") {
+        "edit"
+    } else if stripped.eq_ignore_ascii_case("Text") {
+        "text"
+    } else if stripped.eq_ignore_ascii_case("CheckBox") {
+        "checkbox"
+    } else if stripped.eq_ignore_ascii_case("RadioButton") {
+        "radiobutton"
+    } else if stripped.eq_ignore_ascii_case("ComboBox") {
+        "combobox"
+    } else if stripped.eq_ignore_ascii_case("List") {
+        "list"
+    } else if stripped.eq_ignore_ascii_case("ListItem") {
+        "listitem"
+    } else if stripped.eq_ignore_ascii_case("Menu") {
+        "menu"
+    } else if stripped.eq_ignore_ascii_case("MenuItem") {
+        "menuitem"
+    } else if stripped.eq_ignore_ascii_case("MenuBar") {
+        "menubar"
+    } else if stripped.eq_ignore_ascii_case("Tab") {
+        "tab"
+    } else if stripped.eq_ignore_ascii_case("TabItem") {
+        "tabitem"
+    } else if stripped.eq_ignore_ascii_case("Tree") {
+        "tree"
+    } else if stripped.eq_ignore_ascii_case("TreeItem") {
+        "treeitem"
+    } else if stripped.eq_ignore_ascii_case("Window") {
+        "window"
+    } else if stripped.eq_ignore_ascii_case("Pane") {
+        "pane"
+    } else if stripped.eq_ignore_ascii_case("Document") {
+        "document"
+    } else if stripped.eq_ignore_ascii_case("Hyperlink") {
+        "hyperlink"
+    } else if stripped.eq_ignore_ascii_case("Image") {
+        "image"
+    } else if stripped.eq_ignore_ascii_case("ScrollBar") {
+        "scrollbar"
+    } else if stripped.eq_ignore_ascii_case("Slider") {
+        "slider"
+    } else if stripped.eq_ignore_ascii_case("Spinner") {
+        "spinner"
+    } else if stripped.eq_ignore_ascii_case("StatusBar") {
+        "statusbar"
+    } else if stripped.eq_ignore_ascii_case("ToolBar") {
+        "toolbar"
+    } else if stripped.eq_ignore_ascii_case("ToolTip") {
+        "tooltip"
+    } else if stripped.eq_ignore_ascii_case("Group") {
+        "group"
+    } else if stripped.eq_ignore_ascii_case("Table") {
+        "table"
+    } else if stripped.eq_ignore_ascii_case("DataGrid") {
+        "datagrid"
+    } else if stripped.eq_ignore_ascii_case("DataItem") {
+        "dataitem"
+    } else if stripped.eq_ignore_ascii_case("Header") {
+        "header"
+    } else if stripped.eq_ignore_ascii_case("HeaderItem") {
+        "headeritem"
+    } else if stripped.eq_ignore_ascii_case("ProgressBar") {
+        "progressbar"
+    } else if stripped.eq_ignore_ascii_case("Custom") {
+        "custom"
+    } else {
+        "unknown"
+    }
+}
+
+/// Returns `true` if the control is a password or secure input field whose value must be redacted.
+#[must_use]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn is_password_control(is_password: bool, control_name: &str) -> bool {
+    if is_password {
+        return true;
+    }
+    let lower = control_name.to_ascii_lowercase();
+    lower.contains("password") || lower.contains("passcode") || lower.contains("pin")
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use std::collections::HashMap;
+    use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+    use std::time::Duration;
+
+    use axp_cu_core::{A11yNode, A11ySnapshot, CuError, CuResult, stable_node_base_id};
+    use uiautomation::patterns::{
+        UIInvokePattern, UISelectionItemPattern, UITogglePattern, UIValuePattern,
+    };
+    use uiautomation::types::{TreeScope, UIProperty};
+    use uiautomation::{UIAutomation, UIElement};
+
+    use super::{is_password_control, map_control_type_name};
+    use crate::a11y::{DEFAULT_MAX_A11Y_BYTES, DEFAULT_MAX_A11Y_NODES};
+
+    const WORKER_CHANNEL_CAP: usize = 8;
+    const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
+    const MAX_NATIVE_NODES: usize = 256;
+
+    enum UiaRequest {
+        ReadTree {
+            max_nodes: usize,
+            reply: mpsc::SyncSender<CuResult<A11ySnapshot>>,
+        },
+        Invoke {
+            node_id: String,
+            reply: mpsc::SyncSender<CuResult<()>>,
+        },
+        SetValue {
+            node_id: String,
+            text: String,
+            reply: mpsc::SyncSender<CuResult<()>>,
+        },
+    }
+
+    pub struct UiaWorker {
+        tx: Option<SyncSender<UiaRequest>>,
+    }
+
+    impl UiaWorker {
+        #[must_use]
+        pub fn new() -> Self {
+            let (tx, rx) = mpsc::sync_channel::<UiaRequest>(WORKER_CHANNEL_CAP);
+            let spawned = std::thread::Builder::new()
+                .name("axp-cu-uia".to_string())
+                .spawn(move || run_worker(rx));
+
+            match spawned {
+                Ok(_) => Self { tx: Some(tx) },
+                Err(_) => Self { tx: None },
+            }
+        }
+
+        pub async fn read_tree(&self) -> CuResult<A11ySnapshot> {
+            let Some(tx) = self.tx.clone() else {
+                return Err(CuError::Backend(
+                    "UIA worker thread unavailable".to_string(),
+                ));
+            };
+            tokio::task::spawn_blocking(move || {
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                tx.send(UiaRequest::ReadTree {
+                    max_nodes: MAX_NATIVE_NODES,
+                    reply: reply_tx,
+                })
+                .map_err(|_| CuError::Backend("UIA worker channel closed".to_string()))?;
+
+                match reply_rx.recv_timeout(WORKER_TIMEOUT) {
+                    Ok(res) => res,
+                    Err(RecvTimeoutError::Timeout) => Err(CuError::Timeout(
+                        "native UIA read_tree timed out".to_string(),
+                    )),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        Err(CuError::Backend("UIA worker disconnected".to_string()))
+                    }
+                }
+            })
+            .await
+            .map_err(|err| CuError::Backend(format!("UIA spawn_blocking failed: {err}")))?
+        }
+
+        pub async fn invoke(&self, node_id: String) -> CuResult<()> {
+            let Some(tx) = self.tx.clone() else {
+                return Err(CuError::Backend(
+                    "UIA worker thread unavailable".to_string(),
+                ));
+            };
+            tokio::task::spawn_blocking(move || {
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                tx.send(UiaRequest::Invoke {
+                    node_id,
+                    reply: reply_tx,
+                })
+                .map_err(|_| CuError::Backend("UIA worker channel closed".to_string()))?;
+
+                match reply_rx.recv_timeout(WORKER_TIMEOUT) {
+                    Ok(res) => res,
+                    Err(RecvTimeoutError::Timeout) => {
+                        Err(CuError::Timeout("native UIA invoke timed out".to_string()))
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        Err(CuError::Backend("UIA worker disconnected".to_string()))
+                    }
+                }
+            })
+            .await
+            .map_err(|err| CuError::Backend(format!("UIA spawn_blocking failed: {err}")))?
+        }
+
+        pub async fn set_value(&self, node_id: String, text: String) -> CuResult<()> {
+            let Some(tx) = self.tx.clone() else {
+                return Err(CuError::Backend(
+                    "UIA worker thread unavailable".to_string(),
+                ));
+            };
+            tokio::task::spawn_blocking(move || {
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                tx.send(UiaRequest::SetValue {
+                    node_id,
+                    text,
+                    reply: reply_tx,
+                })
+                .map_err(|_| CuError::Backend("UIA worker channel closed".to_string()))?;
+
+                match reply_rx.recv_timeout(WORKER_TIMEOUT) {
+                    Ok(res) => res,
+                    Err(RecvTimeoutError::Timeout) => Err(CuError::Timeout(
+                        "native UIA set_value timed out".to_string(),
+                    )),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        Err(CuError::Backend("UIA worker disconnected".to_string()))
+                    }
+                }
+            })
+            .await
+            .map_err(|err| CuError::Backend(format!("UIA spawn_blocking failed: {err}")))?
+        }
+    }
+
+    fn run_worker(rx: mpsc::Receiver<UiaRequest>) {
+        let Ok(automation) = UIAutomation::new() else {
+            while let Ok(req) = rx.recv() {
+                let err = CuError::Backend("UIAutomation::new() failed".to_string());
+                match req {
+                    UiaRequest::ReadTree { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    UiaRequest::Invoke { reply, .. } | UiaRequest::SetValue { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            return;
+        };
+
+        let mut elements: HashMap<String, UIElement> = HashMap::new();
+
+        while let Ok(req) = rx.recv() {
+            match req {
+                UiaRequest::ReadTree { max_nodes, reply } => {
+                    let res = read_tree_native(&automation, max_nodes, &mut elements);
+                    let _ = reply.send(res);
+                }
+                UiaRequest::Invoke { node_id, reply } => {
+                    let res = invoke_native(&elements, &node_id);
+                    let _ = reply.send(res);
+                }
+                UiaRequest::SetValue {
+                    node_id,
+                    text,
+                    reply,
+                } => {
+                    let res = set_value_native(&elements, &node_id, &text);
+                    let _ = reply.send(res);
+                }
+            }
+        }
+    }
+
+    fn read_tree_native(
+        automation: &UIAutomation,
+        max_nodes: usize,
+        elements: &mut HashMap<String, UIElement>,
+    ) -> CuResult<A11ySnapshot> {
+        elements.clear();
+
+        let desktop_root = automation
+            .get_root_element()
+            .map_err(|err| CuError::Backend(format!("UIA root element failed: {err}")))?;
+
+        let root = match (
+            automation.get_focused_element(),
+            automation.get_control_view_walker(),
+        ) {
+            (Ok(focused), Ok(walker)) => {
+                let mut curr = focused;
+                for _ in 0..64 {
+                    match walker.get_parent(&curr) {
+                        Ok(parent) if parent == desktop_root => break,
+                        Ok(parent) => curr = parent,
+                        Err(_) => break,
+                    }
+                }
+                curr
+            }
+            _ => desktop_root,
+        };
+
+        let cache_req = automation
+            .create_cache_request()
+            .map_err(|err| CuError::Backend(format!("UIA create_cache_request failed: {err}")))?;
+        for prop in [
+            UIProperty::ControlType,
+            UIProperty::Name,
+            UIProperty::BoundingRectangle,
+            UIProperty::IsPassword,
+            UIProperty::IsEnabled,
+            UIProperty::IsOffscreen,
+            UIProperty::ValueValue,
+        ] {
+            let _ = cache_req.add_property(prop);
+        }
+
+        let cond = automation
+            .create_true_condition()
+            .map_err(|err| CuError::Backend(format!("UIA create_true_condition failed: {err}")))?;
+
+        let found = root
+            .find_all_build_cache(TreeScope::Subtree, &cond, &cache_req)
+            .map_err(|err| CuError::Backend(format!("UIA find_all_build_cache failed: {err}")))?;
+
+        let max_nodes = max_nodes.min(DEFAULT_MAX_A11Y_NODES);
+        let mut nodes = Vec::new();
+        let mut seen_ids: HashMap<String, usize> = HashMap::new();
+        let mut approx_bytes = 0usize;
+        let mut truncated = false;
+
+        for elem in found {
+            if nodes.len() >= max_nodes || approx_bytes >= DEFAULT_MAX_A11Y_BYTES {
+                truncated = true;
+                break;
+            }
+
+            let control_name = elem
+                .get_cached_control_type()
+                .map(|ct| format!("{ct:?}"))
+                .unwrap_or_default();
+            let role = map_control_type_name(&control_name).to_string();
+
+            let is_offscreen = elem.is_cached_offscreen().unwrap_or(false);
+            if is_offscreen {
+                continue;
+            }
+
+            let name = elem
+                .get_cached_name()
+                .ok()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+
+            let is_pwd = elem.is_cached_password().unwrap_or(false);
+            let redact = is_password_control(is_pwd, &control_name)
+                || (!name.is_empty() && is_password_control(false, &name));
+
+            let text = if redact {
+                String::new()
+            } else {
+                elem.get_cached_property_value(UIProperty::ValueValue)
+                    .ok()
+                    .and_then(|v| v.get_string().ok())
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            };
+
+            let (x, y, w, h) = elem
+                .get_cached_bounding_rectangle()
+                .ok()
+                .map(|r| {
+                    (
+                        r.get_left(),
+                        r.get_top(),
+                        r.get_width().max(0),
+                        r.get_height().max(0),
+                    )
+                })
+                .unwrap_or((0, 0, 0, 0));
+
+            let _ = elem.is_cached_enabled().unwrap_or(true);
+
+            let node = A11yNode {
+                role,
+                name,
+                text,
+                x,
+                y,
+                w,
+                h,
+            };
+
+            let base_id = stable_node_base_id(&node);
+            let count = seen_ids.entry(base_id.clone()).or_insert(0);
+            *count += 1;
+            let id = if *count == 1 {
+                base_id
+            } else {
+                format!("{base_id}#{}", *count)
+            };
+
+            approx_bytes += node.role.len() + node.name.len() + node.text.len() + 32;
+            elements.insert(id, elem);
+            nodes.push(node);
+        }
+
+        Ok(A11ySnapshot { nodes, truncated })
+    }
+
+    fn invoke_native(elements: &HashMap<String, UIElement>, node_id: &str) -> CuResult<()> {
+        let elem = elements.get(node_id).ok_or_else(|| {
+            CuError::InvalidInput(format!(
+                "UIA node '{node_id}' not found in current snapshot"
+            ))
+        })?;
+
+        if let Ok(pattern) = elem.get_pattern::<UIInvokePattern>() {
+            return pattern
+                .invoke()
+                .map_err(|err| CuError::Backend(format!("UIA invoke failed: {err}")));
+        }
+        if let Ok(pattern) = elem.get_pattern::<UITogglePattern>() {
+            return pattern
+                .toggle()
+                .map_err(|err| CuError::Backend(format!("UIA toggle failed: {err}")));
+        }
+        if let Ok(pattern) = elem.get_pattern::<UISelectionItemPattern>() {
+            return pattern
+                .select()
+                .map_err(|err| CuError::Backend(format!("UIA select failed: {err}")));
+        }
+
+        Err(CuError::Unsupported(format!(
+            "UIA node '{node_id}' does not support Invoke, Toggle, or SelectionItem"
+        )))
+    }
+
+    fn set_value_native(
+        elements: &HashMap<String, UIElement>,
+        node_id: &str,
+        text: &str,
+    ) -> CuResult<()> {
+        let elem = elements.get(node_id).ok_or_else(|| {
+            CuError::InvalidInput(format!(
+                "UIA node '{node_id}' not found in current snapshot"
+            ))
+        })?;
+
+        let pattern = elem.get_pattern::<UIValuePattern>().map_err(|err| {
+            CuError::Unsupported(format!(
+                "UIA node '{node_id}' does not support ValuePattern: {err}"
+            ))
+        })?;
+        pattern
+            .set_value(text)
+            .map_err(|err| CuError::Backend(format!("UIA set_value failed: {err}")))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod imp {
+    use super::{A11ySnapshot, CuError, CuResult};
+
+    pub struct UiaWorker;
+
+    impl UiaWorker {
+        #[must_use]
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub async fn read_tree(&self) -> CuResult<A11ySnapshot> {
+            Err(CuError::Unsupported(
+                "native Windows UIA is only available on Windows".to_string(),
+            ))
+        }
+
+        pub async fn invoke(&self, _node_id: String) -> CuResult<()> {
+            Err(CuError::Unsupported(
+                "native Windows UIA is only available on Windows".to_string(),
+            ))
+        }
+
+        pub async fn set_value(&self, _node_id: String, _text: String) -> CuResult<()> {
+            Err(CuError::Unsupported(
+                "native Windows UIA is only available on Windows".to_string(),
+            ))
+        }
+    }
+}
+
+pub(crate) use imp::UiaWorker;
+
+#[cfg(test)]
+mod tests {
+    use super::{is_password_control, map_control_type_name};
+
+    #[test]
+    fn maps_control_type_names_with_or_without_prefix() {
+        assert_eq!(map_control_type_name("ControlType.Button"), "button");
+        assert_eq!(map_control_type_name("controltype.Edit"), "edit");
+        assert_eq!(map_control_type_name("CheckBox"), "checkbox");
+        assert_eq!(map_control_type_name("  TabItem  "), "tabitem");
+        assert_eq!(map_control_type_name("SomethingElse"), "unknown");
+    }
+
+    #[test]
+    fn detects_password_controls() {
+        assert!(is_password_control(true, "Edit"));
+        assert!(is_password_control(false, "PasswordBox"));
+        assert!(is_password_control(false, "Enter PIN"));
+        assert!(!is_password_control(false, "Username"));
+    }
+}

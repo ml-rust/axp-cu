@@ -66,11 +66,19 @@ impl FromStr for TypeMode {
     }
 }
 
+/// A held mouse button or keyboard key tracked in press order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldInput {
+    Button(ClickButton),
+    Key(String),
+}
+
 /// Tracks currently held mouse buttons and keyboard keys across calls.
 #[derive(Debug, Default, Clone)]
 pub struct InputState {
     held_buttons: Vec<ClickButton>,
     held_keys: Vec<String>,
+    order: Vec<HeldInput>,
 }
 
 impl InputState {
@@ -115,19 +123,23 @@ impl InputState {
     pub fn set_button_down(&mut self, button: ClickButton) {
         if !self.held_buttons.contains(&button) {
             self.held_buttons.push(button);
+            self.order.push(HeldInput::Button(button));
         }
     }
 
     /// Records `button` as released.
     pub fn set_button_up(&mut self, button: ClickButton) {
         self.held_buttons.retain(|b| *b != button);
+        self.order
+            .retain(|item| !matches!(item, HeldInput::Button(b) if *b == button));
     }
 
     /// Records `key` as held down (canonicalized).
     pub fn set_key_down(&mut self, key: &str) {
         let canon = Self::canonicalize_key(key);
         if !canon.is_empty() && !self.held_keys.contains(&canon) {
-            self.held_keys.push(canon);
+            self.held_keys.push(canon.clone());
+            self.order.push(HeldInput::Key(canon));
         }
     }
 
@@ -135,6 +147,15 @@ impl InputState {
     pub fn set_key_up(&mut self, key: &str) {
         let canon = Self::canonicalize_key(key);
         self.held_keys.retain(|k| k != &canon);
+        self.order
+            .retain(|item| !matches!(item, HeldInput::Key(k) if k == &canon));
+    }
+
+    /// Drains all held inputs in reverse press order (LIFO) and clears state.
+    pub fn drain_lifo(&mut self) -> Vec<HeldInput> {
+        self.held_buttons.clear();
+        self.held_keys.clear();
+        self.order.drain(..).rev().collect()
     }
 
     /// Returns currently held mouse buttons.

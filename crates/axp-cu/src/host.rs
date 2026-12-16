@@ -83,6 +83,13 @@ impl ScreenCapture for HostBackend {
     fn is_escape_pressed(&self) -> BoxFuture<'_, CuResult<Option<bool>>> {
         self.inner.is_escape_pressed()
     }
+
+    fn subscribe_physical_input(
+        &self,
+        tx: tokio::sync::mpsc::Sender<axp_cu_core::PhysicalInputEvent>,
+    ) -> CuResult<Option<axp_cu_core::PhysicalInputSubscription>> {
+        self.inner.subscribe_physical_input(tx)
+    }
 }
 
 impl InputInjector for HostBackend {
@@ -127,6 +134,10 @@ impl InputInjector for HostBackend {
 
     fn mouse_up(&self, x: i32, y: i32, button: ClickButton) -> BoxFuture<'_, CuResult<ExecResult>> {
         self.inner.mouse_up(x, y, button)
+    }
+
+    fn mouse_up_current(&self, button: ClickButton) -> BoxFuture<'_, CuResult<ExecResult>> {
+        self.inner.mouse_up_current(button)
     }
 
     #[allow(clippy::too_many_arguments)]

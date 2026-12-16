@@ -9,6 +9,7 @@ use axp_cu_core::{
     normalize_a11y_node_id,
 };
 
+use crate::uia_native::UiaWorker;
 use crate::{a11y, capture, input, shell};
 
 /// Native Windows desktop backend using PowerShell, Win32 input APIs, and UI Automation.
@@ -16,6 +17,7 @@ use crate::{a11y, capture, input, shell};
 pub struct WindowsBackend {
     input_lock: Arc<tokio::sync::Mutex<()>>,
     input_state: Arc<Mutex<InputState>>,
+    uia: Arc<UiaWorker>,
     #[cfg(target_os = "windows")]
     enigo: Arc<Mutex<Option<enigo::Enigo>>>,
 }
@@ -33,6 +35,7 @@ impl WindowsBackend {
         Self {
             input_lock: Arc::new(tokio::sync::Mutex::new(())),
             input_state: Arc::new(Mutex::new(InputState::default())),
+            uia: Arc::new(UiaWorker::new()),
             #[cfg(target_os = "windows")]
             enigo: Arc::new(Mutex::new(None)),
         }
@@ -767,27 +770,32 @@ impl InputInjector for WindowsBackend {
 
 impl A11yReader for WindowsBackend {
     fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
-        Box::pin(a11y::read_a11y())
+        let uia = Arc::clone(&self.uia);
+        Box::pin(async move {
+            if let Ok(snapshot) = uia.read_tree().await {
+                return Ok(snapshot);
+            }
+            a11y::read_a11y().await
+        })
     }
 
     fn a11y_invoke(&self, node_id: &str) -> BoxFuture<'_, CuResult<()>> {
         let normalized = normalize_a11y_node_id(node_id).to_string();
+        let uia = Arc::clone(&self.uia);
         Box::pin(async move {
             if normalized.is_empty() {
                 return Err(CuError::InvalidInput(
                     "a11y node_id must not be empty".to_string(),
                 ));
             }
-            Err(CuError::Unsupported(
-                "focus-free Windows UIA invoke requires native AutomationElement handle"
-                    .to_string(),
-            ))
+            uia.invoke(normalized).await
         })
     }
 
     fn a11y_set_value(&self, node_id: &str, text: &str) -> BoxFuture<'_, CuResult<()>> {
         let normalized = normalize_a11y_node_id(node_id).to_string();
         let text = text.to_string();
+        let uia = Arc::clone(&self.uia);
         Box::pin(async move {
             if normalized.is_empty() {
                 return Err(CuError::InvalidInput(
@@ -799,10 +807,7 @@ impl A11yReader for WindowsBackend {
                     "a11y_set_value text must not contain NUL bytes".to_string(),
                 ));
             }
-            Err(CuError::Unsupported(
-                "focus-free Windows UIA set_value requires native AutomationElement handle"
-                    .to_string(),
-            ))
+            uia.set_value(normalized, text).await
         })
     }
 }

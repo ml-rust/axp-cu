@@ -11,5 +11,6 @@ pub mod input;
 pub mod shell;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11;
+pub mod xi2;
 
 pub use backend::LinuxBackend;

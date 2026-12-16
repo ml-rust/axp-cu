@@ -6,6 +6,7 @@
 //! from raw RGB frames or encoded image bytes.
 pub mod candidates;
 pub mod grounder;
+pub mod guard;
 pub mod ocr;
 #[cfg(feature = "onnx")]
 pub mod onnx;
@@ -24,6 +25,7 @@ pub use grounder::{
     BoundingBox, BoxFuture, GridGrounder, Grounder, GroundingError, GroundingIntent,
     GroundingTarget,
 };
+pub use guard::{RepeatGuard, RepeatGuardConfig, RepeatVerdict};
 pub use ocr::{
     OcrBox, OcrEngine, candidates_from_frame_ocr, candidates_from_ocr, extract_and_merge_ocr,
     merge_candidates,

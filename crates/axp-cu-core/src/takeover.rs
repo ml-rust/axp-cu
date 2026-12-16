@@ -1,6 +1,7 @@
 //! User-takeover detection via cursor drift and double-Escape polling.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,60 @@ use crate::error::{CuError, CuResult};
 use crate::traits::ScreenCapture;
 use crate::types::InputCoordSpace;
 
+/// Hardware-level physical input event (with synthetic/injected events filtered out).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PhysicalInputEvent {
+    MouseMove {
+        dx: f64,
+        dy: f64,
+    },
+    MouseButton {
+        button: u8,
+        pressed: bool,
+    },
+    Key {
+        keycode: u32,
+        pressed: bool,
+        is_escape: bool,
+    },
+}
+
+/// RAII subscription handle for OS-level physical input monitoring.
+///
+/// Dropping this handle invokes the backend stop closure so background threads
+/// wake and join cleanly.
+pub struct PhysicalInputSubscription {
+    stop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl PhysicalInputSubscription {
+    /// Creates a new subscription with a stop closure invoked on [`Drop`].
+    #[must_use]
+    pub fn new(stop: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            stop: Some(Box::new(stop)),
+        }
+    }
+}
+
+impl fmt::Debug for PhysicalInputSubscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhysicalInputSubscription")
+            .field("active", &self.stop.is_some())
+            .finish()
+    }
+}
+
+impl Drop for PhysicalInputSubscription {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
+    }
+}
+
 /// Cause of an automatic or manual user-takeover pause event.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TakeoverReason {
     CursorMoved {
@@ -19,6 +73,8 @@ pub enum TakeoverReason {
         distance_px: f64,
     },
     DoubleEscape,
+    UserMouseMoved,
+    UserKeyPressed,
     Manual,
 }
 
@@ -68,6 +124,9 @@ struct TakeoverState {
     grace_until: Option<Instant>,
     last_escape_pressed: bool,
     last_escape_rise: Option<Instant>,
+    accumulated_dx: f64,
+    accumulated_dy: f64,
+    last_phys_move: Option<Instant>,
 }
 
 /// Monitors cursor drift and double-Escape key presses to pause agent automation
@@ -75,6 +134,7 @@ struct TakeoverState {
 pub struct UserTakeoverMonitor {
     config: TakeoverConfig,
     state: Arc<Mutex<TakeoverState>>,
+    generation_id: Arc<AtomicU64>,
     event_tx: watch::Sender<Option<TakeoverEvent>>,
     event_rx: watch::Receiver<Option<TakeoverEvent>>,
     stopped: Arc<AtomicBool>,
@@ -99,10 +159,12 @@ impl UserTakeoverMonitor {
 
         let (event_tx, event_rx) = watch::channel(None);
         let state = Arc::new(Mutex::new(TakeoverState::default()));
+        let generation_id = Arc::new(AtomicU64::new(1));
         let stopped = Arc::new(AtomicBool::new(false));
         let stop_notify = Arc::new(Notify::new());
 
         let loop_state = Arc::clone(&state);
+        let loop_gen = Arc::clone(&generation_id);
         let loop_tx = event_tx.clone();
         let loop_stopped = Arc::clone(&stopped);
         let loop_notify = Arc::clone(&stop_notify);
@@ -112,6 +174,7 @@ impl UserTakeoverMonitor {
                 backend,
                 config,
                 loop_state,
+                loop_gen,
                 loop_tx,
                 loop_stopped,
                 loop_notify,
@@ -122,11 +185,45 @@ impl UserTakeoverMonitor {
         Ok(Self {
             config,
             state,
+            generation_id,
             event_tx,
             event_rx,
             stopped,
             stop_notify,
         })
+    }
+
+    /// Returns the current monotonic generation ID (starts at `1`).
+    #[must_use]
+    pub fn generation_id(&self) -> u64 {
+        self.generation_id.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if `expected_gen` no longer matches the current generation ID.
+    #[must_use]
+    pub fn is_stale(&self, expected_gen: u64) -> bool {
+        self.generation_id() != expected_gen
+    }
+
+    /// Increments and returns the new generation ID.
+    pub fn bump_generation(&self) -> u64 {
+        self.generation_id.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Processes a hardware-level [`PhysicalInputEvent`], returning `Some(TakeoverEvent)`
+    /// if the event triggered a takeover pause.
+    pub fn record_physical_event(&self, ev: PhysicalInputEvent) -> Option<TakeoverEvent> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        record_physical_event_locked(
+            &mut guard,
+            &self.generation_id,
+            &self.event_tx,
+            self.config,
+            ev,
+        )
     }
 
     /// Marks the beginning of an agent-driven pointer motion, suppressing
@@ -147,6 +244,9 @@ impl UserTakeoverMonitor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.in_flight_motions = guard.in_flight_motions.saturating_sub(1);
+        guard.accumulated_dx = 0.0;
+        guard.accumulated_dy = 0.0;
+        guard.last_phys_move = None;
         if x.is_finite() && y.is_finite() {
             guard.expected_cursor = Some(ExpectedCursor { x, y, coord_space });
             guard.grace_until =
@@ -161,6 +261,9 @@ impl UserTakeoverMonitor {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.accumulated_dx = 0.0;
+        guard.accumulated_dy = 0.0;
+        guard.last_phys_move = None;
         if x.is_finite() && y.is_finite() {
             guard.expected_cursor = Some(ExpectedCursor { x, y, coord_space });
             guard.grace_until =
@@ -175,7 +278,13 @@ impl UserTakeoverMonitor {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        record_escape_locked(&mut guard, &self.event_tx, self.config, pressed);
+        record_escape_locked(
+            &mut guard,
+            &self.generation_id,
+            &self.event_tx,
+            self.config,
+            pressed,
+        );
     }
 
     /// Manually pauses the monitor with [`TakeoverReason::Manual`].
@@ -184,7 +293,12 @@ impl UserTakeoverMonitor {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        emit_takeover_locked(&mut guard, &self.event_tx, TakeoverReason::Manual);
+        emit_takeover_locked(
+            &mut guard,
+            &self.generation_id,
+            &self.event_tx,
+            TakeoverReason::Manual,
+        );
     }
 
     /// Clears the paused state, resets the expected cursor and Escape detector,
@@ -238,30 +352,36 @@ impl Drop for UserTakeoverMonitor {
 
 fn emit_takeover_locked(
     state: &mut TakeoverState,
+    generation_id: &AtomicU64,
     tx: &watch::Sender<Option<TakeoverEvent>>,
     reason: TakeoverReason,
-) {
+) -> Option<TakeoverEvent> {
     if state.paused {
-        return;
+        return None;
     }
     state.paused = true;
+    state.accumulated_dx = 0.0;
+    state.accumulated_dy = 0.0;
+    generation_id.fetch_add(1, Ordering::AcqRel);
     let event = TakeoverEvent {
         reason,
         at: Instant::now(),
     };
-    let _ = tx.send(Some(event));
+    let _ = tx.send(Some(event.clone()));
+    Some(event)
 }
 
 fn record_escape_locked(
     state: &mut TakeoverState,
+    generation_id: &AtomicU64,
     tx: &watch::Sender<Option<TakeoverEvent>>,
     config: TakeoverConfig,
     pressed: bool,
-) {
+) -> Option<TakeoverEvent> {
     let rising_edge = pressed && !state.last_escape_pressed;
     state.last_escape_pressed = pressed;
     if !rising_edge || state.paused {
-        return;
+        return None;
     }
 
     let now = Instant::now();
@@ -270,20 +390,114 @@ fn record_escape_locked(
         && now.saturating_duration_since(prev_rise) <= window
     {
         state.last_escape_rise = None;
-        emit_takeover_locked(state, tx, TakeoverReason::DoubleEscape);
-        return;
+        return emit_takeover_locked(state, generation_id, tx, TakeoverReason::DoubleEscape);
     }
     state.last_escape_rise = Some(now);
+    None
+}
+
+fn record_physical_event_locked(
+    state: &mut TakeoverState,
+    generation_id: &AtomicU64,
+    tx: &watch::Sender<Option<TakeoverEvent>>,
+    config: TakeoverConfig,
+    ev: PhysicalInputEvent,
+) -> Option<TakeoverEvent> {
+    if state.paused {
+        return None;
+    }
+
+    match ev {
+        PhysicalInputEvent::MouseMove { dx, dy } => {
+            if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+                return None;
+            }
+            let now = Instant::now();
+            if state
+                .last_phys_move
+                .is_some_and(|prev| now.duration_since(prev) > Duration::from_millis(500))
+            {
+                state.accumulated_dx = 0.0;
+                state.accumulated_dy = 0.0;
+            }
+            state.last_phys_move = Some(now);
+            if dx.hypot(dy) >= config.drift_threshold_px {
+                return emit_takeover_locked(
+                    state,
+                    generation_id,
+                    tx,
+                    TakeoverReason::UserMouseMoved,
+                );
+            }
+            state.accumulated_dx += dx;
+            state.accumulated_dy += dy;
+            if state.accumulated_dx.hypot(state.accumulated_dy) >= config.drift_threshold_px {
+                return emit_takeover_locked(
+                    state,
+                    generation_id,
+                    tx,
+                    TakeoverReason::UserMouseMoved,
+                );
+            }
+            None
+        }
+        PhysicalInputEvent::MouseButton { pressed: true, .. } => {
+            emit_takeover_locked(state, generation_id, tx, TakeoverReason::UserMouseMoved)
+        }
+        PhysicalInputEvent::MouseButton { pressed: false, .. } => None,
+        PhysicalInputEvent::Key {
+            pressed, is_escape, ..
+        } => {
+            if is_escape {
+                record_escape_locked(state, generation_id, tx, config, pressed)
+            } else if pressed {
+                emit_takeover_locked(state, generation_id, tx, TakeoverReason::UserKeyPressed)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 async fn run_takeover_loop<B: ScreenCapture + ?Sized + 'static>(
     backend: Arc<B>,
     config: TakeoverConfig,
     state: Arc<Mutex<TakeoverState>>,
+    generation_id: Arc<AtomicU64>,
     event_tx: watch::Sender<Option<TakeoverEvent>>,
     stopped: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
 ) {
+    let (phys_tx, mut phys_rx) = tokio::sync::mpsc::channel(128);
+    if let Ok(Some(_sub)) = backend.subscribe_physical_input(phys_tx) {
+        loop {
+            if stopped.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = stop_notify.notified() => return,
+                maybe_ev = phys_rx.recv() => {
+                    match maybe_ev {
+                        Some(ev) => {
+                            let mut guard = state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            record_physical_event_locked(
+                                &mut guard,
+                                &generation_id,
+                                &event_tx,
+                                config,
+                                ev,
+                            );
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+
     loop {
         if stopped.load(Ordering::Acquire) {
             break;
@@ -316,6 +530,7 @@ async fn run_takeover_loop<B: ScreenCapture + ?Sized + 'static>(
                 if dist > config.drift_threshold_px {
                     emit_takeover_locked(
                         &mut guard,
+                        &generation_id,
                         &event_tx,
                         TakeoverReason::CursorMoved {
                             expected: (expected.x, expected.y),
@@ -341,7 +556,7 @@ async fn run_takeover_loop<B: ScreenCapture + ?Sized + 'static>(
             let mut guard = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            record_escape_locked(&mut guard, &event_tx, config, pressed);
+            record_escape_locked(&mut guard, &generation_id, &event_tx, config, pressed);
         }
 
         if config.poll_interval_ms > 0 {
@@ -566,5 +781,73 @@ mod tests {
             TakeoverReason::Manual
         );
         monitor.stop();
+    }
+
+    #[tokio::test]
+    async fn generation_id_fencing_and_physical_events() {
+        let backend = Arc::new(MockInputBackend::new(None, false));
+        let monitor = UserTakeoverMonitor::start(
+            backend,
+            TakeoverConfig {
+                drift_threshold_px: 10.0,
+                double_escape_window_ms: 500,
+                ..TakeoverConfig::default()
+            },
+        )
+        .expect("start monitor");
+
+        assert_eq!(monitor.generation_id(), 1);
+        assert!(!monitor.is_stale(1));
+        assert!(monitor.is_stale(0));
+
+        // Zero movement is ignored.
+        assert!(
+            monitor
+                .record_physical_event(PhysicalInputEvent::MouseMove { dx: 0.0, dy: 0.0 })
+                .is_none()
+        );
+        assert_eq!(monitor.generation_id(), 1);
+
+        // Small movement accumulates, then triggers on threshold.
+        assert!(
+            monitor
+                .record_physical_event(PhysicalInputEvent::MouseMove { dx: 6.0, dy: 0.0 })
+                .is_none()
+        );
+        let ev = monitor
+            .record_physical_event(PhysicalInputEvent::MouseMove { dx: 6.0, dy: 0.0 })
+            .expect("should trigger on accumulated distance");
+        assert_eq!(ev.reason, TakeoverReason::UserMouseMoved);
+        assert_eq!(monitor.generation_id(), 2);
+        assert!(monitor.is_stale(1));
+
+        // Reset allows new events; physical key press triggers UserKeyPressed.
+        monitor.reset();
+        let ev = monitor
+            .record_physical_event(PhysicalInputEvent::Key {
+                keycode: 30,
+                pressed: true,
+                is_escape: false,
+            })
+            .expect("should trigger on physical key press");
+        assert_eq!(ev.reason, TakeoverReason::UserKeyPressed);
+        assert_eq!(monitor.generation_id(), 3);
+
+        // bump_generation increments monotonically.
+        assert_eq!(monitor.bump_generation(), 4);
+        assert_eq!(monitor.generation_id(), 4);
+        monitor.stop();
+    }
+
+    #[test]
+    fn physical_input_subscription_calls_stop_on_drop() {
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&called);
+        let sub = PhysicalInputSubscription::new(move || {
+            called_clone.store(true, Ordering::SeqCst);
+        });
+        assert!(!called.load(Ordering::SeqCst));
+        drop(sub);
+        assert!(called.load(Ordering::SeqCst));
     }
 }

@@ -1,12 +1,14 @@
 //! Tiered System-0 / System-1 / System-2 escalation controller.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axp_cu_core::hash_frame;
 use serde::{Deserialize, Serialize};
 
 use crate::candidates::{ActionCandidate, PolicyState, TrajectoryRecord, sanitize_prob};
 use crate::grounder::GroundingError;
+use crate::guard::{RepeatGuard, RepeatGuardConfig, RepeatVerdict};
 use crate::policy::{ActionPolicy, PolicyDecision};
 
 /// Execution tier that handled a controller step.
@@ -21,6 +23,7 @@ pub enum ExecutionTier {
 }
 
 /// Reason a step escalated to Tier 2.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EscalationReason {
     /// No candidates were available and no policy signaled completion.
@@ -33,6 +36,10 @@ pub enum EscalationReason {
     UnknownCandidateId,
     /// Policy returned an error and `escalate_on_error` was enabled.
     PolicyError(String),
+    /// Repeat-action guard detected a stuck or looping action sequence.
+    RepeatLoopDetected(String),
+    /// Takeover generation changed while evaluating the step (user takeover).
+    FencedStaleGeneration,
 }
 
 /// Configuration thresholds for [`TieredController`].
@@ -88,6 +95,8 @@ pub struct TieredController {
     tier0: Option<Arc<dyn ActionPolicy>>,
     tier1: Option<Arc<dyn ActionPolicy>>,
     config: TieredConfig,
+    repeat_guard: Mutex<RepeatGuard>,
+    generation_source: Option<Arc<AtomicU64>>,
 }
 
 impl TieredController {
@@ -98,6 +107,8 @@ impl TieredController {
             tier0: None,
             tier1: None,
             config,
+            repeat_guard: Mutex::new(RepeatGuard::new(RepeatGuardConfig::default())),
+            generation_source: None,
         }
     }
 
@@ -115,12 +126,39 @@ impl TieredController {
         self
     }
 
+    /// Configures the observation-aware [`RepeatGuard`].
+    #[must_use]
+    pub fn with_repeat_guard(mut self, config: RepeatGuardConfig) -> Self {
+        self.repeat_guard = Mutex::new(RepeatGuard::new(config));
+        self
+    }
+
+    /// Attaches a shared takeover generation counter for generation fencing.
+    #[must_use]
+    pub fn with_generation_source(mut self, source: Arc<AtomicU64>) -> Self {
+        self.generation_source = Some(source);
+        self
+    }
+
+    /// Resets the internal [`RepeatGuard`] streak state.
+    pub fn reset_repeat_guard(&self) {
+        self.repeat_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reset();
+    }
+
     /// Evaluates configured tiers in order and returns a [`TieredOutcome`].
     pub async fn step(
         &self,
         state: &PolicyState<'_>,
         candidates: &[ActionCandidate],
     ) -> Result<TieredOutcome, GroundingError> {
+        let start_gen = self
+            .generation_source
+            .as_ref()
+            .map(|g| g.load(Ordering::Acquire));
+
         let min_action_prob = sanitize_prob(self.config.min_action_prob);
         let max_escalate_prob = sanitize_prob(self.config.max_escalate_prob);
         let goal_completed_threshold = sanitize_prob(self.config.goal_completed_threshold);
@@ -151,6 +189,15 @@ impl TieredController {
             };
 
             let decision = raw_decision.sanitized();
+
+            if let (Some(expected), Some(src)) = (start_gen, self.generation_source.as_ref())
+                && src.load(Ordering::Acquire) != expected
+            {
+                return Ok(TieredOutcome::Escalate {
+                    reason: EscalationReason::FencedStaleGeneration,
+                    last_decision: Some(decision),
+                });
+            }
 
             if decision.goal_completed >= goal_completed_threshold {
                 return Ok(TieredOutcome::Done {
@@ -196,6 +243,22 @@ impl TieredController {
                 last_decision = Some(decision);
                 continue;
             };
+
+            let (frame_w, frame_h) = state.frame.map_or((1, 1), |f| (f.width, f.height));
+            let obs_hash = state.frame.map_or(0, |f| hash_frame(&f.bytes));
+            let verdict = {
+                let mut guard = self
+                    .repeat_guard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.check_and_record(&candidate, frame_w, frame_h, obs_hash)
+            };
+            if let RepeatVerdict::Blocked { reason, .. } = verdict {
+                return Ok(TieredOutcome::Escalate {
+                    reason: EscalationReason::RepeatLoopDetected(reason),
+                    last_decision: Some(decision),
+                });
+            }
 
             return Ok(TieredOutcome::Act {
                 tier,
@@ -495,5 +558,90 @@ mod tests {
         assert_eq!(record.frame_dims, Some((2, 2)));
         assert!(record.escalated);
         assert_eq!(record.tier, ExecutionTier::Tier2Escalate);
+    }
+
+    #[test]
+    fn generation_fencing_escalates_on_stale_generation() {
+        struct TakeoverBumpPolicy {
+            gen_source: Arc<AtomicU64>,
+        }
+
+        impl ActionPolicy for TakeoverBumpPolicy {
+            fn decide<'a>(
+                &'a self,
+                _state: &'a PolicyState<'a>,
+                _candidates: &'a [ActionCandidate],
+            ) -> BoxFuture<'a, Result<PolicyDecision, GroundingError>> {
+                Box::pin(async move {
+                    self.gen_source.fetch_add(1, Ordering::Release);
+                    Ok(PolicyDecision {
+                        ranked_actions: vec![ScoredAction {
+                            candidate_id: "a11y:1".to_string(),
+                            probability: 0.95,
+                            predicted_success: None,
+                        }],
+                        goal_completed: 0.0,
+                        escalate_prob: 0.0,
+                        latency_ms: 1,
+                    })
+                })
+            }
+        }
+
+        let gen_source = Arc::new(AtomicU64::new(1));
+        let controller = TieredController::new(TieredConfig::default())
+            .with_generation_source(Arc::clone(&gen_source))
+            .with_tier1(Arc::new(TakeoverBumpPolicy {
+                gen_source: Arc::clone(&gen_source),
+            }));
+
+        let candidates = vec![sample_candidate("a11y:1", "Submit")];
+        let state = PolicyState::new("Submit");
+        let outcome = block_on(controller.step(&state, &candidates)).expect("step");
+
+        match outcome {
+            TieredOutcome::Escalate { reason, .. } => {
+                assert_eq!(reason, EscalationReason::FencedStaleGeneration);
+            }
+            other => panic!("expected FencedStaleGeneration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repeat_guard_escalates_on_unchanged_loop() {
+        let controller = TieredController::new(TieredConfig::default())
+            .with_tier0(Arc::new(LabelMatchPolicy::new()))
+            .with_repeat_guard(RepeatGuardConfig {
+                max_unchanged_streak: 2,
+                max_changing_streak: 10,
+                spatial_radius_norm: 0.008,
+            });
+
+        let frame = RawFrame {
+            width: 100,
+            height: 100,
+            format: PixelFormat::Rgb8,
+            bytes: vec![7; 100 * 100 * 3],
+            display: None,
+        };
+        let candidates = vec![sample_candidate("a11y:1", "Submit")];
+        let state = PolicyState::new("Submit").with_frame(&frame);
+
+        // Initial action + 1st repeat are allowed; 2nd repeat hits max_unchanged_streak = 2.
+        for _ in 0..2 {
+            let outcome = block_on(controller.step(&state, &candidates)).expect("step");
+            assert!(matches!(outcome, TieredOutcome::Act { .. }));
+        }
+
+        let outcome = block_on(controller.step(&state, &candidates)).expect("step");
+        match outcome {
+            TieredOutcome::Escalate {
+                reason: EscalationReason::RepeatLoopDetected(msg),
+                ..
+            } => {
+                assert!(msg.contains("repeat guard"));
+            }
+            other => panic!("expected RepeatLoopDetected, got {other:?}"),
+        }
     }
 }

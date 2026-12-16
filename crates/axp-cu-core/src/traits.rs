@@ -48,6 +48,15 @@ pub trait ScreenCapture: Send + Sync {
     fn is_escape_pressed(&self) -> BoxFuture<'_, CuResult<Option<bool>>> {
         Box::pin(async { Ok(None) })
     }
+
+    /// Subscribes to OS-level physical input events (filtering out synthetic/injected
+    /// events where supported). Returns `Ok(None)` if not supported by this backend.
+    fn subscribe_physical_input(
+        &self,
+        _tx: tokio::sync::mpsc::Sender<crate::takeover::PhysicalInputEvent>,
+    ) -> CuResult<Option<crate::takeover::PhysicalInputSubscription>> {
+        Ok(None)
+    }
 }
 
 /// Injects mouse and keyboard input into the target desktop.
@@ -93,6 +102,12 @@ pub trait InputInjector: Send + Sync {
     fn mouse_up(&self, x: i32, y: i32, button: ClickButton) -> BoxFuture<'_, CuResult<ExecResult>> {
         let _ = (x, y, button);
         Box::pin(async { Err(CuError::Unsupported("mouse_up not supported".to_string())) })
+    }
+
+    /// Releases `button` at the current cursor position without warping to `(0, 0)`.
+    /// Backends may override this to avoid unnecessary pointer movement.
+    fn mouse_up_current(&self, button: ClickButton) -> BoxFuture<'_, CuResult<ExecResult>> {
+        self.mouse_up(0, 0, button)
     }
 
     #[allow(clippy::too_many_arguments)]

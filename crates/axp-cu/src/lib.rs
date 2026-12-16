@@ -47,13 +47,17 @@
 pub use axp_cu_core as core;
 pub use axp_cu_core::*;
 pub use axp_cu_core::{
-    PatchVerifyConfig, PatchVerifyResult, PermissionCheck, PermissionReport, PermissionState,
-    ScreenStream, ScreenStreamConfig, StreamFrame, TakeoverConfig, TakeoverEvent, TakeoverReason,
-    UserTakeoverMonitor, verify_patch,
+    HeldInput, OwnedInputGuard, PatchVerifyConfig, PatchVerifyResult, PermissionCheck,
+    PermissionReport, PermissionState, PhysicalInputEvent, PhysicalInputSubscription,
+    PostActionCheck, PreActionSnapshot, ProbeTarget, ScreenStream, ScreenStreamConfig, StreamFrame,
+    TakeoverConfig, TakeoverEvent, TakeoverReason, UserTakeoverMonitor, VerifyOutcome,
+    capture_pre_action, verify_patch, verify_post_action,
 };
 
 #[cfg(feature = "reactive")]
 pub use axp_cu_reactive as reactive;
+#[cfg(feature = "reactive")]
+pub use axp_cu_reactive::{RepeatGuard, RepeatGuardConfig, RepeatVerdict};
 
 #[cfg(feature = "osworld")]
 pub use axp_cu_osworld as osworld;

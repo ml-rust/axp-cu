@@ -550,6 +550,13 @@ fn validate_hotkey(session: DisplayServer, keys: &[String]) -> CuResult<()> {
 }
 
 impl ScreenCapture for LinuxBackend {
+    fn subscribe_physical_input(
+        &self,
+        tx: tokio::sync::mpsc::Sender<axp_cu_core::PhysicalInputEvent>,
+    ) -> CuResult<Option<axp_cu_core::PhysicalInputSubscription>> {
+        crate::xi2::subscribe_xi2_physical_input(tx)
+    }
+
     fn capture_raw(&self) -> BoxFuture<'_, CuResult<Option<RawFrame>>> {
         Box::pin(async move {
             #[cfg(target_os = "linux")]

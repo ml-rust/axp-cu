@@ -13,6 +13,7 @@ description = "Hybrid computer-use engine built on the Agent Execution Protocol 
 
 [dependencies]
 axp-cu-core = { workspace = true }
+tokio = { version = "1", features = ["sync"] }
 axp-cu-reactive = { workspace = true, optional = true }
 axp-cu-osworld = { workspace = true, optional = true }
 axp-cu-linux = { workspace = true, optional = true }
