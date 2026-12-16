@@ -21,11 +21,13 @@ reqwest = { workspace = true, features = ["rustls"], optional = true }
 base64 = { workspace = true, optional = true }
 tract-onnx = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
+qppocr = { workspace = true, optional = true }
 
 [features]
 default = []
 remote = ["dep:reqwest", "dep:base64"]
 onnx = ["dep:tract-onnx", "dep:tokio"]
+ocr = ["dep:qppocr", "dep:tokio"]
 
 [lints]
 workspace = true

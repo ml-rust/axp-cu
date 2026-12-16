@@ -533,6 +533,7 @@ dependencies = [
  "axp-cu-core",
  "base64 0.22.1",
  "image",
+ "qppocr",
  "reqwest",
  "serde",
  "serde_json",
@@ -3669,6 +3670,30 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "qppocr"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b435e363f140693c6472f28293504ec882eab1c1fe5819b02f931da30356e05"
+dependencies = [
+ "qppocr-core",
+]
+
+[[package]]
+name = "qppocr-core"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b2129ce9abeb775bd521350c23d98be89a9e867fc83a751357f6f67411aa8b2"
+dependencies = [
+ "qppocr-kernels",
+]
+
+[[package]]
+name = "qppocr-kernels"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25f934c3c2d8c3f1310c2cc39ac366ebdaea9f97b4e06345909ab0d7774ea270"
 
 [[package]]
 name = "quick-xml"
