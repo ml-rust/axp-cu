@@ -765,6 +765,85 @@ pub async fn type_text_clipboard(
     }
 }
 
+/// Builds a PowerShell script that reads the clipboard as raw UTF-8 and prints base64 to stdout.
+#[must_use]
+pub fn build_read_clipboard_ps() -> String {
+    "$val = Get-Clipboard -Raw\nif (-not [string]::IsNullOrEmpty($val)) { [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($val)) }".to_string()
+}
+
+/// Builds a PowerShell script that writes UTF-8 text to the clipboard via base64.
+#[must_use]
+pub fn build_write_clipboard_ps(text: &str) -> String {
+    let encoded = STANDARD.encode(text.as_bytes());
+    format!(
+        "$payload = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))\nSet-Clipboard -Value $payload"
+    )
+}
+
+/// Reads the Windows system clipboard as UTF-8 text.
+pub async fn read_clipboard() -> CuResult<Option<String>> {
+    #[cfg(target_os = "windows")]
+    {
+        let script = build_read_clipboard_ps();
+        let utf16: Vec<u8> = script
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        let encoded = STANDARD.encode(&utf16);
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(INPUT_TIMEOUT_SECS),
+            tokio::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+                .output(),
+        )
+        .await
+        .map_err(|_| CuError::Timeout("Windows clipboard read timed out".to_string()))?
+        .map_err(|e| CuError::Backend(format!("failed to spawn powershell: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(CuError::Backend(format!(
+                "PowerShell clipboard read failed: {}",
+                stderr.trim()
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let bytes = STANDARD
+            .decode(trimmed)
+            .map_err(|e| CuError::Backend(format!("invalid clipboard base64: {e}")))?;
+        if bytes.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(CuError::Backend(WINDOWS_ONLY_ERROR.to_string()))
+    }
+}
+
+/// Writes UTF-8 text to the Windows system clipboard.
+pub async fn write_clipboard(text: &str) -> CuResult<()> {
+    if text.contains('\0') {
+        return Err(CuError::InvalidInput(
+            "clipboard text must not contain NUL bytes".to_string(),
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        run_input_script(build_write_clipboard_ps(text)).await?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(CuError::Backend(WINDOWS_ONLY_ERROR.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1019,5 +1098,23 @@ mod tests {
         assert!(arrow_down.contains("keybd_event(38, 0, 0x0001"));
         let arrow_up = build_key_ps("ArrowUp", false).unwrap();
         assert!(arrow_up.contains("keybd_event(38, 0, 0x0003"));
+    }
+
+    #[test]
+    fn builds_clipboard_powershell_scripts() {
+        let read_ps = build_read_clipboard_ps();
+        assert!(read_ps.contains("Get-Clipboard -Raw"));
+        assert!(read_ps.contains("ToBase64String"));
+
+        let write_ps = build_write_clipboard_ps("hello 🌍");
+        let expected_b64 = STANDARD.encode("hello 🌍".as_bytes());
+        assert!(write_ps.contains(&expected_b64));
+        assert!(write_ps.contains("Set-Clipboard -Value $payload"));
+    }
+
+    #[tokio::test]
+    async fn write_clipboard_rejects_nul_bytes() {
+        let err = write_clipboard("bad\0text").await.unwrap_err();
+        assert!(matches!(err, CuError::InvalidInput(_)));
     }
 }

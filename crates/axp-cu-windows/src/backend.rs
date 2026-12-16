@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, CursorState, ExecResult,
-    InputInjector, InputState, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
-    WindowInfo,
+    A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
+    ExecResult, InputInjector, InputState, RawFrame, ScreenCapture, Screenshot, ShellExecutor,
+    TypeMode, WindowInfo,
 };
 
 use crate::{a11y, capture, input, shell};
@@ -656,6 +656,16 @@ impl ShellExecutor for WindowsBackend {
     fn exec_shell(&self, command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
         let command = command.to_string();
         Box::pin(async move { shell::exec_shell(&command).await })
+    }
+}
+
+impl Clipboard for WindowsBackend {
+    fn read_clipboard(&self) -> BoxFuture<'_, CuResult<Option<String>>> {
+        Box::pin(async move { input::read_clipboard().await })
+    }
+
+    fn write_clipboard<'a>(&'a self, text: &'a str) -> BoxFuture<'a, CuResult<()>> {
+        Box::pin(async move { input::write_clipboard(text).await })
     }
 }
 

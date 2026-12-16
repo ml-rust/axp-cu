@@ -2,9 +2,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, CursorState, ExecResult,
-    InputInjector, InputState, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
-    WindowInfo,
+    A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
+    ExecResult, InputInjector, InputState, RawFrame, ScreenCapture, Screenshot, ShellExecutor,
+    TypeMode, WindowInfo,
 };
 
 use crate::{a11y, capture, input, shell};
@@ -687,6 +687,44 @@ impl ShellExecutor for MacOsBackend {
     fn exec_shell(&self, command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
         let command = command.to_string();
         Box::pin(async move { shell::exec_shell(&command).await })
+    }
+}
+
+impl Clipboard for MacOsBackend {
+    fn read_clipboard(&self) -> BoxFuture<'_, CuResult<Option<String>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                match input::get_clipboard().await? {
+                    Some(bytes) if !bytes.is_empty() => {
+                        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err(CuError::Backend("axp-cu-macos requires macOS".to_string()))
+            }
+        })
+    }
+
+    fn write_clipboard<'a>(&'a self, text: &'a str) -> BoxFuture<'a, CuResult<()>> {
+        Box::pin(async move {
+            if text.contains('\0') {
+                return Err(CuError::InvalidInput(
+                    "clipboard text must not contain NUL bytes".to_string(),
+                ));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                input::set_clipboard(text.as_bytes()).await
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err(CuError::Backend("axp-cu-macos requires macOS".to_string()))
+            }
+        })
     }
 }
 

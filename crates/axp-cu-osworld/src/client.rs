@@ -2,9 +2,11 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, ExecResult, InputInjector,
-    InputState, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
+    A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, ExecResult,
+    InputInjector, InputState, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
 };
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 use crate::a11y::prune_a11y_xml;
@@ -774,6 +776,76 @@ impl ShellExecutor for OsWorldBackend {
     }
 }
 
+/// Builds a Python script that reads the X11 clipboard via `xclip` and prints `B64:<encoded>`.
+#[must_use]
+pub fn build_read_clipboard_script() -> String {
+    concat!(
+        "import base64, subprocess\n",
+        "try:\n",
+        "    proc = subprocess.run(['xclip', '-selection', 'clipboard', '-o'], capture_output=True)\n",
+        "except FileNotFoundError as exc:\n",
+        "    raise RuntimeError('xclip is not installed') from exc\n",
+        "if proc.returncode == 0 and proc.stdout:\n",
+        "    print('B64:' + base64.b64encode(proc.stdout).decode('ascii'))\n",
+    )
+    .to_string()
+}
+
+/// Builds a Python script that writes UTF-8 text to the X11 clipboard via `xclip`.
+#[must_use]
+pub fn build_write_clipboard_script(text: &str) -> String {
+    let encoded = STANDARD.encode(text.as_bytes());
+    format!(
+        "import base64, subprocess\n\
+         data = base64.b64decode('{encoded}')\n\
+         try:\n\
+             subprocess.run(['xclip', '-selection', 'clipboard', '-i'], input=data, check=True)\n\
+         except FileNotFoundError as exc:\n\
+             raise RuntimeError('xclip is not installed') from exc\n"
+    )
+}
+
+impl Clipboard for OsWorldBackend {
+    fn read_clipboard(&self) -> BoxFuture<'_, CuResult<Option<String>>> {
+        Box::pin(async move {
+            let script = build_read_clipboard_script();
+            let escaped = script.replace('\'', "'\"'\"'");
+            let cmd = format!("python3 -c '{escaped}'");
+            let res = self.exec_shell(&cmd).await?;
+            for line in res.output.lines() {
+                if let Some(b64) = line.trim().strip_prefix("B64:") {
+                    if b64.is_empty() {
+                        return Ok(None);
+                    }
+                    let bytes = STANDARD
+                        .decode(b64)
+                        .map_err(|e| CuError::Backend(format!("invalid clipboard base64: {e}")))?;
+                    if bytes.is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    fn write_clipboard<'a>(&'a self, text: &'a str) -> BoxFuture<'a, CuResult<()>> {
+        Box::pin(async move {
+            if text.contains('\0') {
+                return Err(CuError::InvalidInput(
+                    "clipboard text must not contain NUL bytes".to_string(),
+                ));
+            }
+            let script = build_write_clipboard_script(text);
+            let escaped = script.replace('\'', "'\"'\"'");
+            let cmd = format!("python3 -c '{escaped}'");
+            self.exec_shell(&cmd).await?;
+            Ok(())
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,5 +949,30 @@ mod tests {
                 "pyautogui mismatch for {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn builds_clipboard_scripts() {
+        let read_script = build_read_clipboard_script();
+        assert!(read_script.contains("xclip"));
+        assert!(read_script.contains("B64:"));
+
+        let write_script = build_write_clipboard_script("hello 🌍");
+        let expected_b64 = STANDARD.encode("hello 🌍".as_bytes());
+        assert!(write_script.contains(&expected_b64));
+        assert!(write_script.contains("xclip"));
+    }
+
+    #[test]
+    fn write_clipboard_rejects_nul_bytes() {
+        use std::task::{Context, Poll, Waker};
+        let backend = OsWorldBackend::new("http://127.0.0.1:5000").expect("backend");
+        let mut fut = backend.write_clipboard("bad\0text");
+        let mut cx = Context::from_waker(Waker::noop());
+        let res = match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => val,
+            Poll::Pending => panic!("expected immediate NUL rejection"),
+        };
+        assert!(matches!(res, Err(CuError::InvalidInput(_))));
     }
 }

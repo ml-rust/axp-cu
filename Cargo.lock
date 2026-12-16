@@ -478,6 +478,7 @@ name = "axp-cu-osworld"
 version = "0.6.0"
 dependencies = [
  "axp-cu-core",
+ "base64 0.22.1",
  "reqwest",
  "serde",
  "serde_json",

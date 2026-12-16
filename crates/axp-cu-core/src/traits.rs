@@ -183,3 +183,10 @@ pub trait A11yReader: Send + Sync {
 pub trait ShellExecutor: Send + Sync {
     fn exec_shell(&self, command: &str) -> BoxFuture<'_, CuResult<ExecResult>>;
 }
+
+/// Reads and writes the target desktop's system clipboard.
+pub trait Clipboard: Send + Sync {
+    fn read_clipboard(&self) -> BoxFuture<'_, CuResult<Option<String>>>;
+
+    fn write_clipboard<'a>(&'a self, text: &'a str) -> BoxFuture<'a, CuResult<()>>;
+}

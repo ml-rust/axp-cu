@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, CursorState, ExecResult,
-    InputInjector, InputState, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
-    WindowInfo,
+    A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
+    ExecResult, InputInjector, InputState, RawFrame, ScreenCapture, Screenshot, ShellExecutor,
+    TypeMode, WindowInfo,
 };
 
 use crate::a11y::read_a11y_tree;
@@ -795,5 +795,43 @@ impl ShellExecutor for LinuxBackend {
     fn exec_shell(&self, command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
         let command = command.to_string();
         Box::pin(async move { exec_local_shell(&command).await })
+    }
+}
+
+impl Clipboard for LinuxBackend {
+    fn read_clipboard(&self) -> BoxFuture<'_, CuResult<Option<String>>> {
+        Box::pin(async move {
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err(CuError::Backend("axp-cu-linux requires Linux".to_string()));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                match get_clipboard(self.session).await {
+                    Some(bytes) if !bytes.is_empty() => {
+                        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+                    }
+                    _ => Ok(None),
+                }
+            }
+        })
+    }
+
+    fn write_clipboard<'a>(&'a self, text: &'a str) -> BoxFuture<'a, CuResult<()>> {
+        Box::pin(async move {
+            if text.contains('\0') {
+                return Err(CuError::InvalidInput(
+                    "clipboard text must not contain NUL bytes".to_string(),
+                ));
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err(CuError::Backend("axp-cu-linux requires Linux".to_string()));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                set_clipboard(self.session, text.as_bytes()).await
+            }
+        })
     }
 }

@@ -1,6 +1,7 @@
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, CursorState, ExecResult,
-    InputInjector, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo,
+    A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
+    ExecResult, InputInjector, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
+    WindowInfo,
 };
 use axp_cu_linux::LinuxBackend;
 use axp_cu_macos::MacOsBackend;
@@ -290,6 +291,26 @@ impl ShellExecutor for CuBackend {
             Self::Linux(b) => b.exec_shell(command),
             Self::MacOs(b) => b.exec_shell(command),
             Self::Windows(b) => b.exec_shell(command),
+        }
+    }
+}
+
+impl Clipboard for CuBackend {
+    fn read_clipboard(&self) -> BoxFuture<'_, CuResult<Option<String>>> {
+        match self {
+            Self::OsWorld(b) => b.read_clipboard(),
+            Self::Linux(b) => b.read_clipboard(),
+            Self::MacOs(b) => b.read_clipboard(),
+            Self::Windows(b) => b.read_clipboard(),
+        }
+    }
+
+    fn write_clipboard<'a>(&'a self, text: &'a str) -> BoxFuture<'a, CuResult<()>> {
+        match self {
+            Self::OsWorld(b) => b.write_clipboard(text),
+            Self::Linux(b) => b.write_clipboard(text),
+            Self::MacOs(b) => b.write_clipboard(text),
+            Self::Windows(b) => b.write_clipboard(text),
         }
     }
 }
