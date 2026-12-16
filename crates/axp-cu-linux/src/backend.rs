@@ -803,7 +803,7 @@ impl Clipboard for LinuxBackend {
         Box::pin(async move {
             #[cfg(not(target_os = "linux"))]
             {
-                return Err(CuError::Backend("axp-cu-linux requires Linux".to_string()));
+                Err(CuError::Backend("axp-cu-linux requires Linux".to_string()))
             }
             #[cfg(target_os = "linux")]
             {
@@ -826,7 +826,7 @@ impl Clipboard for LinuxBackend {
             }
             #[cfg(not(target_os = "linux"))]
             {
-                return Err(CuError::Backend("axp-cu-linux requires Linux".to_string()));
+                Err(CuError::Backend("axp-cu-linux requires Linux".to_string()))
             }
             #[cfg(target_os = "linux")]
             {
