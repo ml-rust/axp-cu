@@ -1,7 +1,7 @@
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
     ExecResult, InputInjector, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
-    WindowInfo,
+    WindowInfo, WindowManager,
 };
 use axp_cu_linux::LinuxBackend;
 use axp_cu_macos::MacOsBackend;
@@ -311,6 +311,26 @@ impl Clipboard for CuBackend {
             Self::Linux(b) => b.write_clipboard(text),
             Self::MacOs(b) => b.write_clipboard(text),
             Self::Windows(b) => b.write_clipboard(text),
+        }
+    }
+}
+
+impl WindowManager for CuBackend {
+    fn list_windows(&self) -> BoxFuture<'_, CuResult<Vec<WindowInfo>>> {
+        match self {
+            Self::OsWorld(b) => b.list_windows(),
+            Self::Linux(b) => b.list_windows(),
+            Self::MacOs(b) => b.list_windows(),
+            Self::Windows(b) => b.list_windows(),
+        }
+    }
+
+    fn focus_window<'a>(&'a self, id_or_title: &'a str) -> BoxFuture<'a, CuResult<WindowInfo>> {
+        match self {
+            Self::OsWorld(b) => b.focus_window(id_or_title),
+            Self::Linux(b) => b.focus_window(id_or_title),
+            Self::MacOs(b) => b.focus_window(id_or_title),
+            Self::Windows(b) => b.focus_window(id_or_title),
         }
     }
 }

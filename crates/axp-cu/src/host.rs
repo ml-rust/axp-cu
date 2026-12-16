@@ -3,6 +3,7 @@
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuResult, CursorState, ExecResult,
     InputInjector, RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo,
+    WindowManager,
 };
 
 #[cfg(all(target_os = "linux", feature = "linux"))]
@@ -194,6 +195,16 @@ impl Clipboard for HostBackend {
     }
 }
 
+impl WindowManager for HostBackend {
+    fn list_windows(&self) -> BoxFuture<'_, CuResult<Vec<WindowInfo>>> {
+        self.inner.list_windows()
+    }
+
+    fn focus_window<'a>(&'a self, id_or_title: &'a str) -> BoxFuture<'a, CuResult<WindowInfo>> {
+        self.inner.focus_window(id_or_title)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +236,7 @@ mod tests {
         let _clipboard: &dyn Clipboard = &backend;
         let _a11y: &dyn A11yReader = &backend;
         let _shell: &dyn ShellExecutor = &backend;
+        let _wm: &dyn WindowManager = &backend;
         let _open: fn(&str) -> CuResult<()> = crate::open_target;
     }
 }

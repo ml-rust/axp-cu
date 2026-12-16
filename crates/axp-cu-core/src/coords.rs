@@ -83,6 +83,9 @@ mod tests {
             }),
             focused: true,
             coord_space,
+            window_id: None,
+            app_name: None,
+            pid: None,
         }
     }
 

@@ -143,6 +143,9 @@ pub(crate) fn active_window() -> CuResult<Option<WindowInfo>> {
             bounds,
             focused: w.is_focused().unwrap_or(false),
             coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
+            window_id: None,
+            app_name: None,
+            pid: None,
         }
     });
 

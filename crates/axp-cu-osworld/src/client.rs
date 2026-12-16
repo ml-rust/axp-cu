@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, ExecResult,
-    InputInjector, InputState, ScreenCapture, Screenshot, ShellExecutor, TypeMode,
+    InputCoordSpace, InputInjector, InputState, Rect, ScreenCapture, Screenshot, ShellExecutor,
+    TypeMode, WindowInfo, WindowManager, match_window,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -448,6 +449,9 @@ impl ScreenCapture for OsWorldBackend {
                 bounds,
                 focused: true,
                 coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
+                window_id: None,
+                app_name: None,
+                pid: None,
             }))
         })
     }
@@ -846,6 +850,132 @@ impl Clipboard for OsWorldBackend {
     }
 }
 
+/// Builds a Python script that lists windows via `wmctrl -lGp` and prints JSON to stdout.
+#[must_use]
+pub fn build_list_windows_script() -> String {
+    r#"import json, subprocess
+out = subprocess.check_output(["wmctrl", "-lGp"], text=True)
+wins = []
+for line in out.splitlines():
+    parts = line.split(None, 8)
+    if len(parts) < 9:
+        continue
+    wid, desktop, pid, x, y, w, h, _host, title = parts
+    x, y, w, h = int(x), int(y), int(w), int(h)
+    if desktop == "-1" and (w <= 0 or h <= 0):
+        continue
+    wins.append({
+        "window_id": wid,
+        "pid": int(pid) if int(pid) > 0 else None,
+        "bounds": {"x": x, "y": y, "width": w, "height": h} if (w > 0 and h > 0) else None,
+        "title": title,
+    })
+print(json.dumps(wins))"#
+        .to_string()
+}
+
+/// Builds a Python script that focuses `window_id` via `wmctrl -ia` with `xdotool windowactivate` fallback.
+#[must_use]
+pub fn build_focus_window_script(window_id: &str) -> String {
+    let wid_json = serde_json::to_string(window_id).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"import json, subprocess, sys
+wid = {wid_json}
+r = subprocess.run(["wmctrl", "-ia", wid], capture_output=True, text=True)
+if r.returncode != 0:
+    r2 = subprocess.run(["xdotool", "windowactivate", "--sync", wid], capture_output=True, text=True)
+    if r2.returncode != 0:
+        sys.stderr.write(r2.stderr or r.stderr)
+        sys.exit(r2.returncode)
+print(json.dumps({{"ok": True}}))"#
+    )
+}
+
+impl WindowManager for OsWorldBackend {
+    fn list_windows(&self) -> BoxFuture<'_, CuResult<Vec<WindowInfo>>> {
+        Box::pin(async move {
+            let script = build_list_windows_script();
+            let res = post_execute(
+                &self.client,
+                &self.vm_url,
+                &json!({ "command": ["python3", "-c", script] }),
+            )
+            .await?;
+            let parsed: Vec<Value> = serde_json::from_str(res.output.trim())
+                .map_err(|e| CuError::Backend(format!("failed to parse list_windows JSON: {e}")))?;
+            let mut windows = Vec::with_capacity(parsed.len());
+            for item in parsed {
+                let title = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let window_id = item
+                    .get("window_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let pid = item
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u32::try_from(p).ok());
+                let bounds = item.get("bounds").and_then(|b| {
+                    let x = b.get("x").and_then(Value::as_i64)? as i32;
+                    let y = b.get("y").and_then(Value::as_i64)? as i32;
+                    let width = b.get("width").and_then(Value::as_u64)? as u32;
+                    let height = b.get("height").and_then(Value::as_u64)? as u32;
+                    Some(Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    })
+                });
+                windows.push(WindowInfo {
+                    title,
+                    bounds,
+                    focused: false,
+                    coord_space: InputCoordSpace::PhysicalPixels,
+                    window_id,
+                    app_name: None,
+                    pid,
+                });
+            }
+            Ok(windows)
+        })
+    }
+
+    fn focus_window<'a>(&'a self, id_or_title: &'a str) -> BoxFuture<'a, CuResult<WindowInfo>> {
+        Box::pin(async move {
+            if id_or_title.trim().is_empty()
+                || id_or_title.chars().any(|c| c == '\0' || c.is_control())
+            {
+                return Err(CuError::InvalidInput(
+                    "window id_or_title must not be empty or contain control characters"
+                        .to_string(),
+                ));
+            }
+            let windows = self.list_windows().await?;
+            let matched = match_window(&windows, id_or_title)
+                .cloned()
+                .ok_or_else(|| {
+                    CuError::InvalidInput(format!("no matching window for {id_or_title:?}"))
+                })?;
+            let wid = matched
+                .window_id
+                .as_deref()
+                .ok_or_else(|| CuError::Backend("matched window has no window_id".to_string()))?;
+            let script = build_focus_window_script(wid);
+            post_execute(
+                &self.client,
+                &self.vm_url,
+                &json!({ "command": ["python3", "-c", script] }),
+            )
+            .await?;
+            Ok(matched)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -974,5 +1104,33 @@ mod tests {
             Poll::Pending => panic!("expected immediate NUL rejection"),
         };
         assert!(matches!(res, Err(CuError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn builds_window_manager_scripts() {
+        let list_script = build_list_windows_script();
+        assert!(list_script.contains("wmctrl"));
+        assert!(list_script.contains("-lGp"));
+        assert!(list_script.contains("json.dumps"));
+
+        let focus_script = build_focus_window_script("0x01a00003");
+        assert!(focus_script.contains("wmctrl"));
+        assert!(focus_script.contains("xdotool"));
+        assert!(focus_script.contains("0x01a00003"));
+    }
+
+    #[test]
+    fn focus_window_rejects_empty_and_nul() {
+        use std::task::{Context, Poll, Waker};
+        let backend = OsWorldBackend::new("http://127.0.0.1:5000").expect("backend");
+        let mut cx = Context::from_waker(Waker::noop());
+        for bad in ["", "   ", "bad\0id", "bad\nid"] {
+            let mut fut = backend.focus_window(bad);
+            let res = match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(val) => val,
+                Poll::Pending => panic!("expected immediate InvalidInput for {bad:?}"),
+            };
+            assert!(matches!(res, Err(CuError::InvalidInput(_))));
+        }
     }
 }

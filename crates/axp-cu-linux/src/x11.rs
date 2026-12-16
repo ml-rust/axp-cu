@@ -644,6 +644,9 @@ impl X11Client {
             bounds,
             focused: true,
             coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
+            window_id: None,
+            app_name: None,
+            pid: None,
         }))
     }
 

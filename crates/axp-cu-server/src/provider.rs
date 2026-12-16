@@ -3186,6 +3186,9 @@ mod tests {
                         }),
                         focused: true,
                         coord_space: InputCoordSpace::LogicalPoints,
+                        window_id: None,
+                        app_name: None,
+                        pid: None,
                     }))
                 })
             }

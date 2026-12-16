@@ -4,7 +4,7 @@ use std::time::Duration;
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
     ExecResult, InputInjector, InputState, RawFrame, ScreenCapture, Screenshot, ShellExecutor,
-    TypeMode, WindowInfo,
+    TypeMode, WindowInfo, WindowManager,
 };
 
 use crate::{a11y, capture, input, shell};
@@ -728,12 +728,139 @@ impl Clipboard for MacOsBackend {
     }
 }
 
+/// Builds an AppleScript snippet to activate `app_name`, escaping `\` and `"`.
+pub fn build_macos_activate_applescript(app_name: &str) -> CuResult<String> {
+    if app_name.trim().is_empty() || app_name.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(CuError::InvalidInput(
+            "app_name must not be empty or contain control characters".to_string(),
+        ));
+    }
+    let escaped = app_name.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("tell application \"{escaped}\" to activate"))
+}
+
+impl WindowManager for MacOsBackend {
+    fn list_windows(&self) -> BoxFuture<'_, CuResult<Vec<WindowInfo>>> {
+        Box::pin(async move {
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err(CuError::Backend("axp-cu-macos requires macOS".to_string()))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let wins = tokio::task::spawn_blocking(|| {
+                    let list = xcap::Window::all()
+                        .map_err(|e| CuError::Backend(format!("xcap::Window::all failed: {e}")))?;
+                    let mut out = Vec::new();
+                    for w in list {
+                        if w.is_minimized().unwrap_or(false) {
+                            continue;
+                        }
+                        let width = w.width().unwrap_or(0);
+                        let height = w.height().unwrap_or(0);
+                        if width == 0 || height == 0 {
+                            continue;
+                        }
+                        let bounds = match (w.x(), w.y()) {
+                            (Ok(x), Ok(y)) => Some(axp_cu_core::Rect {
+                                x,
+                                y,
+                                width,
+                                height,
+                            }),
+                            _ => None,
+                        };
+                        out.push(WindowInfo {
+                            title: w.title().unwrap_or_default(),
+                            bounds,
+                            focused: w.is_focused().unwrap_or(false),
+                            coord_space: axp_cu_core::InputCoordSpace::LogicalPoints,
+                            window_id: w.id().ok().map(|id| id.to_string()),
+                            app_name: w.app_name().ok(),
+                            pid: w.pid().ok(),
+                        });
+                    }
+                    Ok::<_, CuError>(out)
+                })
+                .await
+                .map_err(|e| CuError::Backend(format!("list_windows task panicked: {e}")))??;
+
+                Ok(wins)
+            }
+        })
+    }
+
+    fn focus_window<'a>(&'a self, id_or_title: &'a str) -> BoxFuture<'a, CuResult<WindowInfo>> {
+        Box::pin(async move {
+            if id_or_title.trim().is_empty()
+                || id_or_title.chars().any(|c| c == '\0' || c.is_control())
+            {
+                return Err(CuError::InvalidInput(
+                    "window id_or_title must not be empty or contain control characters"
+                        .to_string(),
+                ));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err(CuError::Backend("axp-cu-macos requires macOS".to_string()))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let windows = self.list_windows().await?;
+                let matched = axp_cu_core::match_window(&windows, id_or_title)
+                    .cloned()
+                    .ok_or_else(|| {
+                        CuError::InvalidInput(format!("no matching window for {id_or_title:?}"))
+                    })?;
+
+                let target_app = matched
+                    .app_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&matched.title);
+                let script = build_macos_activate_applescript(target_app)?;
+
+                let out = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::process::Command::new("osascript")
+                        .args(["-e", &script])
+                        .output(),
+                )
+                .await
+                .map_err(|_| CuError::Backend("osascript activate timed out".to_string()))?
+                .map_err(|e| CuError::Backend(format!("osascript activate failed: {e}")))?;
+
+                if !out.status.success() {
+                    return Err(CuError::Backend(format!(
+                        "osascript activate failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )));
+                }
+
+                Ok(matched)
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axp_cu_core::CuError;
 
-    fn assert_traits<T: ScreenCapture + InputInjector + A11yReader + ShellExecutor>() {}
+    fn assert_traits<
+        T: ScreenCapture + InputInjector + A11yReader + ShellExecutor + WindowManager,
+    >() {
+    }
+
+    #[test]
+    fn build_macos_activate_applescript_escapes_and_rejects_control() {
+        let script = build_macos_activate_applescript(r#"My "App"\Name"#).expect("valid");
+        assert_eq!(script, r#"tell application "My \"App\"\\Name" to activate"#);
+        assert!(build_macos_activate_applescript("").is_err());
+        assert!(build_macos_activate_applescript("bad\0app").is_err());
+        assert!(build_macos_activate_applescript("bad\napp").is_err());
+    }
 
     #[test]
     fn implements_all_cu_traits() {

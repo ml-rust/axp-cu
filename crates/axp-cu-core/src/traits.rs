@@ -190,3 +190,10 @@ pub trait Clipboard: Send + Sync {
 
     fn write_clipboard<'a>(&'a self, text: &'a str) -> BoxFuture<'a, CuResult<()>>;
 }
+
+/// Lists and focuses windows on the target desktop.
+pub trait WindowManager: Send + Sync {
+    fn list_windows(&self) -> BoxFuture<'_, CuResult<Vec<WindowInfo>>>;
+
+    fn focus_window<'a>(&'a self, id_or_title: &'a str) -> BoxFuture<'a, CuResult<WindowInfo>>;
+}

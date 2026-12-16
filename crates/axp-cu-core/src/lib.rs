@@ -55,9 +55,11 @@ pub use media_encode::{
 };
 pub use plugin::{CuPlugin, PluginCapabilitySpec, PluginMetadata, PluginRegistry};
 pub use settle::{SettleOptions, SettleOutcome, wait_for_frame_settle};
-pub use traits::{A11yReader, BoxFuture, Clipboard, InputInjector, ScreenCapture, ShellExecutor};
+pub use traits::{
+    A11yReader, BoxFuture, Clipboard, InputInjector, ScreenCapture, ShellExecutor, WindowManager,
+};
 pub use types::{
     A11yNode, A11ySnapshot, ClickButton, CoordSpace, CursorShape, CursorState, DisplayGeometry,
     ExecResult, InputCoordSpace, InputState, RawFrame, Rect, Screenshot, StaleMode, TypeMode,
-    VisualDiff, WindowInfo, parse_image_dimensions,
+    VisualDiff, WindowInfo, match_window, parse_image_dimensions,
 };

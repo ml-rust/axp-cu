@@ -5,7 +5,7 @@ use std::time::Duration;
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
     ExecResult, InputInjector, InputState, RawFrame, ScreenCapture, Screenshot, ShellExecutor,
-    TypeMode, WindowInfo,
+    TypeMode, WindowInfo, WindowManager,
 };
 
 use crate::{a11y, capture, input, shell};
@@ -669,6 +669,153 @@ impl Clipboard for WindowsBackend {
     }
 }
 
+fn encode_utf16le_base64(s: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(s.len() * 2);
+    for unit in s.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[b2 & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Builds a UTF-16LE base64-encoded PowerShell `-EncodedCommand` payload to focus `pid`.
+#[must_use]
+pub fn build_windows_focus_ps(pid: u32) -> String {
+    let script = format!("(New-Object -ComObject WScript.Shell).AppActivate({pid}) | Out-Null");
+    encode_utf16le_base64(&script)
+}
+
+impl WindowManager for WindowsBackend {
+    fn list_windows(&self) -> BoxFuture<'_, CuResult<Vec<WindowInfo>>> {
+        Box::pin(async move {
+            #[cfg(not(target_os = "windows"))]
+            {
+                Err(CuError::Backend(
+                    crate::shell::WINDOWS_ONLY_ERROR.to_string(),
+                ))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let wins = tokio::task::spawn_blocking(|| {
+                    let list = xcap::Window::all()
+                        .map_err(|e| CuError::Backend(format!("xcap::Window::all failed: {e}")))?;
+                    let mut out = Vec::new();
+                    for w in list {
+                        if w.is_minimized().unwrap_or(false) {
+                            continue;
+                        }
+                        let width = w.width().unwrap_or(0);
+                        let height = w.height().unwrap_or(0);
+                        if width == 0 || height == 0 {
+                            continue;
+                        }
+                        let bounds = match (w.x(), w.y()) {
+                            (Ok(x), Ok(y)) => Some(axp_cu_core::Rect {
+                                x,
+                                y,
+                                width,
+                                height,
+                            }),
+                            _ => None,
+                        };
+                        out.push(WindowInfo {
+                            title: w.title().unwrap_or_default(),
+                            bounds,
+                            focused: w.is_focused().unwrap_or(false),
+                            coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
+                            window_id: w.id().ok().map(|id| id.to_string()),
+                            app_name: w.app_name().ok(),
+                            pid: w.pid().ok(),
+                        });
+                    }
+                    Ok::<_, CuError>(out)
+                })
+                .await
+                .map_err(|e| CuError::Backend(format!("list_windows task panicked: {e}")))??;
+
+                Ok(wins)
+            }
+        })
+    }
+
+    fn focus_window<'a>(&'a self, id_or_title: &'a str) -> BoxFuture<'a, CuResult<WindowInfo>> {
+        Box::pin(async move {
+            if id_or_title.trim().is_empty()
+                || id_or_title.chars().any(|c| c == '\0' || c.is_control())
+            {
+                return Err(CuError::InvalidInput(
+                    "window id_or_title must not be empty or contain control characters"
+                        .to_string(),
+                ));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Err(CuError::Backend(
+                    crate::shell::WINDOWS_ONLY_ERROR.to_string(),
+                ))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let windows = self.list_windows().await?;
+                let matched = axp_cu_core::match_window(&windows, id_or_title)
+                    .cloned()
+                    .ok_or_else(|| {
+                        CuError::InvalidInput(format!("no matching window for {id_or_title:?}"))
+                    })?;
+
+                let pid = matched
+                    .pid
+                    .ok_or_else(|| CuError::Backend("matched window has no pid".to_string()))?;
+                let encoded = build_windows_focus_ps(pid);
+
+                let out = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::process::Command::new("powershell")
+                        .args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-WindowStyle",
+                            "Hidden",
+                            "-EncodedCommand",
+                            &encoded,
+                        ])
+                        .output(),
+                )
+                .await
+                .map_err(|_| CuError::Backend("powershell AppActivate timed out".to_string()))?
+                .map_err(|e| CuError::Backend(format!("powershell AppActivate failed: {e}")))?;
+
+                if !out.status.success() {
+                    return Err(CuError::Backend(format!(
+                        "powershell AppActivate failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )));
+                }
+
+                Ok(matched)
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,5 +858,17 @@ mod tests {
             backend.exec_shell("dir").await,
             Err(CuError::Backend(_))
         ));
+    }
+
+    #[test]
+    fn build_windows_focus_ps_produces_valid_base64() {
+        let encoded = build_windows_focus_ps(4242);
+        assert!(!encoded.is_empty());
+        assert_eq!(encoded.len() % 4, 0);
+        assert!(
+            encoded
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+        );
     }
 }

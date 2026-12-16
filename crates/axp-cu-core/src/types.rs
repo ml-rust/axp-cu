@@ -341,6 +341,61 @@ pub struct WindowInfo {
     /// Coordinate space of `bounds` (e.g. `LogicalPoints` on macOS, `PhysicalPixels` on Windows/Linux).
     #[serde(default)]
     pub coord_space: InputCoordSpace,
+    #[serde(default)]
+    pub window_id: Option<String>,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+}
+
+fn normalize_hex_id(s: &str) -> Option<&str> {
+    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let trimmed = hex.trim_start_matches('0');
+    Some(if trimmed.is_empty() { "0" } else { trimmed })
+}
+
+fn window_id_matches(wid: &str, query: &str) -> bool {
+    if wid.eq_ignore_ascii_case(query) {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (normalize_hex_id(wid), normalize_hex_id(query)) {
+        return a.eq_ignore_ascii_case(b);
+    }
+    false
+}
+
+/// Matches a window by `window_id` (exact, or normalized hex ID), exact case-insensitive `title`,
+/// or case-insensitive substring on `title` or `app_name`.
+#[must_use]
+pub fn match_window<'a>(windows: &'a [WindowInfo], id_or_title: &str) -> Option<&'a WindowInfo> {
+    let query = id_or_title.trim();
+    if query.is_empty() {
+        return None;
+    }
+    if let Some(w) = windows.iter().find(|w| {
+        w.window_id
+            .as_deref()
+            .is_some_and(|id| window_id_matches(id, query))
+    }) {
+        return Some(w);
+    }
+    let query_lower = query.to_ascii_lowercase();
+    if let Some(w) = windows
+        .iter()
+        .find(|w| w.title.to_ascii_lowercase() == query_lower)
+    {
+        return Some(w);
+    }
+    windows.iter().find(|w| {
+        w.title.to_ascii_lowercase().contains(&query_lower)
+            || w.app_name
+                .as_deref()
+                .is_some_and(|app| app.to_ascii_lowercase().contains(&query_lower))
+    })
 }
 
 /// Logical display geometry and HiDPI scale factor for a captured screen.
@@ -777,5 +832,50 @@ mod tests {
         bad_png.extend_from_slice(&1920u32.to_be_bytes());
         bad_png.extend_from_slice(&1080u32.to_be_bytes());
         assert_eq!(parse_image_dimensions(&bad_png), None);
+    }
+
+    #[test]
+    fn match_window_priority_and_hex_id() {
+        let windows = vec![
+            WindowInfo {
+                title: "Terminal - bash".to_string(),
+                bounds: None,
+                focused: false,
+                coord_space: InputCoordSpace::PhysicalPixels,
+                window_id: Some("0x01a00003".to_string()),
+                app_name: Some("gnome-terminal".to_string()),
+                pid: Some(1234),
+            },
+            WindowInfo {
+                title: "Firefox".to_string(),
+                bounds: None,
+                focused: true,
+                coord_space: InputCoordSpace::PhysicalPixels,
+                window_id: Some("0x02000001".to_string()),
+                app_name: Some("firefox".to_string()),
+                pid: Some(5678),
+            },
+        ];
+
+        assert!(match_window(&windows, "").is_none());
+        assert!(match_window(&windows, "   ").is_none());
+
+        // Normalized hex ID match
+        let m = match_window(&windows, "0x1A00003").expect("hex match");
+        assert_eq!(m.title, "Terminal - bash");
+
+        // Exact title match (case-insensitive)
+        let m = match_window(&windows, "firefox").expect("exact title");
+        assert_eq!(m.pid, Some(5678));
+
+        // Substring match on title
+        let m = match_window(&windows, "bash").expect("title substring");
+        assert_eq!(m.pid, Some(1234));
+
+        // Substring match on app_name
+        let m = match_window(&windows, "gnome").expect("app_name substring");
+        assert_eq!(m.pid, Some(1234));
+
+        assert!(match_window(&windows, "nonexistent").is_none());
     }
 }

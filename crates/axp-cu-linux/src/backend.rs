@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
-    ExecResult, InputInjector, InputState, RawFrame, ScreenCapture, Screenshot, ShellExecutor,
-    TypeMode, WindowInfo,
+    ExecResult, InputCoordSpace, InputInjector, InputState, RawFrame, Rect, ScreenCapture,
+    Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
 };
 
 use crate::a11y::read_a11y_tree;
@@ -833,5 +833,185 @@ impl Clipboard for LinuxBackend {
                 set_clipboard(self.session, text.as_bytes()).await
             }
         })
+    }
+}
+
+/// Parses `wmctrl -lGp` output into [`WindowInfo`] entries.
+#[must_use]
+pub fn parse_wmctrl_list(output: &str) -> Vec<WindowInfo> {
+    let mut windows = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(wid) = parts.next() else { continue };
+        let Some(desktop) = parts.next() else {
+            continue;
+        };
+        let Some(pid_str) = parts.next() else {
+            continue;
+        };
+        let Some(x_str) = parts.next() else { continue };
+        let Some(y_str) = parts.next() else { continue };
+        let Some(w_str) = parts.next() else { continue };
+        let Some(h_str) = parts.next() else { continue };
+        let Some(_host) = parts.next() else { continue };
+        let title = parts.collect::<Vec<_>>().join(" ");
+
+        let x = x_str.parse::<i32>().unwrap_or(0);
+        let y = y_str.parse::<i32>().unwrap_or(0);
+        let w = w_str.parse::<i32>().unwrap_or(0);
+        let h = h_str.parse::<i32>().unwrap_or(0);
+
+        if desktop == "-1" && (w <= 0 || h <= 0) {
+            continue;
+        }
+
+        let bounds = if w > 0 && h > 0 {
+            Some(Rect {
+                x,
+                y,
+                width: w as u32,
+                height: h as u32,
+            })
+        } else {
+            None
+        };
+
+        windows.push(WindowInfo {
+            title,
+            bounds,
+            focused: false,
+            coord_space: InputCoordSpace::PhysicalPixels,
+            window_id: Some(wid.to_string()),
+            app_name: None,
+            pid: pid_str.parse::<u32>().ok().filter(|&p| p > 0),
+        });
+    }
+    windows
+}
+
+impl WindowManager for LinuxBackend {
+    fn list_windows(&self) -> BoxFuture<'_, CuResult<Vec<WindowInfo>>> {
+        Box::pin(async move {
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err(CuError::Backend("axp-cu-linux requires Linux".to_string()))
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if let Ok(Ok(out)) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::process::Command::new("wmctrl").arg("-lGp").output(),
+                )
+                .await
+                    && out.status.success()
+                {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    return Ok(parse_wmctrl_list(&stdout));
+                }
+
+                if let Ok(Some(active)) = self.active_window().await {
+                    return Ok(vec![active]);
+                }
+
+                Err(CuError::Backend(
+                    "list_windows failed: wmctrl unavailable or returned non-zero".to_string(),
+                ))
+            }
+        })
+    }
+
+    fn focus_window<'a>(&'a self, id_or_title: &'a str) -> BoxFuture<'a, CuResult<WindowInfo>> {
+        Box::pin(async move {
+            if id_or_title.trim().is_empty()
+                || id_or_title.chars().any(|c| c == '\0' || c.is_control())
+            {
+                return Err(CuError::InvalidInput(
+                    "window id_or_title must not be empty or contain control characters"
+                        .to_string(),
+                ));
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err(CuError::Backend("axp-cu-linux requires Linux".to_string()))
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let windows = self.list_windows().await?;
+                let matched = axp_cu_core::match_window(&windows, id_or_title)
+                    .cloned()
+                    .ok_or_else(|| {
+                        CuError::InvalidInput(format!("no matching window for {id_or_title:?}"))
+                    })?;
+
+                let wid = matched.window_id.as_deref().ok_or_else(|| {
+                    CuError::Backend("matched window has no window_id".to_string())
+                })?;
+
+                let wmctrl_ok = matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tokio::process::Command::new("wmctrl")
+                            .args(["-ia", wid])
+                            .output(),
+                    )
+                    .await,
+                    Ok(Ok(out)) if out.status.success()
+                );
+
+                if !wmctrl_ok {
+                    let xdo_out = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tokio::process::Command::new("xdotool")
+                            .args(["windowactivate", "--sync", wid])
+                            .output(),
+                    )
+                    .await
+                    .map_err(|_| CuError::Backend("xdotool windowactivate timed out".to_string()))?
+                    .map_err(|e| CuError::Backend(format!("xdotool windowactivate failed: {e}")))?;
+                    if !xdo_out.status.success() {
+                        return Err(CuError::Backend(format!(
+                            "failed to focus window {wid}: {}",
+                            String::from_utf8_lossy(&xdo_out.stderr).trim()
+                        )));
+                    }
+                }
+
+                Ok(matched)
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_wmctrl_list_parses_windows_and_skips_zero_sticky() {
+        let sample = "\
+0x01200003 -1 1001 0 0 0 0 host Top Panel
+0x01a00003  0 1234 100 200 800 600 myhost Terminal - bash
+0x02000001  0 5678 10 20 1280 720 myhost Mozilla Firefox
+";
+        let wins = parse_wmctrl_list(sample);
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[0].window_id.as_deref(), Some("0x01a00003"));
+        assert_eq!(wins[0].pid, Some(1234));
+        assert_eq!(wins[0].title, "Terminal - bash");
+        assert_eq!(
+            wins[0].bounds,
+            Some(Rect {
+                x: 100,
+                y: 200,
+                width: 800,
+                height: 600
+            })
+        );
+        assert_eq!(wins[0].coord_space, InputCoordSpace::PhysicalPixels);
+        assert_eq!(wins[1].title, "Mozilla Firefox");
     }
 }
