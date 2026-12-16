@@ -209,6 +209,7 @@ impl TempShotDir {
         for _ in 0..8 {
             let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
             let dir = base.join(format!("axp-cu-{prefix}-{pid}-{nanos}-{seq}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {

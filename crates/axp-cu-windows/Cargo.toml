@@ -22,7 +22,7 @@ tokio = { workspace = true, features = ["process", "sync", "time"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 device_query = "4"
 enigo = "0.6"
-uiautomation = "0.26"
+uiautomation = { version = "0.26", features = ["event"] }
 xcap = "0.8"
 
 
