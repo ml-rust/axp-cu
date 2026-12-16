@@ -12,12 +12,20 @@ use crate::a11y::{DEFAULT_MAX_A11Y_BYTES, DEFAULT_MAX_A11Y_NODES};
 /// Maximum AT-SPI2 traversal depth from the registry root.
 pub const MAX_DBUS_DEPTH: usize = 12;
 /// Maximum number of D-Bus accessible nodes visited per snapshot.
-pub const MAX_DBUS_VISITED_NODES: usize = 256;
+pub const MAX_DBUS_VISITED_NODES: usize = 2048;
+/// Maximum number of D-Bus accessible nodes visited per application bus name.
+pub const MAX_DBUS_VISITED_PER_APP: usize = 512;
+/// Maximum number of children enqueued per D-Bus accessible node.
+pub const MAX_CHILDREN_PER_NODE: usize = 64;
 /// Overall wall-clock budget for connecting to and traversing AT-SPI2 over D-Bus.
 pub const DBUS_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// AT-SPI state bit: `ATSPI_STATE_ACTIVE` (active window/application).
+pub const ATSPI_STATE_ACTIVE: u32 = 1;
 /// AT-SPI state bit: `ATSPI_STATE_DEFUNCT` (destroyed backing widget).
 pub const ATSPI_STATE_DEFUNCT: u32 = 6;
+/// AT-SPI state bit: `ATSPI_STATE_FOCUSED` (focused widget/window).
+pub const ATSPI_STATE_FOCUSED: u32 = 11;
 /// AT-SPI state bit: `ATSPI_STATE_ICONIFIED` (minimized window/frame).
 pub const ATSPI_STATE_ICONIFIED: u32 = 15;
 /// AT-SPI state bit: `ATSPI_STATE_SENSITIVE` (reacts to user interaction; NOT a password flag).
@@ -295,6 +303,11 @@ impl SnapshotBuilder {
         true
     }
 
+    /// Marks the snapshot as truncated due to traversal/budget caps.
+    pub fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+
     /// Consumes the builder and returns the resulting [`A11ySnapshot`].
     #[must_use]
     pub fn finish(self) -> A11ySnapshot {
@@ -307,7 +320,7 @@ impl SnapshotBuilder {
 
 #[cfg(target_os = "linux")]
 mod linux_dbus {
-    use std::collections::{HashSet, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
 
     use axp_cu_core::{A11ySnapshot, CuError, CuResult};
     use zbus::Connection;
@@ -315,9 +328,10 @@ mod linux_dbus {
     use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type};
 
     use super::{
-        ATSPI_REGISTRY_BUS, ATSPI_ROOT_PATH, DBUS_CALL_TIMEOUT, DBUS_TOTAL_TIMEOUT, MAX_DBUS_DEPTH,
-        MAX_DBUS_VISITED_NODES, SnapshotBuilder, atspi_role_name_from_id, build_atspi_node,
-        format_atspi_value, is_password_role, is_valid_atspi_ref, is_valid_bounds,
+        ATSPI_REGISTRY_BUS, ATSPI_ROOT_PATH, DBUS_CALL_TIMEOUT, DBUS_TOTAL_TIMEOUT,
+        MAX_CHILDREN_PER_NODE, MAX_DBUS_DEPTH, MAX_DBUS_VISITED_NODES, MAX_DBUS_VISITED_PER_APP,
+        SnapshotBuilder, atspi_role_name_from_id, build_atspi_node, format_atspi_value,
+        has_atspi_state, is_password_role, is_valid_atspi_ref, is_valid_bounds,
         normalize_atspi_role, sanitize_bus_address, should_skip_atspi_state,
     };
 
@@ -518,24 +532,59 @@ mod linux_dbus {
 
         let mut queue: VecDeque<(String, String, usize)> = VecDeque::new();
         let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut active_apps: Vec<(String, String)> = Vec::new();
+        let mut other_apps: Vec<(String, String)> = Vec::new();
 
         for (bus, path) in root_children {
             let path_str = path.as_str().to_string();
             if is_valid_atspi_ref(&bus, &path_str) && seen.insert((bus.clone(), path_str.clone())) {
-                queue.push_back((bus, path_str, 0));
+                let is_prioritized = if let Some(state) = dbus_call::<_, Vec<u32>>(
+                    &conn,
+                    &bus,
+                    &path_str,
+                    "org.a11y.atspi.Accessible",
+                    "GetState",
+                    &(),
+                    deadline,
+                )
+                .await
+                {
+                    has_atspi_state(&state, super::ATSPI_STATE_ACTIVE)
+                        || has_atspi_state(&state, super::ATSPI_STATE_FOCUSED)
+                } else {
+                    false
+                };
+
+                if is_prioritized {
+                    active_apps.push((bus, path_str));
+                } else {
+                    other_apps.push((bus, path_str));
+                }
             }
+        }
+
+        for (bus, path_str) in active_apps.into_iter().chain(other_apps) {
+            queue.push_back((bus, path_str, 0));
         }
 
         let mut builder = SnapshotBuilder::new(max_nodes, max_bytes);
         let mut visited: usize = 0;
+        let mut app_visited: HashMap<String, usize> = HashMap::new();
 
         while let Some((dest, path, depth)) = queue.pop_front() {
             if visited >= MAX_DBUS_VISITED_NODES || tokio::time::Instant::now() >= deadline {
+                builder.mark_truncated();
                 break;
             }
             if depth > MAX_DBUS_DEPTH {
                 continue;
             }
+            let app_count = app_visited.entry(dest.clone()).or_insert(0);
+            if *app_count >= MAX_DBUS_VISITED_PER_APP {
+                builder.mark_truncated();
+                continue;
+            }
+            *app_count += 1;
             visited += 1;
 
             // SECURITY: Inspect role first; immediately skip password/secure nodes before
@@ -626,8 +675,12 @@ mod linux_dbus {
                 )
                 .await
             {
-                for (child_bus, child_path) in children {
+                if children.len() > MAX_CHILDREN_PER_NODE {
+                    builder.mark_truncated();
+                }
+                for (child_bus, child_path) in children.into_iter().take(MAX_CHILDREN_PER_NODE) {
                     if visited + queue.len() >= MAX_DBUS_VISITED_NODES {
+                        builder.mark_truncated();
                         break;
                     }
                     let child_path_str = child_path.as_str().to_string();
@@ -799,5 +852,26 @@ mod tests {
         assert!(!is_valid_atspi_ref("", "/org/a11y/atspi/accessible/1"));
         assert!(!is_valid_atspi_ref(":1.42", "/org/a11y/atspi/null"));
         assert!(!is_valid_atspi_ref(":1.42", "relative/path"));
+    }
+
+    #[test]
+    fn traversal_caps_and_mark_truncated() {
+        assert_eq!(MAX_DBUS_VISITED_NODES, 2048);
+        assert_eq!(MAX_DBUS_VISITED_PER_APP, 512);
+        assert_eq!(MAX_CHILDREN_PER_NODE, 64);
+
+        let mut builder = SnapshotBuilder::new(100, 10_000);
+        builder.push(build_atspi_node("push-button", "OK", "", (0, 0, 40, 20)).unwrap());
+        builder.mark_truncated();
+        let snap = builder.finish();
+        assert!(snap.truncated);
+        assert_eq!(snap.nodes.len(), 1);
+
+        let active_words = [1u32 << ATSPI_STATE_ACTIVE];
+        assert!(has_atspi_state(&active_words, ATSPI_STATE_ACTIVE));
+        assert!(!has_atspi_state(&active_words, ATSPI_STATE_FOCUSED));
+
+        let focused_words = [1u32 << ATSPI_STATE_FOCUSED];
+        assert!(has_atspi_state(&focused_words, ATSPI_STATE_FOCUSED));
     }
 }

@@ -200,7 +200,10 @@ impl Screenshot {
 pub fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // PNG: 8-byte signature + 4-byte chunk len + 4-byte "IHDR" + 4-byte width + 4-byte height
     const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    if bytes.len() >= 24 && bytes.get(..8) == Some(PNG_MAGIC.as_slice()) {
+    if bytes.len() >= 24
+        && bytes.get(..8) == Some(PNG_MAGIC.as_slice())
+        && bytes.get(12..16) == Some(b"IHDR".as_slice())
+    {
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
         return (w > 0 && h > 0).then_some((w, h));
@@ -766,5 +769,13 @@ mod tests {
         ];
         assert_eq!(parse_image_dimensions(&jpeg), Some((640, 480)));
         assert_eq!(parse_image_dimensions(b"not-an-image"), None);
+
+        // Corrupt PNG first chunk (not IHDR)
+        let mut bad_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bad_png.extend_from_slice(&13u32.to_be_bytes());
+        bad_png.extend_from_slice(b"XXXX");
+        bad_png.extend_from_slice(&1920u32.to_be_bytes());
+        bad_png.extend_from_slice(&1080u32.to_be_bytes());
+        assert_eq!(parse_image_dimensions(&bad_png), None);
     }
 }

@@ -439,6 +439,7 @@ name = "axp-cu-core"
 version = "0.5.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "image",
  "serde",
  "serde_json",

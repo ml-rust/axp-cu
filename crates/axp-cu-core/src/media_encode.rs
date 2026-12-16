@@ -106,10 +106,16 @@ pub async fn capture_jpeg<B: ScreenCapture + ?Sized>(
     quality: u8,
 ) -> CuResult<EncodedImage> {
     if let Some(frame) = backend.capture_raw().await? {
-        return encode_resized_jpeg(&frame, max_width, quality);
+        return tokio::task::spawn_blocking(move || {
+            encode_resized_jpeg(&frame, max_width, quality)
+        })
+        .await
+        .map_err(|err| CuError::Backend(format!("jpeg encode task failed: {err}")))?;
     }
     let shot = backend.capture_screen().await?;
-    encode_image_bytes_to_jpeg(&shot.bytes, max_width, quality)
+    tokio::task::spawn_blocking(move || encode_image_bytes_to_jpeg(&shot.bytes, max_width, quality))
+        .await
+        .map_err(|err| CuError::Backend(format!("jpeg encode task failed: {err}")))?
 }
 
 #[cfg(test)]

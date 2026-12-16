@@ -259,6 +259,10 @@ fn map_sendkeys_token(key: &str) -> CuResult<(&'static str, Option<String>)> {
     if trimmed.chars().count() == 1 {
         let ch = trimmed.chars().next().unwrap_or(' ');
         if ch.is_ascii_graphic() {
+            if ch.is_ascii_uppercase() {
+                let lower = ch.to_ascii_lowercase().to_string();
+                return Ok(("", Some(escape_sendkeys(&lower))));
+            }
             return Ok(("", Some(escape_sendkeys(trimmed))));
         }
     }
@@ -297,6 +301,16 @@ pub(crate) fn validate_hotkey_keys(keys: &[String]) -> CuResult<()> {
         return Err(CuError::InvalidInput(
             "hotkey requires at least one non-modifier key".to_string(),
         ));
+    }
+
+    if keys.iter().any(|k| map_sendkeys_token(k).is_err()) {
+        for key in keys {
+            if map_windows_vk(key).is_err() {
+                return Err(CuError::InvalidInput(format!(
+                    "hotkey mixes keybd_event-only key with key unsupported by VK mapping: {key:?}"
+                )));
+            }
+        }
     }
 
     Ok(())
@@ -432,15 +446,31 @@ pub fn build_hotkey_ps(keys: &[String]) -> CuResult<String> {
     }
     let mut script = String::from(USER32_KEY_PREAMBLE);
     for &vk in &vks {
-        let _ = writeln!(script, "[AxpKey]::keybd_event({vk}, 0, 0, [UIntPtr]::Zero)");
-    }
-    for &vk in vks.iter().rev() {
+        let flags = if is_extended_vk(vk) { "0x0001" } else { "0" };
         let _ = writeln!(
             script,
-            "[AxpKey]::keybd_event({vk}, 0, 0x0002, [UIntPtr]::Zero)"
+            "[AxpKey]::keybd_event({vk}, 0, {flags}, [UIntPtr]::Zero)"
+        );
+    }
+    for &vk in vks.iter().rev() {
+        let flags = if is_extended_vk(vk) {
+            "0x0003"
+        } else {
+            "0x0002"
+        };
+        let _ = writeln!(
+            script,
+            "[AxpKey]::keybd_event({vk}, 0, {flags}, [UIntPtr]::Zero)"
         );
     }
     Ok(script)
+}
+
+const fn is_extended_vk(vk: u8) -> bool {
+    matches!(
+        vk,
+        0x21..=0x28 | 0x2D | 0x2E | 0x5B..=0x5D
+    )
 }
 
 /// Builds a PowerShell script that moves the cursor to `(x, y)` and scrolls the mouse wheel via `user32.dll`.
@@ -579,7 +609,12 @@ pub fn build_mouse_up_current_ps(button: ClickButton) -> String {
 /// Builds a PowerShell script to press or release a key via `keybd_event`.
 pub fn build_key_ps(key: &str, down: bool) -> CuResult<String> {
     let vk = map_windows_vk(key)?;
-    let flags = if down { "0" } else { "0x0002" };
+    let flags = match (down, is_extended_vk(vk)) {
+        (true, true) => "0x0001",
+        (true, false) => "0",
+        (false, true) => "0x0003",
+        (false, false) => "0x0002",
+    };
     Ok(format!(
         "{USER32_KEY_PREAMBLE}[AxpKey]::keybd_event({vk}, 0, {flags}, [UIntPtr]::Zero)\n"
     ))
@@ -954,19 +989,35 @@ mod tests {
                 .contains("SendWait('{PGDN}')")
         );
 
-        // Meta/Win/OS and ContextMenu fall back to keybd_event via VK codes
+        // Meta/Win/OS and ContextMenu fall back to keybd_event via VK codes (with extended-key flags)
         let meta_r = build_hotkey_ps(&["Meta".into(), "r".into()]).unwrap();
-        assert!(meta_r.contains("keybd_event(91, 0, 0"));
+        assert!(meta_r.contains("keybd_event(91, 0, 0x0001"));
         assert!(meta_r.contains("keybd_event(82, 0, 0"));
-        assert!(meta_r.contains("keybd_event(91, 0, 0x0002"));
+        assert!(meta_r.contains("keybd_event(91, 0, 0x0003"));
 
         let ctx = build_hotkey_ps(&["ContextMenu".into()]).unwrap();
-        assert!(ctx.contains("keybd_event(93, 0, 0"));
-        assert!(ctx.contains("keybd_event(93, 0, 0x0002"));
+        assert!(ctx.contains("keybd_event(93, 0, 0x0001"));
+        assert!(ctx.contains("keybd_event(93, 0, 0x0003"));
 
         assert!(validate_hotkey_keys(&["Meta".into()]).is_err());
         assert!(validate_hotkey_keys(&["OS".into()]).is_err());
         assert!(validate_hotkey_keys(&["primary".into()]).is_err());
         assert!(validate_hotkey_keys(&["ContextMenu".into()]).is_ok());
+
+        // Uppercase single ASCII letter in SendKeys is lowercased so Shift is not added
+        assert!(
+            build_hotkey_ps(&["ctrl".into(), "C".into()])
+                .unwrap()
+                .contains("SendWait('^c')")
+        );
+
+        // Mixed hotkey combining keybd_event-only key with key unsupported by VK mapping is rejected
+        assert!(validate_hotkey_keys(&["win".into(), "nonexistent_key".into()]).is_err());
+
+        // Extended keys use KEYEVENTF_EXTENDEDKEY (0x0001) on down and 0x0003 on up
+        let arrow_down = build_key_ps("ArrowUp", true).unwrap();
+        assert!(arrow_down.contains("keybd_event(38, 0, 0x0001"));
+        let arrow_up = build_key_ps("ArrowUp", false).unwrap();
+        assert!(arrow_up.contains("keybd_event(38, 0, 0x0003"));
     }
 }

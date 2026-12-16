@@ -81,7 +81,7 @@ pub fn normalize_x11_key(key: &str) -> CuResult<String> {
         "scrolllock" | "scroll_lock" => "Scroll_Lock",
         "print" | "printscreen" | "print_screen" | "prtsc" | "sysrq" => "Print",
         "pause" | "break" => "Pause",
-        "menu" | "contextmenu" | "context_menu" => "Menu",
+        "menu" | "contextmenu" | "context_menu" | "apps" => "Menu",
         "f1" => "F1",
         "f2" => "F2",
         "f3" => "F3",
@@ -95,17 +95,17 @@ pub fn normalize_x11_key(key: &str) -> CuResult<String> {
         "f11" => "F11",
         "f12" => "F12",
         "-" => "minus",
-        "=" => "equal",
+        "=" | "equals" => "equal",
         "+" => "plus",
         "[" => "bracketleft",
         "]" => "bracketright",
         "\\" => "backslash",
         ";" => "semicolon",
-        "'" => "apostrophe",
+        "'" | "quote" => "apostrophe",
         "," => "comma",
         "." => "period",
         "/" => "slash",
-        "`" => "grave",
+        "`" | "backquote" => "grave",
         _ => {
             if trimmed
                 .chars()
@@ -746,6 +746,10 @@ mod tests {
         assert_eq!(normalize_x11_key("pgup").unwrap(), "Prior");
         assert_eq!(normalize_x11_key("f5").unwrap(), "F5");
         assert_eq!(normalize_x11_key(" ").unwrap(), "space");
+        assert_eq!(normalize_x11_key("apps").unwrap(), "Menu");
+        assert_eq!(normalize_x11_key("equals").unwrap(), "equal");
+        assert_eq!(normalize_x11_key("quote").unwrap(), "apostrophe");
+        assert_eq!(normalize_x11_key("backquote").unwrap(), "grave");
         assert!(normalize_x11_key("").is_err());
         assert!(normalize_x11_key("bad key").is_err());
     }

@@ -62,16 +62,35 @@ pub async fn wait_for_frame_settle<B: ScreenCapture + ?Sized>(
     pre_frame: &RawFrame,
     opts: SettleOptions,
 ) -> CuResult<SettleOutcome> {
+    let bpp = match pre_frame.format {
+        crate::frame_delta::PixelFormat::Rgb8 => 3usize,
+        crate::frame_delta::PixelFormat::Rgba8 | crate::frame_delta::PixelFormat::Bgra8 => 4usize,
+    };
+    let expected_len = (pre_frame.width as usize)
+        .saturating_mul(pre_frame.height as usize)
+        .saturating_mul(bpp);
+    if pre_frame.width == 0 || pre_frame.height == 0 || pre_frame.bytes.len() < expected_len {
+        return Err(CuError::InvalidInput(format!(
+            "invalid pre_frame: {}x{} {:?} with {} bytes (expected at least {expected_len})",
+            pre_frame.width,
+            pre_frame.height,
+            pre_frame.format,
+            pre_frame.bytes.len()
+        )));
+    }
+
     let start = Instant::now();
     let pre_hash = hash_frame(&pre_frame.bytes);
-    let required_stable = opts.stable_polls.max(1);
+    let poll_interval_ms = opts.poll_interval_ms.max(10);
+    let initial_delay_ms = opts.initial_delay_ms.min(opts.max_wait_ms);
 
-    if opts.initial_delay_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(opts.initial_delay_ms)).await;
+    if initial_delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(initial_delay_ms)).await;
     }
 
     let mut polls: u32 = 0;
     let mut last_hash: Option<u64> = None;
+    let mut saw_change = false;
     let mut stable_count: u8 = 0;
     let mut latest_frame: Option<RawFrame>;
 
@@ -82,15 +101,19 @@ pub async fn wait_for_frame_settle<B: ScreenCapture + ?Sized>(
         polls += 1;
 
         let cur_hash = hash_frame(&cur.bytes);
-        let changed = cur_hash != pre_hash;
+        let changed_vs_pre = cur_hash != pre_hash;
 
-        if changed {
-            if last_hash == Some(cur_hash) {
+        if changed_vs_pre {
+            if !saw_change {
+                saw_change = true;
+                stable_count = 0;
+            } else if last_hash == Some(cur_hash) {
                 stable_count = stable_count.saturating_add(1);
             } else {
-                stable_count = 1;
+                stable_count = 0;
             }
-            if stable_count >= required_stable {
+
+            if saw_change && stable_count >= opts.stable_polls {
                 if cur.width != pre_frame.width
                     || cur.height != pre_frame.height
                     || cur.format != pre_frame.format
@@ -113,16 +136,18 @@ pub async fn wait_for_frame_settle<B: ScreenCapture + ?Sized>(
                     pre_frame.format,
                     opts.delta_config,
                 )?;
+                let changed = !diff.unchanged;
                 return Ok(SettleOutcome {
                     frame: cur,
                     diff,
                     settled: true,
-                    changed: true,
+                    changed,
                     elapsed_ms: start.elapsed().as_millis() as u64,
                     polls,
                 });
             }
         } else {
+            saw_change = false;
             stable_count = 0;
         }
 
@@ -132,7 +157,6 @@ pub async fn wait_for_frame_settle<B: ScreenCapture + ?Sized>(
         let elapsed = start.elapsed().as_millis() as u64;
         if elapsed >= opts.max_wait_ms {
             let frame = latest_frame.unwrap_or_else(|| pre_frame.clone());
-            let final_changed = hash_frame(&frame.bytes) != pre_hash;
             if frame.width != pre_frame.width
                 || frame.height != pre_frame.height
                 || frame.format != pre_frame.format
@@ -155,22 +179,21 @@ pub async fn wait_for_frame_settle<B: ScreenCapture + ?Sized>(
                 pre_frame.format,
                 opts.delta_config,
             )?;
+            let changed = !diff.unchanged;
             return Ok(SettleOutcome {
                 frame,
                 diff,
                 settled: false,
-                changed: final_changed,
+                changed,
                 elapsed_ms: elapsed,
                 polls,
             });
         }
 
-        if opts.poll_interval_ms > 0 {
-            let remaining = opts.max_wait_ms.saturating_sub(elapsed);
-            let sleep_ms = opts.poll_interval_ms.min(remaining);
-            if sleep_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-            }
+        let remaining = opts.max_wait_ms.saturating_sub(elapsed);
+        let sleep_ms = poll_interval_ms.min(remaining);
+        if sleep_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
         }
     }
 }
@@ -228,17 +251,57 @@ mod tests {
         };
         let opts = SettleOptions {
             initial_delay_ms: 0,
-            poll_interval_ms: 1,
+            poll_interval_ms: 0,
             max_wait_ms: 500,
-            stable_polls: 2,
+            stable_polls: 1,
             delta_config: FrameDeltaConfig::default(),
         };
         let outcome = wait_for_frame_settle(&backend, &pre, opts)
             .await
             .expect("settle");
         assert!(outcome.settled);
+        assert_eq!(outcome.changed, !outcome.diff.unchanged);
         assert!(outcome.changed);
         assert_eq!(outcome.polls, 2);
+    }
+
+    #[tokio::test]
+    async fn stable_polls_zero_returns_on_first_change() {
+        let pre = solid_frame(10);
+        let changed = solid_frame(200);
+        let backend = SequenceRawBackend {
+            frames: vec![changed],
+            idx: AtomicUsize::new(0),
+        };
+        let opts = SettleOptions {
+            initial_delay_ms: 0,
+            poll_interval_ms: 0,
+            max_wait_ms: 500,
+            stable_polls: 0,
+            delta_config: FrameDeltaConfig::default(),
+        };
+        let outcome = wait_for_frame_settle(&backend, &pre, opts)
+            .await
+            .expect("settle");
+        assert!(outcome.settled);
+        assert_eq!(outcome.changed, !outcome.diff.unchanged);
+        assert!(outcome.changed);
+        assert_eq!(outcome.polls, 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_pre_frame() {
+        let bad = RawFrame {
+            width: 8,
+            height: 8,
+            format: PixelFormat::Rgb8,
+            bytes: vec![0; 4],
+            display: None,
+        };
+        let err = wait_for_frame_settle(&NoRawBackend, &bad, SettleOptions::default())
+            .await
+            .expect_err("expected InvalidInput");
+        assert!(matches!(err, CuError::InvalidInput(_)));
     }
 
     #[tokio::test]
