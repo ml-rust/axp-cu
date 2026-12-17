@@ -61,37 +61,60 @@ where
         .with_state(state)
 }
 
+fn parse_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| matches!(b, b'@' | b'?' | b'#' | b'\\' | b'/' | b' ' | b'\t'))
+    {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((addr, after_bracket)) = rest.split_once(']') else {
+            return false;
+        };
+        if !addr.eq_ignore_ascii_case("::1") {
+            return false;
+        }
+        if after_bracket.is_empty() {
+            return true;
+        }
+        after_bracket
+            .strip_prefix(':')
+            .is_some_and(parse_valid_port)
+    } else if let Some((host, port)) = authority.split_once(':') {
+        (host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost"))
+            && parse_valid_port(port)
+    } else {
+        authority.eq_ignore_ascii_case("127.0.0.1") || authority.eq_ignore_ascii_case("localhost")
+    }
+}
+
 fn is_loopback_origin(origin: &str) -> bool {
-    let lower = origin.trim().to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("http://") {
+    let trimmed = origin.trim();
+    let rest = if let Some(r) = trimmed
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("http://"))
+        .and_then(|_| trimmed.get(7..))
+    {
         r
-    } else if let Some(r) = lower.strip_prefix("https://") {
+    } else if let Some(r) = trimmed
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+        .and_then(|_| trimmed.get(8..))
+    {
         r
     } else {
         return false;
     };
-    let host_port = rest.split('/').next().unwrap_or("");
-    if host_port.contains('@') {
-        return false;
-    }
-    if host_port.starts_with('[') {
-        host_port == "[::1]" || host_port.starts_with("[::1]:")
-    } else {
-        let host = host_port.split(':').next().unwrap_or("");
-        host == "127.0.0.1" || host == "localhost"
-    }
-}
-
-fn origin_matches_host(origin: &str, host: &str) -> bool {
-    let lower_origin = origin.trim().to_ascii_lowercase();
-    let rest = lower_origin
-        .strip_prefix("http://")
-        .or_else(|| lower_origin.strip_prefix("https://"))
-        .unwrap_or("");
-    let origin_host_port = rest.split('/').next().unwrap_or("");
-    !origin_host_port.is_empty()
-        && !origin_host_port.contains('@')
-        && origin_host_port == host.trim().to_ascii_lowercase()
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    is_loopback_authority(authority)
 }
 
 pub(crate) fn validate_origin(
@@ -113,32 +136,133 @@ pub(crate) fn validate_origin(
     if is_loopback_origin(trimmed) {
         return Ok(());
     }
-    if let Some(host_val) = headers.get(header::HOST)
-        && let Ok(host) = host_val.to_str()
-        && origin_matches_host(trimmed, host)
-    {
-        return Ok(());
-    }
     if allowed_origins
         .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(trimmed))
+        .any(|allowed| allowed.trim().eq_ignore_ascii_case(trimmed))
     {
         return Ok(());
     }
     Err(StatusCode::FORBIDDEN)
 }
 
+fn extract_host_without_port(raw_host: &str) -> Option<&str> {
+    if raw_host.is_empty()
+        || !raw_host.is_ascii()
+        || raw_host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return None;
+    }
+    if let Some(rest) = raw_host.strip_prefix('[') {
+        let (addr, after_bracket) = rest.split_once(']')?;
+        if addr.is_empty() {
+            return None;
+        }
+        if !after_bracket.is_empty()
+            && !after_bracket
+                .strip_prefix(':')
+                .is_some_and(parse_valid_port)
+        {
+            return None;
+        }
+        Some(addr)
+    } else if let Some((host, port)) = raw_host.split_once(':') {
+        if host.is_empty() || !parse_valid_port(port) {
+            return None;
+        }
+        Some(host)
+    } else {
+        Some(raw_host)
+    }
+}
+
+pub(crate) fn validate_host_header(
+    headers: &HeaderMap,
+    allowed_hosts: &[String],
+) -> Result<(), StatusCode> {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host_val) = hosts.next() else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if hosts.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let raw = host_val.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let trimmed = raw.trim();
+    let host_only = extract_host_without_port(trimmed).ok_or(StatusCode::BAD_REQUEST)?;
+    if host_only.eq_ignore_ascii_case("localhost")
+        || host_only == "127.0.0.1"
+        || host_only.eq_ignore_ascii_case("::1")
+    {
+        return Ok(());
+    }
+    if allowed_hosts.iter().any(|allowed| {
+        let a = allowed.trim();
+        a.eq_ignore_ascii_case(trimmed) || a.eq_ignore_ascii_case(host_only)
+    }) {
+        return Ok(());
+    }
+    Err(StatusCode::FORBIDDEN)
+}
+
+pub(crate) async fn host_guard_middleware(
+    State(allowed_hosts): State<Arc<Vec<String>>>,
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Err(status) = validate_host_header(req.headers(), &allowed_hosts) {
+        return (status, "disallowed Host header").into_response();
+    }
+    next.run(req).await
+}
+
+fn percent_decode_ascii_lower(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_ascii_lowercase()
+}
+
+pub(crate) fn query_has_forbidden_token(raw_query: &str) -> bool {
+    raw_query.split('&').any(|kv| {
+        let key = kv.split('=').next().unwrap_or("");
+        let decoded = percent_decode_ascii_lower(key);
+        decoded == "cap_token" || decoded == "token"
+    })
+}
+
 pub(crate) fn extract_bearer_and_session(headers: &HeaderMap) -> Option<(String, String)> {
-    let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let mut auth_iter = headers.get_all(header::AUTHORIZATION).iter();
+    let auth = auth_iter.next()?.to_str().ok()?;
+    if auth_iter.next().is_some() {
+        return None;
+    }
     if auth.len() < 7 || !auth[..7].eq_ignore_ascii_case("bearer ") {
         return None;
     }
     let token = auth[7..].trim();
-    if token.is_empty() {
+    if token.is_empty() || token.bytes().any(|b| b.is_ascii_whitespace()) {
         return None;
     }
-    let sid = headers.get("x-axp-session-id")?.to_str().ok()?.trim();
-    if sid.is_empty() {
+    let mut sid_iter = headers.get_all("x-axp-session-id").iter();
+    let sid = sid_iter.next()?.to_str().ok()?.trim();
+    if sid_iter.next().is_some() || sid.is_empty() || sid.bytes().any(|b| b.is_ascii_whitespace()) {
         return None;
     }
     Some((sid.to_string(), token.to_string()))
@@ -165,13 +289,7 @@ pub async fn ws_session_handler<B>(
 where
     B: ScreenCapture + A11yReader + InputInjector + Send + Sync + 'static,
 {
-    if let Some(q) = raw_query.as_deref()
-        && q.split('&').any(|kv| {
-            let key = kv.split('=').next().unwrap_or("");
-            let norm = key.to_ascii_lowercase().replace("%5f", "_");
-            norm == "cap_token" || norm == "token"
-        })
-    {
+    if raw_query.as_deref().is_some_and(query_has_forbidden_token) {
         return (
             StatusCode::UNAUTHORIZED,
             "cap_token query parameter is forbidden",
@@ -619,6 +737,72 @@ mod tests {
         h.insert(header::ORIGIN, "https://app.example".parse().unwrap());
         h.append(header::ORIGIN, "https://evil.example".parse().unwrap());
         assert_eq!(validate_origin(&h, &allowed), Err(StatusCode::FORBIDDEN));
+
+        // Non-loopback Origin matching Host is still rejected unless explicitly in allowed_origins.
+        let mut h2 = HeaderMap::new();
+        h2.insert(header::HOST, "app.internal:7878".parse().unwrap());
+        h2.insert(header::ORIGIN, "http://app.internal:7878".parse().unwrap());
+        assert_eq!(validate_origin(&h2, &[]), Err(StatusCode::FORBIDDEN));
+
+        // Malformed loopback origins are rejected.
+        for bad in [
+            "http://[::1]:bad",
+            "http://localhost:80#evil",
+            "http://localhost:80?x=1",
+            "http://localhost:99999",
+            "http://user@127.0.0.1:3000",
+        ] {
+            let mut hb = HeaderMap::new();
+            hb.insert(header::ORIGIN, bad.parse().unwrap());
+            assert_eq!(
+                validate_origin(&hb, &[]),
+                Err(StatusCode::FORBIDDEN),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_header_and_auth_header_validation_hardening() {
+        let empty = HeaderMap::new();
+        assert_eq!(
+            validate_host_header(&empty, &[]),
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "127.0.0.1:7878".parse().unwrap());
+        assert_eq!(validate_host_header(&h, &[]), Ok(()));
+
+        h.insert(header::HOST, "[::1]:7878".parse().unwrap());
+        assert_eq!(validate_host_header(&h, &[]), Ok(()));
+
+        h.insert(header::HOST, "evil.example:7878".parse().unwrap());
+        assert_eq!(validate_host_header(&h, &[]), Err(StatusCode::FORBIDDEN));
+        assert_eq!(
+            validate_host_header(&h, &["evil.example".to_string()]),
+            Ok(())
+        );
+
+        h.append(header::HOST, "localhost:7878".parse().unwrap());
+        assert_eq!(validate_host_header(&h, &[]), Err(StatusCode::BAD_REQUEST));
+
+        // Duplicate Authorization or whitespace inside token is rejected.
+        let mut ah = HeaderMap::new();
+        ah.insert(
+            header::AUTHORIZATION,
+            "Bearer tok with space".parse().unwrap(),
+        );
+        ah.insert("x-axp-session-id", "sess-1".parse().unwrap());
+        assert!(extract_bearer_and_session(&ah).is_none());
+
+        ah.insert(header::AUTHORIZATION, "Bearer validtok".parse().unwrap());
+        ah.append(header::AUTHORIZATION, "Bearer secondtok".parse().unwrap());
+        assert!(extract_bearer_and_session(&ah).is_none());
+
+        assert!(query_has_forbidden_token("%74oken=abc"));
+        assert!(query_has_forbidden_token("foo=1&cap%5ftoken=abc"));
+        assert!(!query_has_forbidden_token("foo=bar"));
     }
 
     #[tokio::test]

@@ -237,12 +237,9 @@ async fn channel_desktop_handler<B>(
 where
     B: ScreenCapture + A11yReader + InputInjector + Send + Sync + 'static,
 {
-    if let Some(q) = raw_query.as_deref()
-        && q.split('&').any(|kv| {
-            let key = kv.split('=').next().unwrap_or("");
-            let norm = key.to_ascii_lowercase().replace("%5f", "_");
-            norm == "cap_token" || norm == "token"
-        })
+    if raw_query
+        .as_deref()
+        .is_some_and(crate::ws::query_has_forbidden_token)
     {
         return (
             StatusCode::UNAUTHORIZED,
