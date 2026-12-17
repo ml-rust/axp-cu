@@ -36,6 +36,13 @@ pub enum CandidateAction {
     Hotkey { keys: Vec<String> },
     /// Scroll at `(x, y)` by `(dx, dy)`.
     Scroll { x: f32, y: f32, dx: i32, dy: i32 },
+    /// Pointer drag from `(from_x, from_y)` to `(to_x, to_y)`.
+    Drag {
+        from_x: f32,
+        from_y: f32,
+        to_x: f32,
+        to_y: f32,
+    },
     /// Structured semantic capability invocation.
     Semantic {
         capability: String,

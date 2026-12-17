@@ -561,6 +561,18 @@ fn candidate_center_and_width(cand: &ActionCandidate) -> Option<(f32, f32, f32)>
         {
             Some((x, y, 0.0))
         }
+        CandidateAction::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } if from_x.is_finite() && from_y.is_finite() && to_x.is_finite() && to_y.is_finite() => {
+            Some((
+                from_x + (to_x - from_x) * 0.5,
+                from_y + (to_y - from_y) * 0.5,
+                (to_x - from_x).abs(),
+            ))
+        }
         _ => None,
     }
 }

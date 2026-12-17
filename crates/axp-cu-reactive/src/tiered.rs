@@ -253,7 +253,10 @@ impl TieredController {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.check_and_record(&candidate, frame_w, frame_h, obs_hash)
             };
-            if let RepeatVerdict::Blocked { reason, .. } = verdict {
+            if let RepeatVerdict::Blocked { reason, .. }
+            | RepeatVerdict::Oscillating { reason, .. }
+            | RepeatVerdict::RateLimited { reason, .. } = verdict
+            {
                 return Ok(TieredOutcome::Escalate {
                     reason: EscalationReason::RepeatLoopDetected(reason),
                     last_decision: Some(decision),
@@ -615,6 +618,7 @@ mod tests {
                 max_unchanged_streak: 2,
                 max_changing_streak: 10,
                 spatial_radius_norm: 0.008,
+                ..RepeatGuardConfig::default()
             });
 
         let frame = RawFrame {
@@ -642,6 +646,69 @@ mod tests {
                 assert!(msg.contains("repeat guard"));
             }
             other => panic!("expected RepeatLoopDetected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repeat_guard_escalates_on_oscillating_and_rate_limited() {
+        let controller = TieredController::new(TieredConfig::default())
+            .with_tier0(Arc::new(LabelMatchPolicy::new()))
+            .with_repeat_guard(RepeatGuardConfig {
+                max_unchanged_streak: 10,
+                max_changing_streak: 10,
+                oscillation_window: 8,
+                ..RepeatGuardConfig::default()
+            });
+
+        let frame_a = RawFrame {
+            width: 100,
+            height: 100,
+            format: PixelFormat::Rgb8,
+            bytes: vec![1; 100 * 100 * 3],
+            display: None,
+        };
+        let frame_b = RawFrame {
+            width: 100,
+            height: 100,
+            format: PixelFormat::Rgb8,
+            bytes: vec![2; 100 * 100 * 3],
+            display: None,
+        };
+        let candidates = vec![sample_candidate("a11y:1", "Submit")];
+
+        for frame in [&frame_a, &frame_b, &frame_a] {
+            let state = PolicyState::new("Submit").with_frame(frame);
+            let outcome = block_on(controller.step(&state, &candidates)).expect("step");
+            assert!(matches!(outcome, TieredOutcome::Act { .. }));
+        }
+
+        let state_b = PolicyState::new("Submit").with_frame(&frame_b);
+        match block_on(controller.step(&state_b, &candidates)).expect("step") {
+            TieredOutcome::Escalate {
+                reason: EscalationReason::RepeatLoopDetected(msg),
+                ..
+            } => assert!(msg.contains("oscillation"), "got: {msg}"),
+            other => panic!("expected RepeatLoopDetected(oscillation), got {other:?}"),
+        }
+
+        let rate_controller = TieredController::new(TieredConfig::default())
+            .with_tier0(Arc::new(LabelMatchPolicy::new()))
+            .with_repeat_guard(RepeatGuardConfig {
+                max_actions_per_window: Some((1, 60_000)),
+                oscillation_window: 0,
+                ..RepeatGuardConfig::default()
+            });
+        let state_a = PolicyState::new("Submit").with_frame(&frame_a);
+        assert!(matches!(
+            block_on(rate_controller.step(&state_a, &candidates)).expect("step"),
+            TieredOutcome::Act { .. }
+        ));
+        match block_on(rate_controller.step(&state_a, &candidates)).expect("step") {
+            TieredOutcome::Escalate {
+                reason: EscalationReason::RepeatLoopDetected(msg),
+                ..
+            } => assert!(msg.contains("exceeded limit"), "got: {msg}"),
+            other => panic!("expected RepeatLoopDetected(rate limit), got {other:?}"),
         }
     }
 }
