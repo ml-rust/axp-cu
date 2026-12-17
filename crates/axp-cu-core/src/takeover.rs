@@ -119,7 +119,10 @@ struct ExpectedCursor {
 #[derive(Debug, Default)]
 struct TakeoverState {
     paused: bool,
+    suspended: bool,
     in_flight_motions: usize,
+    in_flight_synthetic_escapes: usize,
+    escape_suppressed_until: Option<Instant>,
     expected_cursor: Option<ExpectedCursor>,
     grace_until: Option<Instant>,
     last_escape_pressed: bool,
@@ -251,6 +254,9 @@ impl UserTakeoverMonitor {
             guard.expected_cursor = Some(ExpectedCursor { x, y, coord_space });
             guard.grace_until =
                 Some(Instant::now() + Duration::from_millis(self.config.agent_grace_ms));
+        } else {
+            guard.expected_cursor = None;
+            guard.grace_until = None;
         }
     }
 
@@ -268,7 +274,91 @@ impl UserTakeoverMonitor {
             guard.expected_cursor = Some(ExpectedCursor { x, y, coord_space });
             guard.grace_until =
                 Some(Instant::now() + Duration::from_millis(self.config.agent_grace_ms));
+        } else {
+            guard.expected_cursor = None;
+            guard.grace_until = None;
         }
+    }
+
+    /// Suppresses Escape takeover detection for at least `duration` from now.
+    pub fn suppress_escape_for(&self, duration: Duration) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deadline = Instant::now() + duration;
+        guard.escape_suppressed_until = Some(
+            guard
+                .escape_suppressed_until
+                .map_or(deadline, |existing| existing.max(deadline)),
+        );
+        guard.last_escape_rise = None;
+    }
+
+    /// Marks the start of a synthetic Escape key sequence.
+    pub fn begin_synthetic_escape(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.in_flight_synthetic_escapes = guard.in_flight_synthetic_escapes.saturating_add(1);
+        guard.last_escape_rise = None;
+    }
+
+    /// Marks the end of a synthetic Escape key sequence and extends the
+    /// suppression window by `agent_grace_ms`.
+    pub fn end_synthetic_escape(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.in_flight_synthetic_escapes = guard.in_flight_synthetic_escapes.saturating_sub(1);
+        let deadline = Instant::now() + Duration::from_millis(self.config.agent_grace_ms);
+        guard.escape_suppressed_until = Some(
+            guard
+                .escape_suppressed_until
+                .map_or(deadline, |existing| existing.max(deadline)),
+        );
+        guard.last_escape_rise = None;
+    }
+
+    /// Clears expected cursor and accumulated physical move state without
+    /// modifying `paused`, `suspended`, `generation_id`, or `event_tx`.
+    pub fn clear_expected_cursor(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.expected_cursor = None;
+        guard.grace_until = None;
+        guard.accumulated_dx = 0.0;
+        guard.accumulated_dy = 0.0;
+        guard.last_phys_move = None;
+    }
+
+    /// Suspends or resumes takeover detection without altering `paused` or
+    /// `last_escape_pressed`.
+    pub fn set_suspended(&self, suspended: bool) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.suspended = suspended;
+        guard.expected_cursor = None;
+        guard.grace_until = None;
+        guard.accumulated_dx = 0.0;
+        guard.accumulated_dy = 0.0;
+        guard.last_phys_move = None;
+        guard.last_escape_rise = None;
+    }
+
+    /// Returns `true` if takeover detection is currently suspended.
+    #[must_use]
+    pub fn is_suspended(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .suspended
     }
 
     /// Feeds the current Escape key state into the rising-edge (`false -> true`)
@@ -380,7 +470,18 @@ fn record_escape_locked(
 ) -> Option<TakeoverEvent> {
     let rising_edge = pressed && !state.last_escape_pressed;
     state.last_escape_pressed = pressed;
-    if !rising_edge || state.paused {
+    if state.paused || state.suspended {
+        return None;
+    }
+    let suppressed = state.in_flight_synthetic_escapes > 0
+        || state
+            .escape_suppressed_until
+            .is_some_and(|deadline| Instant::now() < deadline);
+    if suppressed {
+        state.last_escape_rise = None;
+        return None;
+    }
+    if !rising_edge {
         return None;
     }
 
@@ -403,7 +504,7 @@ fn record_physical_event_locked(
     config: TakeoverConfig,
     ev: PhysicalInputEvent,
 ) -> Option<TakeoverEvent> {
-    if state.paused {
+    if state.paused || state.suspended {
         return None;
     }
 
@@ -518,6 +619,7 @@ async fn run_takeover_loop<B: ScreenCapture + ?Sized + 'static>(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !guard.paused
+                && !guard.suspended
                 && guard.in_flight_motions == 0
                 && let Some(expected) = guard.expected_cursor
                 && expected.coord_space == cs.coord_space
@@ -849,5 +951,147 @@ mod tests {
         assert!(!called.load(Ordering::SeqCst));
         drop(sub);
         assert!(called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn suppress_escape_for_blocks_double_escape_during_window() {
+        let backend = Arc::new(MockInputBackend::new(None, false));
+        let monitor = UserTakeoverMonitor::start(
+            backend,
+            TakeoverConfig {
+                poll_interval_ms: 5,
+                double_escape_window_ms: 500,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        monitor.suppress_escape_for(Duration::from_millis(80));
+        monitor.record_escape_state(true);
+        monitor.record_escape_state(false);
+        monitor.record_escape_state(true);
+        monitor.record_escape_state(false);
+        assert!(!monitor.is_paused());
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        monitor.record_escape_state(true);
+        monitor.record_escape_state(false);
+        monitor.record_escape_state(true);
+        assert!(monitor.is_paused());
+        monitor.stop();
+    }
+
+    #[tokio::test]
+    async fn synthetic_escape_bracket_suppresses_and_extends_grace() {
+        let backend = Arc::new(MockInputBackend::new(None, false));
+        let monitor = UserTakeoverMonitor::start(
+            backend,
+            TakeoverConfig {
+                poll_interval_ms: 5,
+                agent_grace_ms: 60,
+                double_escape_window_ms: 500,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        monitor.begin_synthetic_escape();
+        monitor.record_escape_state(true);
+        monitor.record_escape_state(false);
+        monitor.record_escape_state(true);
+        monitor.record_escape_state(false);
+        assert!(!monitor.is_paused());
+
+        monitor.end_synthetic_escape();
+        // Still within agent_grace_ms tail.
+        monitor.record_escape_state(true);
+        monitor.record_escape_state(false);
+        monitor.record_escape_state(true);
+        monitor.record_escape_state(false);
+        assert!(!monitor.is_paused());
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        monitor.record_escape_state(true);
+        monitor.record_escape_state(false);
+        monitor.record_escape_state(true);
+        assert!(monitor.is_paused());
+        monitor.stop();
+    }
+
+    #[tokio::test]
+    async fn set_suspended_ignores_events_and_preserves_held_escape_state() {
+        let backend = Arc::new(MockInputBackend::new(
+            Some(crate::types::CursorState {
+                x: 100,
+                y: 100,
+                coord_space: InputCoordSpace::LogicalPoints,
+                shape: None,
+            }),
+            false,
+        ));
+        let monitor = UserTakeoverMonitor::start(
+            Arc::clone(&backend),
+            TakeoverConfig {
+                poll_interval_ms: 5,
+                drift_threshold_px: 10.0,
+                agent_grace_ms: 0,
+                double_escape_window_ms: 500,
+            },
+        )
+        .unwrap();
+
+        monitor.notify_agent_cursor(100.0, 100.0, InputCoordSpace::LogicalPoints);
+        monitor.set_suspended(true);
+        assert!(monitor.is_suspended());
+
+        // Cursor drift and physical events are ignored while suspended.
+        backend.set_cursor(Some(crate::types::CursorState {
+            x: 500,
+            y: 500,
+            coord_space: InputCoordSpace::PhysicalPixels,
+            shape: None,
+        }));
+        assert!(
+            monitor
+                .record_physical_event(PhysicalInputEvent::Key {
+                    keycode: 30,
+                    pressed: true,
+                    is_escape: false,
+                })
+                .is_none()
+        );
+        // Escape held down while suspended.
+        monitor.record_escape_state(true);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!monitor.is_paused());
+
+        // Resuming while Escape is still held must not fabricate a rising edge.
+        monitor.set_suspended(false);
+        assert!(!monitor.is_suspended());
+        monitor.record_escape_state(true);
+        monitor.record_escape_state(false);
+        // Only one rising edge after release should not trigger DoubleEscape.
+        monitor.record_escape_state(true);
+        assert!(!monitor.is_paused());
+        monitor.stop();
+    }
+
+    #[tokio::test]
+    async fn clear_expected_cursor_preserves_paused_and_end_motion_handles_non_finite() {
+        let backend = Arc::new(MockInputBackend::new(None, false));
+        let monitor = UserTakeoverMonitor::start(backend, TakeoverConfig::default()).unwrap();
+
+        monitor.trigger_manual();
+        assert!(monitor.is_paused());
+        monitor.clear_expected_cursor();
+        assert!(monitor.is_paused());
+        monitor.reset();
+
+        monitor.begin_agent_motion();
+        monitor.end_agent_motion(10.0, 20.0, InputCoordSpace::LogicalPoints);
+        monitor.begin_agent_motion();
+        monitor.end_agent_motion(f64::NAN, 30.0, InputCoordSpace::PhysicalPixels);
+        assert!(!monitor.is_paused());
+        monitor.stop();
     }
 }

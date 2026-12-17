@@ -760,6 +760,57 @@ impl LumaGrid {
             height: y1.saturating_sub(y),
         })
     }
+
+    /// Computes a quantized 64-bit structural hash of the luma grid, excluding top/bottom
+    /// chrome bands (`exclude_top_pct`, `exclude_bottom_pct` in `0.0..=1.0`) and pooling
+    /// 4x4 cell blocks by median before quantizing by `quant_step` (clamped to `>= 1`).
+    ///
+    /// Sensitivity bound: an edit smaller than >50% of a 4x4 block (<9 of 16 samples,
+    /// roughly <30x27px on 1920x1080) does not shift that block's median; real UI edits
+    /// (dialogs, typed words, scrolled content, highlighted panels) modify >=9 samples in
+    /// one or more 4x4 blocks and immediately change the hash.
+    #[must_use]
+    pub fn structural_hash(
+        &self,
+        exclude_top_pct: f32,
+        exclude_bottom_pct: f32,
+        quant_step: u8,
+    ) -> u64 {
+        let top = if exclude_top_pct.is_finite() {
+            exclude_top_pct.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bottom = if exclude_bottom_pct.is_finite() {
+            exclude_bottom_pct.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let row_start = ((LUMA_GRID_HEIGHT as f32) * top).ceil() as usize;
+        let row_end =
+            LUMA_GRID_HEIGHT.saturating_sub(((LUMA_GRID_HEIGHT as f32) * bottom).ceil() as usize);
+        let blk_y_start = row_start.div_ceil(4);
+        let blk_y_end = row_end / 4;
+        let step = u16::from(quant_step.max(1));
+
+        let mut hash = FNV1A_OFFSET_BASIS;
+        for blk_y in blk_y_start..blk_y_end {
+            let y0 = blk_y * 4;
+            for blk_x in 0..(LUMA_GRID_WIDTH / 4) {
+                let x0 = blk_x * 4;
+                let mut buf = [0u8; 16];
+                for dy in 0..4 {
+                    let row = (y0 + dy) * LUMA_GRID_WIDTH + x0;
+                    buf[dy * 4..dy * 4 + 4].copy_from_slice(&self.data[row..row + 4]);
+                }
+                buf.sort_unstable();
+                let q = ((u16::from(buf[8]) + step / 2) / step) as u8;
+                hash ^= u64::from(q);
+                hash = hash.wrapping_mul(HASH_MIX_MUL);
+            }
+        }
+        hash
+    }
 }
 
 #[cfg(test)]
@@ -1321,5 +1372,85 @@ mod tests {
         let b = LumaGrid::from_raw(&b_buf, 256, 160, PixelFormat::Rgb8).expect("b");
         assert_eq!(a.max_abs_diff(&a), 0);
         assert_eq!(a.max_abs_diff(&b), 20);
+    }
+
+    #[test]
+    fn structural_hash_ignores_top_and_bottom_chrome_bands() {
+        let a_buf = make_frame(256, 160, PixelFormat::Rgb8, 128);
+        let mut b_buf = a_buf.clone();
+        // Mutate top 6% (rows 0..10) and bottom 6% (rows 150..160).
+        for y in (0..10).chain(150..160) {
+            for x in 0..256 {
+                set_pixel(&mut b_buf, 256, PixelFormat::Rgb8, x, y, [255, 0, 0]);
+            }
+        }
+        let a = LumaGrid::from_raw(&a_buf, 256, 160, PixelFormat::Rgb8).expect("a");
+        let b = LumaGrid::from_raw(&b_buf, 256, 160, PixelFormat::Rgb8).expect("b");
+        assert_eq!(
+            a.structural_hash(0.06, 0.06, 16),
+            b.structural_hash(0.06, 0.06, 16)
+        );
+    }
+
+    #[test]
+    fn structural_hash_ignores_one_pixel_caret_blink() {
+        let a_buf = make_frame(256, 160, PixelFormat::Rgb8, 240);
+        let mut b_buf = a_buf.clone();
+        // 1-pixel wide, 3-pixel tall caret in the center.
+        for y in 80..83 {
+            set_pixel(&mut b_buf, 256, PixelFormat::Rgb8, 128, y, [0, 0, 0]);
+        }
+        let a = LumaGrid::from_raw(&a_buf, 256, 160, PixelFormat::Rgb8).expect("a");
+        let b = LumaGrid::from_raw(&b_buf, 256, 160, PixelFormat::Rgb8).expect("b");
+        assert_eq!(
+            a.structural_hash(0.06, 0.06, 16),
+            b.structural_hash(0.06, 0.06, 16)
+        );
+    }
+
+    #[test]
+    fn structural_hash_ignores_plus_minus_two_luma_jitter_around_128_and_240() {
+        for base in [128u8, 240u8] {
+            let a_buf = make_frame(256, 160, PixelFormat::Rgb8, base);
+            let b_buf = make_frame(256, 160, PixelFormat::Rgb8, base - 2);
+            let c_buf = make_frame(256, 160, PixelFormat::Rgb8, base + 2);
+            let a = LumaGrid::from_raw(&a_buf, 256, 160, PixelFormat::Rgb8).expect("a");
+            let b = LumaGrid::from_raw(&b_buf, 256, 160, PixelFormat::Rgb8).expect("b");
+            let c = LumaGrid::from_raw(&c_buf, 256, 160, PixelFormat::Rgb8).expect("c");
+            assert_eq!(
+                a.structural_hash(0.06, 0.06, 16),
+                b.structural_hash(0.06, 0.06, 16)
+            );
+            assert_eq!(
+                a.structural_hash(0.06, 0.06, 16),
+                c.structural_hash(0.06, 0.06, 16)
+            );
+        }
+    }
+
+    #[test]
+    fn structural_hash_detects_real_32x32_ui_edit() {
+        let a_buf = make_frame(256, 160, PixelFormat::Rgb8, 240);
+        let mut b_buf = a_buf.clone();
+        for y in 64..96 {
+            for x in 64..96 {
+                set_pixel(&mut b_buf, 256, PixelFormat::Rgb8, x, y, [32, 32, 32]);
+            }
+        }
+        let a = LumaGrid::from_raw(&a_buf, 256, 160, PixelFormat::Rgb8).expect("a");
+        let b = LumaGrid::from_raw(&b_buf, 256, 160, PixelFormat::Rgb8).expect("b");
+        assert_ne!(
+            a.structural_hash(0.06, 0.06, 16),
+            b.structural_hash(0.06, 0.06, 16)
+        );
+    }
+
+    #[test]
+    fn structural_hash_handles_edge_inputs_without_panic() {
+        let buf = make_frame(256, 160, PixelFormat::Rgb8, 100);
+        let grid = LumaGrid::from_raw(&buf, 256, 160, PixelFormat::Rgb8).expect("grid");
+        let _ = grid.structural_hash(0.0, 0.0, 0);
+        let _ = grid.structural_hash(1.0, 1.0, 0);
+        let _ = grid.structural_hash(f32::NAN, -1.0, 16);
     }
 }
