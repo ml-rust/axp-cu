@@ -135,11 +135,7 @@ impl<B: A11yReader + Send + Sync + 'static> StateProvider for DesktopA11yProvide
         LISTED_URIS
             .iter()
             .filter(|uri| prefix.is_none_or(|p| uri.starts_with(p)))
-            .map(|uri| StateSummary {
-                uri: (*uri).to_string(),
-                content_type: "application/json".to_string(),
-                revision,
-            })
+            .map(|uri| StateSummary::new(*uri, "application/json", revision))
             .collect()
     }
 
@@ -149,15 +145,15 @@ impl<B: A11yReader + Send + Sync + 'static> StateProvider for DesktopA11yProvide
         }
         if uri == MONITORS_URI {
             let Some(backend) = self.monitors_backend.as_ref().map(Arc::clone) else {
-                return Some(StateEntry {
-                    uri: uri.to_string(),
-                    content_type: "application/json".to_string(),
-                    revision: 0,
-                    value: json!({
+                return Some(StateEntry::new(
+                    uri,
+                    "application/json",
+                    0,
+                    json!({
                         "error": "monitors backend not configured",
                         "monitors": []
                     }),
-                });
+                ));
             };
             let fut = async move { backend.list_monitors().await };
             let res = match tokio::runtime::Handle::try_current() {
@@ -193,12 +189,7 @@ impl<B: A11yReader + Send + Sync + 'static> StateProvider for DesktopA11yProvide
                 Ok(monitors) => json!({ "monitors": monitors }),
                 Err(err) => json!({ "error": err.to_string(), "monitors": [] }),
             };
-            return Some(StateEntry {
-                uri: uri.to_string(),
-                content_type: "application/json".to_string(),
-                revision: 0,
-                value,
-            });
+            return Some(StateEntry::new(uri, "application/json", 0, value));
         }
 
         let route = parse_a11y_uri(uri)?;
@@ -240,12 +231,12 @@ impl<B: A11yReader + Send + Sync + 'static> StateProvider for DesktopA11yProvide
         let curr = match fetched {
             Ok(curr) => curr,
             Err(err) => {
-                return Some(StateEntry {
-                    uri: uri.to_string(),
-                    content_type: "application/json".to_string(),
-                    revision: self.cache.latest_seq(),
-                    value: json!({ "error": err.to_string(), "nodes": [] }),
-                });
+                return Some(StateEntry::new(
+                    uri,
+                    "application/json",
+                    self.cache.latest_seq(),
+                    json!({ "error": err.to_string(), "nodes": [] }),
+                ));
             }
         };
 
@@ -291,12 +282,7 @@ impl<B: A11yReader + Send + Sync + 'static> StateProvider for DesktopA11yProvide
         }
         .unwrap_or_else(|e| json!({ "error": e.to_string(), "nodes": [] }));
 
-        Some(StateEntry {
-            uri: uri.to_string(),
-            content_type: "application/json".to_string(),
-            revision: curr.seq,
-            value,
-        })
+        Some(StateEntry::new(uri, "application/json", curr.seq, value))
     }
 }
 
@@ -460,11 +446,7 @@ impl<B: A11yReader + ScreenCapture + Send + Sync + 'static> StateProvider
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .scene_seq;
-        vec![StateSummary {
-            uri: SCENE_URI.to_string(),
-            content_type: "application/json".to_string(),
-            revision,
-        }]
+        vec![StateSummary::new(SCENE_URI, "application/json", revision)]
     }
 
     fn read(&self, uri: &str) -> Option<StateEntry> {
@@ -485,22 +467,22 @@ impl<B: A11yReader + ScreenCapture + Send + Sync + 'static> StateProvider
                 && cur_a == cached_a
             {
                 if since == Some(cached.scene_seq) {
-                    return Some(StateEntry {
-                        uri: uri.to_string(),
-                        content_type: "application/json".to_string(),
-                        revision: cached.scene_seq,
-                        value: json!({
+                    return Some(StateEntry::new(
+                        uri,
+                        "application/json",
+                        cached.scene_seq,
+                        json!({
                             "seq": cached.scene_seq,
                             "unchanged": true,
                         }),
-                    });
+                    ));
                 }
-                return Some(StateEntry {
-                    uri: uri.to_string(),
-                    content_type: "application/json".to_string(),
-                    revision: cached.scene_seq,
-                    value: cached.cached_value.clone(),
-                });
+                return Some(StateEntry::new(
+                    uri,
+                    "application/json",
+                    cached.scene_seq,
+                    cached.cached_value.clone(),
+                ));
             }
         }
 
@@ -606,12 +588,7 @@ impl<B: A11yReader + ScreenCapture + Send + Sync + 'static> StateProvider
             cached_value: value.clone(),
         });
 
-        Some(StateEntry {
-            uri: uri.to_string(),
-            content_type: "application/json".to_string(),
-            revision: scene_seq,
-            value,
-        })
+        Some(StateEntry::new(uri, "application/json", scene_seq, value))
     }
 }
 

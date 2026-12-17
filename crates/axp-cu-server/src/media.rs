@@ -1015,13 +1015,23 @@ pub fn encode_jpeg_resized(png_bytes: &[u8], quality: u8, max_w: u32) -> Result<
 }
 
 /// Builds the binary media router exposing JPEG snapshot, delta, crop, history, and WebSocket stream endpoints.
+#[cfg(test)]
 pub fn media_router<B: ScreenCapture + Send + Sync + 'static>(cache: Arc<MediaCache<B>>) -> Router {
+    media_router_with_allowed_origins(cache, Arc::new(Vec::new()))
+}
+
+/// Builds the binary media router with an explicit WebSocket `Origin` allowlist for `/media/stream`.
+pub fn media_router_with_allowed_origins<B: ScreenCapture + Send + Sync + 'static>(
+    cache: Arc<MediaCache<B>>,
+    allowed_origins: Arc<Vec<String>>,
+) -> Router {
     Router::new()
         .route("/media/screen.jpg", get(screen_jpg_handler::<B>))
         .route("/media/delta", get(delta_handler::<B>))
         .route("/media/crop", get(crop_handler::<B>))
         .route("/media/history", get(history_handler::<B>))
         .route("/media/stream", get(stream_handler::<B>))
+        .layer(axum::Extension(allowed_origins))
         .with_state(cache)
 }
 
@@ -1387,10 +1397,15 @@ async fn delta_handler<B: ScreenCapture + Send + Sync + 'static>(
 }
 
 async fn stream_handler<B: ScreenCapture + Send + Sync + 'static>(
+    headers: HeaderMap,
+    axum::Extension(allowed_origins): axum::Extension<Arc<Vec<String>>>,
     ws: WebSocketUpgrade,
     State(cache): State<Arc<MediaCache<B>>>,
     Query(query): Query<StreamQuery>,
 ) -> Response {
+    if let Err(status) = crate::ws::validate_origin(&headers, &allowed_origins) {
+        return (status, "cross-origin WebSocket upgrade rejected").into_response();
+    }
     let q = query.q.unwrap_or(DEFAULT_JPEG_QUALITY).clamp(1, 100);
     let max_w = query
         .max_w
@@ -1797,7 +1812,7 @@ mod tests {
         CoordSpace, CropQuery, DeltaQuery, DeltaResponse, DisplayGeometry, HistoryQuery,
         HistoryResponse, MediaCache, ScreenCapture, ScreenQuery, StaleMode, crop_handler,
         delta_handler, encode_jpeg_resized, history_handler, if_none_match_matches, media_router,
-        screen_jpg_handler,
+        media_router_with_allowed_origins, screen_jpg_handler,
     };
 
     struct MockScreen {
@@ -2861,5 +2876,57 @@ mod tests {
         assert!(!png_diff.changed_anywhere);
         assert_eq!(png_diff.changed_near_target, None);
         assert_eq!(png_backend.captures.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn media_stream_rejects_cross_origin_and_allows_configured_origin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let png = make_png(16, 16, [10, 20, 30], None);
+        let backend = Arc::new(MockScreen::new(png));
+        let cache = Arc::new(MediaCache::new(backend));
+        let router = media_router_with_allowed_origins(
+            cache,
+            Arc::new(vec!["https://allowed.example".to_string()]),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.ok();
+        });
+
+        async fn send_upgrade(addr: std::net::SocketAddr, origin: &str) -> String {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            let req = format!(
+                "GET /media/stream HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{}\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Origin: {origin}\r\n\r\n",
+                addr.port()
+            );
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.expect("read");
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        }
+
+        let evil_resp = send_upgrade(addr, "https://evil.example").await;
+        assert!(
+            evil_resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "expected 403 Forbidden, got: {evil_resp}"
+        );
+
+        let allowed_resp = send_upgrade(addr, "https://allowed.example").await;
+        assert!(
+            allowed_resp.starts_with("HTTP/1.1 101 Switching Protocols"),
+            "expected 101 Switching Protocols, got: {allowed_resp}"
+        );
+
+        handle.abort();
     }
 }

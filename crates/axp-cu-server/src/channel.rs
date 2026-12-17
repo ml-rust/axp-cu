@@ -251,7 +251,10 @@ where
             .into_response();
     }
 
-    if let Err(status) = validate_origin(&headers) {
+    if let Err(status) = validate_origin(
+        &headers,
+        &state.inner.app_state.policy.channel_allowed_origins,
+    ) {
         return (status, "cross-origin WebSocket upgrade rejected").into_response();
     }
 
@@ -663,20 +666,15 @@ async fn handle_channel_session<B>(
                                 let mut c_rx = cancel_rx.clone();
                                 inflight.spawn(async move {
                                     let _permit = permit;
-                                    let req = JobStartRequest {
-                                        session_id: SessionId(sid),
-                                        cap_token: tok,
-                                        payload: JobPayload::Capability {
+                                    let req = JobStartRequest::new(
+                                        SessionId(sid),
+                                        tok,
+                                        JobPayload::Capability {
                                             name: capability,
                                             params: args,
                                         },
-                                        cwd: None,
-                                        capabilities: Vec::new(),
-                                        idempotency_key: None,
-                                        dry_run: false,
-                                        expected_revision: None,
-                                        wait_ms: Some(wait_ms.unwrap_or(DEFAULT_CALL_WAIT_MS)),
-                                    };
+                                    )
+                                    .with_wait_ms(wait_ms.unwrap_or(DEFAULT_CALL_WAIT_MS));
                                     let msg = tokio::select! {
                                         _ = c_rx.changed() => return,
                                         res = app_state.runtime.start_job_response(&req) => {
@@ -919,11 +917,11 @@ mod tests {
         let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
         let runtime = AxpRuntime::new();
         let app_state = AppState::with_runtime(runtime)
-            .try_with_policy(ServerPolicy {
-                allow_dev_none: true,
-                allow_in_process_providers: true,
-                ..Default::default()
-            })
+            .try_with_policy(
+                ServerPolicy::default()
+                    .with_allow_dev_none(true)
+                    .with_allow_in_process_providers(true),
+            )
             .expect("policy");
         let router = channel_router(ChannelState {
             app_state,

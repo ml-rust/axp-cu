@@ -38,7 +38,10 @@ curl -sS -X POST http://127.0.0.1:7878/ \
     "id": 1,
     "method": "session.open",
     "params": {
-      "workspace": "/tmp",
+      "protocol_version": "1.0.0",
+      "resources": [
+        { "kind": "workspace", "id": "/tmp" }
+      ],
       "sandbox_tier": "dev-none",
       "capabilities": [
         "tool:ui_click",

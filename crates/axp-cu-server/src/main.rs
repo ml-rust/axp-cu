@@ -29,22 +29,8 @@ use crate::media::MediaCache;
 use crate::provider::{build_cu_provider_with_options, build_plugin_registry};
 use crate::state::{DesktopA11yProvider, DesktopSceneProvider};
 
-struct NoDelayTcpListener(TcpListener);
-
-impl axum::serve::Listener for NoDelayTcpListener {
-    type Io = tokio::net::TcpStream;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let (io, addr) = axum::serve::Listener::accept(&mut self.0).await;
-        let _ = io.set_nodelay(true);
-        (io, addr)
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.0.local_addr()
-    }
-}
+const VENDOR_PROFILE_DESKTOP: &str = "x-axp-cu.desktop";
+const VENDOR_PROFILE_DESKTOP_VERSION: &str = "0.1";
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 enum Command {
@@ -93,8 +79,150 @@ struct Args {
     #[arg(long, default_value = "tiny", value_name = "TIER")]
     ocr_tier: String,
 
+    /// Minimum accepted AXP protocol version ("0.2.0" or "1.0.0")
+    #[arg(
+        long,
+        default_value = axp_proto::PROTOCOL_VERSION_0_2,
+        value_name = "VERSION"
+    )]
+    min_protocol_version: String,
+
+    /// Enable the inbound MCP edge (/mcp) and expose desktop:// state resources
+    #[arg(long, default_value_t = false)]
+    mcp: bool,
+
+    /// Enable in-process `code` jobs on AXP 1.x sessions
+    #[arg(long, default_value_t = false)]
+    allow_code_jobs: bool,
+
+    /// Optional bearer token required on session.open (or AXP_BOOTSTRAP_TOKEN env)
+    #[arg(long, value_name = "TOKEN")]
+    bootstrap_token: Option<String>,
+
+    /// Optional directory for durable AXP host state
+    #[arg(long, value_name = "DIR")]
+    state_dir: Option<std::path::PathBuf>,
+
+    /// Durable host identifier bound to --state-dir
+    #[arg(long, value_name = "ID")]
+    host_id: Option<String>,
+
+    /// Idle session timeout in seconds (0 disables idle expiry)
+    #[arg(long, value_name = "SECS")]
+    session_idle_timeout_secs: Option<u64>,
+
+    /// Allowed Host header values for non-loopback or proxied deployments (repeatable)
+    #[arg(long = "allowed-host", value_name = "HOST")]
+    allowed_hosts: Vec<String>,
+
+    /// Allowed Origin header values for WebSocket upgrades (repeatable)
+    #[arg(long = "channel-allowed-origin", value_name = "ORIGIN")]
+    channel_allowed_origins: Vec<String>,
+
+    /// Disable publishing a local discovery manifest on loopback
+    #[arg(long, default_value_t = false)]
+    no_local_discovery: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+fn default_cu_capabilities(
+    provider: &axp_core::InProcessProvider,
+) -> axp_core::Result<Vec<axp_proto::Capability>> {
+    let index = axp_core::Provider::index(provider)?;
+    Ok(index
+        .into_iter()
+        .map(|entry| axp_proto::Capability(format!("tool:{}", entry.name)))
+        .collect())
+}
+
+fn resolve_bootstrap_token(args: &Args) -> Option<String> {
+    args.bootstrap_token
+        .clone()
+        .or_else(|| std::env::var("AXP_BOOTSTRAP_TOKEN").ok())
+        .filter(|t| !t.is_empty())
+}
+
+fn build_server_policy(
+    args: &Args,
+    backend_label: &str,
+    default_caps: &[axp_proto::Capability],
+    bootstrap_token: Option<&str>,
+) -> Result<ServerPolicy, Box<dyn std::error::Error>> {
+    if !args.listen.ip().is_loopback() && bootstrap_token.is_none() {
+        return Err(
+            "non-loopback --listen requires --bootstrap-token or AXP_BOOTSTRAP_TOKEN".into(),
+        );
+    }
+
+    let resolved_state_dir = match args.state_dir.as_ref() {
+        Some(dir) => {
+            let abs = if dir.is_absolute() {
+                dir.clone()
+            } else {
+                std::env::current_dir()?.join(dir)
+            };
+            if abs
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(format!(
+                    "--state-dir must not contain '..' components: {}",
+                    dir.display()
+                )
+                .into());
+            }
+            Some(abs)
+        }
+        None => None,
+    };
+
+    let mut enabled_profiles = ServerPolicy::default().enabled_profiles;
+    enabled_profiles.push(VENDOR_PROFILE_DESKTOP.to_owned());
+
+    let mut policy = ServerPolicy::default()
+        .with_allow_dev_none(true)
+        .with_allow_in_process_providers(true)
+        .with_default_workspace_empty()
+        .with_default_sandbox_tier(axp_proto::EnforcementTier::DevNone)
+        .with_default_capabilities_wire(default_caps)?
+        .with_title("AXP Computer-Use Server")?
+        .with_summary(format!("Desktop computer-use bridge ({backend_label})"))?
+        .with_min_protocol_version(&args.min_protocol_version)
+        .with_allow_code_jobs(args.allow_code_jobs)
+        .with_mcp_edge(args.mcp)
+        .with_mcp_expose_resources(args.mcp)
+        .with_allow_unauthenticated_mcp_auto_session(
+            args.mcp && bootstrap_token.is_none() && args.listen.ip().is_loopback(),
+        )
+        .with_allowed_hosts(&args.allowed_hosts)
+        .with_channel_allowed_origins(&args.channel_allowed_origins)
+        .with_enabled_profiles(enabled_profiles)
+        .with_vendor_profile_versions(VENDOR_PROFILE_DESKTOP, [VENDOR_PROFILE_DESKTOP_VERSION])
+        .with_state_dir(resolved_state_dir);
+
+    if let Some(host_id) = &args.host_id {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() {
+            return Err("--host-id must not be empty or whitespace-only".into());
+        }
+        policy = policy.with_host_id(trimmed);
+    }
+
+    if let Some(secs) = args.session_idle_timeout_secs {
+        if secs == 0 {
+            policy = policy.with_session_idle_timeout(None);
+        } else {
+            policy = policy.with_session_idle_timeout(Some(std::time::Duration::from_secs(secs)));
+        }
+    }
+
+    if let Some(token) = bootstrap_token {
+        policy = policy.with_bootstrap_token(token)?;
+    }
+
+    Ok(policy)
 }
 
 #[tokio::main]
@@ -122,6 +250,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.dry_run,
     )?);
 
+    let default_caps = default_cu_capabilities(&cu_provider)?;
     runtime.register_provider(cu_provider)?;
 
     let resolved_ocr_dir = args
@@ -214,13 +343,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(None) | Err(_) => None,
     };
 
-    let policy = ServerPolicy {
-        allow_dev_none: true,
-        allow_in_process_providers: true,
-        ..Default::default()
-    };
+    let bootstrap_token = resolve_bootstrap_token(&args);
+    let policy = build_server_policy(
+        &args,
+        backend.label(),
+        &default_caps,
+        bootstrap_token.as_deref(),
+    )?;
 
     let app_state = AppState::with_runtime(runtime).try_with_policy(policy)?;
+    if let Some(restored) = app_state.restored_state() {
+        eprintln!(
+            "axp-cu-server restored {} durable session(s)",
+            restored.session_ids.len()
+        );
+    }
+    app_state.init_windows_sandbox_if_needed().await;
+
     let ws_state = ws::WsSessionState {
         app_state: app_state.clone(),
         media_cache: Arc::clone(&media_cache),
@@ -234,25 +373,82 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend: Arc::clone(&backend),
     };
     let router = axp_transport::build_router(app_state.clone())
-        .merge(media::media_router(Arc::clone(&media_cache)))
+        .merge(media::media_router_with_allowed_origins(
+            Arc::clone(&media_cache),
+            Arc::new(app_state.policy.channel_allowed_origins.clone()),
+        ))
         .merge(ws::ws_router(ws_state))
         .merge(channel::channel_router(channel_state));
 
+    use axum::serve::ListenerExt as _;
     let listener = TcpListener::bind(args.listen).await?;
+    let bound_addr = listener.local_addr()?;
     eprintln!(
         "axp-cu-server listening on {} (backend: {})",
-        args.listen,
+        bound_addr,
         backend.label()
     );
 
+    let _local_guard = if !args.no_local_discovery && bound_addr.ip().is_loopback() {
+        match axp_transport::LocalEndpointGuard::publish(
+            "axp-cu",
+            bound_addr,
+            &app_state.policy.base_path,
+            bootstrap_token.clone(),
+            Some(app_state.policy.title.clone()),
+            &app_state.policy.min_protocol_version,
+        ) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                eprintln!(
+                    "axp-cu-server warning: failed to publish local discovery manifest: {err}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let reaper_handle = app_state
+        .policy
+        .session_idle_timeout
+        .filter(|d| !d.is_zero())
+        .map(|idle_timeout| {
+            let reaper_state = app_state.clone();
+            let interval = (idle_timeout / 2).clamp(
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(60),
+            );
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    reaper_state.reap_expired_sessions_async().await;
+                }
+            })
+        });
+
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     let shutdown_backend = Arc::clone(&backend);
-    axum::serve(NoDelayTcpListener(listener), router)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = shutdown_backend.release_all_inputs().await;
-            app_state.runtime.shutdown();
-        })
-        .await?;
+    let shutdown_state = app_state.clone();
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_backend.release_all_inputs().await;
+        shutdown_state.runtime.shutdown();
+    })
+    .await?;
+
+    if let Some(handle) = reaper_handle {
+        handle.abort();
+    }
 
     Ok(())
 }
@@ -342,5 +538,513 @@ mod tests {
             doctor_after.command,
             Some(Command::Doctor(DoctorArgs { json: true }))
         );
+    }
+
+    #[test]
+    fn cli_parses_axp_v1_flags_and_builds_policy() {
+        let args = Args::try_parse_from([
+            "axp-cu-server",
+            "--min-protocol-version",
+            "1.0.0",
+            "--mcp",
+            "--allow-code-jobs",
+            "--bootstrap-token",
+            "secret-token-123",
+            "--state-dir",
+            "/tmp/axp-cu-state",
+        ])
+        .expect("parse AXP 1.0 flags");
+
+        assert_eq!(args.min_protocol_version, "1.0.0");
+        assert!(args.mcp);
+        assert!(args.allow_code_jobs);
+        assert_eq!(args.bootstrap_token.as_deref(), Some("secret-token-123"));
+        assert_eq!(
+            args.state_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/axp-cu-state"))
+        );
+
+        let token = resolve_bootstrap_token(&args);
+        let policy =
+            build_server_policy(&args, "test", &[], token.as_deref()).expect("build server policy");
+        assert_eq!(policy.min_protocol_version, "1.0.0");
+        assert!(policy.mcp_enabled);
+        assert!(policy.mcp_expose_resources);
+        assert!(policy.allow_code_jobs);
+        assert!(policy.allow_dev_none);
+        assert!(policy.allow_in_process_providers);
+        assert_eq!(policy.title, "AXP Computer-Use Server");
+    }
+
+    #[tokio::test]
+    async fn axp_v1_policy_rejects_v02_when_min_protocol_is_1_0() {
+        let args = Args::try_parse_from(["axp-cu-server", "--min-protocol-version", "1.0.0"])
+            .expect("parse args");
+        let policy = build_server_policy(&args, "test", &[], None).expect("policy");
+        let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
+        let app_state = AppState::with_runtime(runtime)
+            .try_with_policy(policy)
+            .expect("app state");
+        let router = axp_transport::build_router(app_state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        async fn http_json(
+            addr: SocketAddr,
+            method: &str,
+            path: &str,
+            body: Option<&str>,
+        ) -> serde_json::Value {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let payload = body.unwrap_or("");
+            let req = if body.is_some() {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            } else {
+                format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            };
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.expect("read");
+            let raw = String::from_utf8(buf).expect("utf8");
+            let (_, body_str) = raw.split_once("\r\n\r\n").expect("http separator");
+            serde_json::from_str(body_str).expect("json body")
+        }
+
+        // Discovery advertises 1.0.0 and omits 0.2.0.
+        let disc = http_json(addr, "GET", "/", None).await;
+        let versions = disc["supported_versions"].as_array().expect("versions");
+        assert!(versions.iter().any(|v| v == "1.0.0"));
+        assert!(!versions.iter().any(|v| v == "0.2.0"));
+        assert_eq!(disc["title"], "AXP Computer-Use Server");
+
+        // 0.2.0 session.open is refused when min_protocol_version = 1.0.0.
+        let v02_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "0.2.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": []
+            }
+        })
+        .to_string();
+        let v02_json = http_json(addr, "POST", "/", Some(&v02_body)).await;
+        assert!(
+            v02_json.get("error").is_some(),
+            "expected 0.2.0 rejection: {v02_json}"
+        );
+
+        // 1.0.0 session.open succeeds with empty resources (default_workspace_empty).
+        let v10_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "1.0.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": []
+            }
+        })
+        .to_string();
+        let v10_json = http_json(addr, "POST", "/", Some(&v10_body)).await;
+        assert!(
+            v10_json["result"]["session_id"].is_string(),
+            "expected 1.0.0 session_id: {v10_json}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_auto_session_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let backend = Arc::new(
+            CuBackend::resolve(BackendArg::Auto, None, std::env::consts::OS).expect("backend"),
+        );
+        let plugin_registry = build_plugin_registry(&[]).expect("plugins");
+        let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
+        let cu_provider = Arc::new(
+            build_cu_provider_with_options(
+                Arc::clone(&backend),
+                &plugin_registry,
+                Some(Arc::clone(&media_cache)),
+                Some(Arc::clone(&a11y_cache)),
+                true,
+            )
+            .expect("cu provider"),
+        );
+        let default_caps = default_cu_capabilities(&cu_provider).expect("default caps");
+        runtime
+            .register_provider(cu_provider)
+            .expect("register cu provider");
+
+        let scene_provider = Arc::new(DesktopSceneProvider::new(
+            Arc::clone(&backend),
+            Arc::clone(&media_cache),
+            Arc::clone(&a11y_cache),
+            None,
+        ));
+        let a11y_provider = Arc::new(
+            DesktopA11yProvider::new(Arc::clone(&a11y_cache))
+                .with_scene(scene_provider)
+                .with_monitors(Arc::clone(&backend) as Arc<dyn ScreenCapture>),
+        );
+        runtime.state().register_provider("desktop", a11y_provider);
+
+        let args =
+            Args::try_parse_from(["axp-cu-server", "--min-protocol-version", "1.0.0", "--mcp"])
+                .expect("parse args");
+        let policy =
+            build_server_policy(&args, backend.label(), &default_caps, None).expect("build policy");
+        let app_state = AppState::with_runtime(runtime)
+            .try_with_policy(policy)
+            .expect("app state");
+        let router = axp_transport::build_router(app_state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        async fn post_mcp(
+            addr: SocketAddr,
+            session_id: Option<&str>,
+            body: &str,
+        ) -> (u16, Option<String>, serde_json::Value) {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let session_hdr = session_id
+                .map(|id| format!("Mcp-Session-Id: {id}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{}\r\n\
+                 Content-Type: application/json\r\n\
+                 Accept: application/json\r\n\
+                 MCP-Protocol-Version: 2025-06-18\r\n\
+                 {session_hdr}\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                addr.port(),
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.expect("read");
+            let raw = String::from_utf8(buf).expect("utf8");
+            let (head, body_str) = raw.split_once("\r\n\r\n").expect("http separator");
+            let status = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .expect("status");
+            let mcp_session = head.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("mcp-session-id") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            });
+            let json = serde_json::from_str(body_str).expect("json body");
+            (status, mcp_session, json)
+        }
+
+        let init_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "0.1.0" }
+            }
+        })
+        .to_string();
+        let (init_status, mcp_sid, _init_json) = post_mcp(addr, None, &init_body).await;
+        assert_eq!(init_status, 200);
+        let mcp_sid = mcp_sid.expect("Mcp-Session-Id header");
+
+        let tools_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        })
+        .to_string();
+        let (tools_status, _, tools_json) = post_mcp(addr, Some(&mcp_sid), &tools_body).await;
+        assert_eq!(tools_status, 200);
+        let tools = tools_json["result"]["tools"]
+            .as_array()
+            .expect("tools array");
+        assert!(
+            tools.iter().any(|t| t["name"] == "ui_click"),
+            "expected ui_click in tools: {tools_json}"
+        );
+
+        let res_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/list",
+            "params": {}
+        })
+        .to_string();
+        let (res_status, _, res_json) = post_mcp(addr, Some(&mcp_sid), &res_body).await;
+        assert_eq!(res_status, 200);
+        let resources = res_json["result"]["resources"]
+            .as_array()
+            .expect("resources array");
+        assert!(
+            resources.iter().any(|r| r["uri"] == "desktop://a11y"),
+            "expected desktop://a11y in resources: {res_json}"
+        );
+        assert!(
+            resources.iter().any(|r| r["uri"] == "desktop://monitors"),
+            "expected desktop://monitors in resources: {res_json}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn durable_state_persists_session_across_restart() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "axp-cu-durable-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let tmp_str = tmp_dir.to_string_lossy().to_string();
+
+        let args = Args::try_parse_from([
+            "axp-cu-server",
+            "--min-protocol-version",
+            "1.0.0",
+            "--state-dir",
+            &tmp_str,
+            "--host-id",
+            "test-host",
+        ])
+        .expect("parse args");
+
+        let policy1 = build_server_policy(&args, "test", &[], None).expect("policy 1");
+        let runtime1 = AxpRuntime::with_registry(ProviderRegistry::new());
+        let app_state1 = AppState::with_runtime(runtime1)
+            .try_with_policy(policy1)
+            .expect("app state 1");
+        let router1 = axp_transport::build_router(app_state1.clone());
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
+        let addr1 = listener1.local_addr().expect("addr 1");
+        let server1 = tokio::spawn(async move {
+            let _ = axum::serve(listener1, router1).await;
+        });
+
+        let open_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "1.0.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": []
+            }
+        })
+        .to_string();
+        let mut stream = tokio::net::TcpStream::connect(addr1)
+            .await
+            .expect("connect");
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: {addr1}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{open_body}",
+            open_body.len()
+        );
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read");
+        let raw = String::from_utf8(buf).expect("utf8");
+        let (_, body_str) = raw.split_once("\r\n\r\n").expect("sep");
+        let open_json: serde_json::Value = serde_json::from_str(body_str).expect("json");
+        let session_id = open_json["result"]["session_id"]
+            .as_str()
+            .expect("session_id")
+            .to_string();
+        let cap_token = open_json["result"]["cap_token"]
+            .as_str()
+            .expect("cap_token")
+            .to_string();
+
+        server1.abort();
+        let _ = server1.await;
+        app_state1.runtime.shutdown();
+        drop(app_state1);
+
+        let policy2 = build_server_policy(&args, "test", &[], None).expect("policy 2");
+        let runtime2 = AxpRuntime::with_registry(ProviderRegistry::new());
+        let app_state2 = AppState::with_runtime(runtime2)
+            .try_with_policy(policy2)
+            .expect("app state 2");
+        let restored = app_state2.restored_state().expect("restored state");
+        assert!(
+            restored.session_ids.iter().any(|id| id.0 == session_id),
+            "expected restored session_id {session_id}"
+        );
+        assert!(
+            app_state2
+                .sessions
+                .authorize_and_read(
+                    &axp_proto::SessionId(session_id),
+                    &cap_token,
+                    |guard| !guard.is_closing() && !guard.is_expired(),
+                )
+                .unwrap_or(false),
+            "restored session should remain authorized"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn non_loopback_listen_fails_closed_without_bootstrap_token() {
+        let args = Args::try_parse_from(["axp-cu-server", "--listen", "0.0.0.0:7878"])
+            .expect("parse args");
+        let err = build_server_policy(&args, "test", &[], None)
+            .expect_err("non-loopback without token must fail");
+        assert!(err.to_string().contains("bootstrap-token"));
+
+        let ok = build_server_policy(&args, "test", &[], Some("secret"));
+        assert!(ok.is_ok(), "non-loopback with token should succeed");
+    }
+
+    #[test]
+    fn local_discovery_publishes_and_cleans_up_on_drop() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "axp-cu-discovery-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        let addr: SocketAddr = "127.0.0.1:17878".parse().expect("addr");
+        let guard = axp_transport::LocalEndpointGuard::publish_in(
+            &tmp_dir,
+            "axp-cu",
+            format!("http://{addr}"),
+            None,
+            Some("AXP Computer-Use Server".to_string()),
+            "1.0.0",
+        )
+        .expect("publish_in");
+
+        let service_dir = tmp_dir.join("axp-cu");
+        let pid_file = service_dir.join(format!("{}.json", std::process::id()));
+        let latest_file = service_dir.join("latest.json");
+        assert!(pid_file.exists(), "pid manifest should exist");
+        assert!(latest_file.exists(), "latest.json should exist");
+
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&pid_file).expect("read pid"))
+                .expect("json");
+        assert_eq!(manifest["supported_versions"], serde_json::json!(["1.0.0"]));
+
+        drop(guard);
+        assert!(!pid_file.exists(), "pid manifest should be removed on drop");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn vendor_profile_desktop_negotiates_only_when_requested() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let args = Args::try_parse_from(["axp-cu-server", "--min-protocol-version", "1.0.0"])
+            .expect("parse args");
+        let policy = build_server_policy(&args, "test", &[], None).expect("policy");
+        let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
+        let app_state = AppState::with_runtime(runtime)
+            .try_with_policy(policy)
+            .expect("app state");
+        let router = axp_transport::build_router(app_state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        async fn post_rpc(addr: SocketAddr, body: &str) -> serde_json::Value {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let req = format!(
+                "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.expect("read");
+            let raw = String::from_utf8(buf).expect("utf8");
+            let (_, body_str) = raw.split_once("\r\n\r\n").expect("sep");
+            serde_json::from_str(body_str).expect("json")
+        }
+
+        let with_profile = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "1.0.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": [],
+                "profiles": {
+                    "x-axp-cu.desktop": ["0.1"]
+                }
+            }
+        })
+        .to_string();
+        let resp_with = post_rpc(addr, &with_profile).await;
+        assert_eq!(
+            resp_with["result"]["profiles"]["x-axp-cu.desktop"]["version"], "0.1",
+            "expected negotiated vendor profile: {resp_with}"
+        );
+
+        let without_profile = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "1.0.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": []
+            }
+        })
+        .to_string();
+        let resp_without = post_rpc(addr, &without_profile).await;
+        assert!(
+            resp_without["result"]["profiles"]
+                .get("x-axp-cu.desktop")
+                .is_none(),
+            "vendor profile should not be negotiated when omitted: {resp_without}"
+        );
+
+        server.abort();
     }
 }
