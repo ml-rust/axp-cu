@@ -9,14 +9,15 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 ## [0.13.0] - 2026-12-17
 
 ### Added
-- **Accessibility metadata, snapshot generation, and spatial helpers (`axp-cu-core`).** Added `editable` and `focused` flags on `A11yNode`/`CompactA11yNode`, monotonic `generation` (wire JSON `"gen"`) and `content_eq` on `CompactA11ySnapshot`, `CompactA11ySnapshot::{node_by_id, hit_test}`, `A11ySnapshot::{nearby_text, focused_node}`, and `A11yReader::focused_node`.
-- **Takeover escape suppression, stream monitor targeting, and structural luma hashing (`axp-cu-core`).** Added `UserTakeoverMonitor::{suppress_escape_for, begin_synthetic_escape, end_synthetic_escape, clear_expected_cursor, set_suspended}`, `ScreenStreamConfig::monitor_id` and `ScreenStream::set_paused`, and `LumaGrid::structural_hash` (4×4 block median with nearest-bin quantization).
-- **Graduated `RepeatGuard` verdicts and drag support (`axp-cu-reactive`).** Added `CandidateAction::Drag` and `ActionKind::Drag`, configurable 2/3-cycle `oscillation_window` and `max_actions_per_window` rate limiting, `RepeatVerdict::{Stalled, Oscillating, RateLimited}`, `check_graduated` and deterministic `_at` entry points, and `TieredController` escalation on `Oscillating`/`RateLimited`.
+- **Richer accessibility context and spatial queries.** Accessibility snapshots now track whether each element is editable or focused, carry a monotonic generation counter for staleness checks, and support direct lookup by ID, innermost hit-testing at a coordinate, active-focus lookup, and nearby static-text extraction for safer web and dialog targeting.
+- **Safer user-takeover handling and targeted screen streaming.** The takeover monitor can now suppress false double-Escape triggers during agent-sent Escape hotkeys and pause/resume cleanly while waiting on user confirmation prompts. Screen streams can now target a specific monitor and pause polling during idle waits without tearing down the stream.
+- **Noise-tolerant structural screen hashing.** Added a quantized structural luma hash that ignores menu-bar/taskbar clock updates and single-pixel caret blinks while still catching real UI changes.
+- **Graduated repeat-loop protection.** The reactive repeat guard now tracks drag actions, detects 2-step and 3-step oscillation cycles, enforces optional per-window action rate limits, and surfaces graduated stall, oscillation, and rate-limit verdicts for tiered escalation.
 
 ### Fixed
-- **macOS Retina display geometry and native a11y metadata (`axp-cu-macos`).** Scaled `DisplayGeometry` physical origins by `scale_factor` in `capture_raw` via `monitor_geometry_macos` and populated `editable`/`focused` in `a11y_native`.
-- **Windows UIA duplicate node IDs and static-text role (`axp-cu-windows`).** Aligned duplicate node ID suffixes to `-` (`build_node_ref_map`), mapped `ControlType.Text` to `static-text`, and populated `editable`/`focused` from cached UIA properties.
-- **Linux Wayland XI2 gating and AT-SPI2 focus bit (`axp-cu-linux`).** Restricted XI2 physical input subscriptions to `DisplayServer::X11` only, corrected `ATSPI_STATE_FOCUSED` from bit `11` (`FOCUSABLE`) to `12`, and mapped `ATSPI_STATE_EDITABLE`/`ATSPI_STATE_FOCUSED`.
+- **macOS Retina multi-monitor coordinates and accessibility metadata.** Primary screen capture now scales negative-origin Retina display offsets to physical pixels consistently, and native macOS accessibility trees report editable and focused states.
+- **Windows UI Automation duplicate IDs and text roles.** Duplicate element IDs now match compact snapshot formatting so background invoke and set-value calls resolve reliably, static text labels are clearly distinguished from editable fields, and cached focus and read-only states are populated.
+- **Linux Wayland input fallback and AT-SPI2 focus state.** XInput2 hardware input listening is now gated to X11 sessions so Wayland sessions keep their takeover fallback active, and Linux accessibility trees now report editable and focused states accurately.
 
 ## [0.12.1] - 2026-12-17
 
