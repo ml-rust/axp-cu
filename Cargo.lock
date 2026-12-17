@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "axp-cu"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "axp-cu-core",
  "axp-cu-linux",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-core"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -497,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-linux"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "ashpd",
  "axp-cu-core",
@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-macos"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "accessibility-ng",
  "axp-cu-core",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-osworld"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "axp-cu-core",
  "base64 0.22.1",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-plugin-browser"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "async-trait",
  "axp-cu-core",
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-plugin-office"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "async-trait",
  "axp-cu-core",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-plugin-voice"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "async-trait",
  "axp-cu-core",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-reactive"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "axp-cu-core",
  "base64 0.22.1",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-server"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "async-trait",
  "axp-core",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "axp-cu-windows"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "axp-cu-core",
  "base64 0.22.1",

@@ -6,6 +6,18 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-17
+
+### Added
+- **Accessibility metadata, snapshot generation, and spatial helpers (`axp-cu-core`).** Added `editable` and `focused` flags on `A11yNode`/`CompactA11yNode`, monotonic `generation` (wire JSON `"gen"`) and `content_eq` on `CompactA11ySnapshot`, `CompactA11ySnapshot::{node_by_id, hit_test}`, `A11ySnapshot::{nearby_text, focused_node}`, and `A11yReader::focused_node`.
+- **Takeover escape suppression, stream monitor targeting, and structural luma hashing (`axp-cu-core`).** Added `UserTakeoverMonitor::{suppress_escape_for, begin_synthetic_escape, end_synthetic_escape, clear_expected_cursor, set_suspended}`, `ScreenStreamConfig::monitor_id` and `ScreenStream::set_paused`, and `LumaGrid::structural_hash` (4×4 block median with nearest-bin quantization).
+- **Graduated `RepeatGuard` verdicts and drag support (`axp-cu-reactive`).** Added `CandidateAction::Drag` and `ActionKind::Drag`, configurable 2/3-cycle `oscillation_window` and `max_actions_per_window` rate limiting, `RepeatVerdict::{Stalled, Oscillating, RateLimited}`, `check_graduated` and deterministic `_at` entry points, and `TieredController` escalation on `Oscillating`/`RateLimited`.
+
+### Fixed
+- **macOS Retina display geometry and native a11y metadata (`axp-cu-macos`).** Scaled `DisplayGeometry` physical origins by `scale_factor` in `capture_raw` via `monitor_geometry_macos` and populated `editable`/`focused` in `a11y_native`.
+- **Windows UIA duplicate node IDs and static-text role (`axp-cu-windows`).** Aligned duplicate node ID suffixes to `-` (`build_node_ref_map`), mapped `ControlType.Text` to `static-text`, and populated `editable`/`focused` from cached UIA properties.
+- **Linux Wayland XI2 gating and AT-SPI2 focus bit (`axp-cu-linux`).** Restricted XI2 physical input subscriptions to `DisplayServer::X11` only, corrected `ATSPI_STATE_FOCUSED` from bit `11` (`FOCUSABLE`) to `12`, and mapped `ATSPI_STATE_EDITABLE`/`ATSPI_STATE_FOCUSED`.
+
 ## [0.12.1] - 2026-12-17
 
 ### Added
