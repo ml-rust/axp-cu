@@ -1,4 +1,8 @@
 use std::path::Path;
+#[cfg(any(feature = "whisper", feature = "tts", feature = "vad", test))]
+use std::path::PathBuf;
+#[cfg(any(feature = "whisper", feature = "tts", feature = "vad", test))]
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axp_cu_core::{
@@ -8,6 +12,85 @@ use serde_json::{Value, json};
 
 /// Optional Voice plugin implementing [`CuPlugin`] for audio inspection,
 /// resampling, speech-to-text, text-to-speech, and voice activity detection.
+#[cfg(any(feature = "whisper", feature = "tts", feature = "vad", test))]
+fn canonical_model_key(model_dir: &str) -> PathBuf {
+    std::fs::canonicalize(model_dir).unwrap_or_else(|_| PathBuf::from(model_dir))
+}
+
+#[cfg(any(feature = "whisper", feature = "tts", feature = "vad", test))]
+struct SingleSlotCache<T> {
+    slot: Mutex<Option<(PathBuf, Arc<T>)>>,
+}
+
+#[cfg(any(feature = "whisper", feature = "tts", feature = "vad", test))]
+impl<T> SingleSlotCache<T> {
+    const fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+        }
+    }
+
+    fn get_or_load<F>(&self, model_dir: &str, load: F) -> CuResult<Arc<T>>
+    where
+        F: FnOnce(&Path) -> CuResult<T>,
+    {
+        let key = canonical_model_key(model_dir);
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_key, cached_val)) = guard.as_ref()
+            && cached_key == &key
+        {
+            return Ok(Arc::clone(cached_val));
+        }
+
+        // Free any previously cached model before loading the replacement so
+        // switching models never peaks at two resident weight sets.
+        let prev = guard.take();
+        drop(prev);
+
+        let loaded = Arc::new(load(Path::new(model_dir))?);
+        *guard = Some((key, Arc::clone(&loaded)));
+        Ok(loaded)
+    }
+
+    fn clear(&self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = guard.take();
+        drop(guard);
+        drop(prev);
+    }
+}
+
+#[cfg(feature = "whisper")]
+struct CachedWhisper {
+    device: numr::runtime::cpu::CpuDevice,
+    bundle: voxr::whisper::WhisperBundle<numr::runtime::cpu::CpuRuntime>,
+}
+
+#[cfg(feature = "whisper")]
+static WHISPER_CACHE: SingleSlotCache<CachedWhisper> = SingleSlotCache::new();
+
+#[cfg(feature = "tts")]
+static TTS_CACHE: SingleSlotCache<voxr::tts::TtsBundle> = SingleSlotCache::new();
+
+#[cfg(feature = "vad")]
+struct CachedVad {
+    device: numr::runtime::cpu::CpuDevice,
+    vad: boostr::model::audio::vad::SileroVad<numr::runtime::cpu::CpuRuntime>,
+}
+
+#[cfg(feature = "vad")]
+static VAD_CACHE: SingleSlotCache<CachedVad> = SingleSlotCache::new();
+
+/// Clears all cached STT, TTS, and VAD models from memory.
+pub fn clear_model_caches() {
+    #[cfg(feature = "whisper")]
+    WHISPER_CACHE.clear();
+    #[cfg(feature = "tts")]
+    TTS_CACHE.clear();
+    #[cfg(feature = "vad")]
+    VAD_CACHE.clear();
+}
+
 pub struct VoicePlugin;
 
 impl VoicePlugin {
@@ -246,13 +329,15 @@ fn transcribe_audio(input: &Value) -> CuResult<Value> {
     #[cfg(feature = "whisper")]
     {
         use numr::runtime::Runtime as _;
-        let device = numr::runtime::cpu::CpuDevice::new();
-        let client = numr::runtime::cpu::CpuRuntime::default_client(&device);
-        let model = voxr::whisper::WhisperBundle::<numr::runtime::cpu::CpuRuntime>::from_dir(
-            Path::new(&_model_dir),
-            &device,
-        )
-        .map_err(|e| CuError::Backend(format!("whisper load failed: {e}")))?;
+        let cached = WHISPER_CACHE.get_or_load(&_model_dir, |dir| {
+            let device = numr::runtime::cpu::CpuDevice::new();
+            let bundle = voxr::whisper::WhisperBundle::<numr::runtime::cpu::CpuRuntime>::from_dir(
+                dir, &device,
+            )
+            .map_err(|e| CuError::Backend(format!("whisper load failed: {e}")))?;
+            Ok(CachedWhisper { device, bundle })
+        })?;
+        let client = numr::runtime::cpu::CpuRuntime::default_client(&cached.device);
         let samples = voxr::decode::decode_audio_file_mono_at(Path::new(_path), 16_000)
             .map_err(|e| CuError::Backend(format!("audio decode failed: {e}")))?;
         let language = input
@@ -264,7 +349,8 @@ fn transcribe_audio(input: &Value) -> CuResult<Value> {
             language,
             ..Default::default()
         };
-        let transcription = model
+        let transcription = cached
+            .bundle
             .transcribe(&client, &samples, 16_000, &opts)
             .map_err(|e| CuError::Backend(format!("whisper transcribe failed: {e}")))?;
         Ok(json!({ "text": transcription.text }))
@@ -289,8 +375,10 @@ fn speak_text(input: &Value) -> CuResult<Value> {
             .get("voice")
             .and_then(|v| v.as_str())
             .unwrap_or("default");
-        let bundle = voxr::tts::vits::load_vits_from_dir(Path::new(&_model_dir))
-            .map_err(|e| CuError::Backend(format!("tts load failed: {e}")))?;
+        let bundle = TTS_CACHE.get_or_load(&_model_dir, |dir| {
+            voxr::tts::vits::load_vits_from_dir(dir)
+                .map_err(|e| CuError::Backend(format!("tts load failed: {e}")))
+        })?;
         let sample_rate = bundle.sample_rate;
         let samples = bundle
             .synthesize(_text, voice_id, &voxr::tts::SynthesizeOptions::default())
@@ -321,18 +409,20 @@ fn detect_vad(input: &Value) -> CuResult<Value> {
     #[cfg(feature = "vad")]
     {
         use numr::runtime::Runtime as _;
-        let device = numr::runtime::cpu::CpuDevice::new();
-        let client = numr::runtime::cpu::CpuRuntime::default_client(&device);
-        let vad =
-            boostr::model::audio::vad::SileroVad::<numr::runtime::cpu::CpuRuntime>::from_safetensors(
-                Path::new(&_model_dir).join("model.safetensors"),
+        let cached = VAD_CACHE.get_or_load(&_model_dir, |dir| {
+            let device = numr::runtime::cpu::CpuDevice::new();
+            let vad = boostr::model::audio::vad::SileroVad::<numr::runtime::cpu::CpuRuntime>::from_safetensors(
+                dir.join("model.safetensors"),
                 &device,
             )
             .map_err(|e| CuError::Backend(format!("vad load failed: {e}")))?;
+            Ok(CachedVad { device, vad })
+        })?;
+        let client = numr::runtime::cpu::CpuRuntime::default_client(&cached.device);
         let samples = voxr::decode::decode_audio_file_mono_at(Path::new(_path), 16_000)
             .map_err(|e| CuError::Backend(format!("audio decode failed: {e}")))?;
         let segments = voxr::vad::speech_timestamps(
-            &vad,
+            &cached.vad,
             &client,
             &samples,
             &voxr::vad::VadSegmentOptions::default(),
@@ -484,5 +574,89 @@ mod tests {
             .find(|c| c.name == "voice_speak")
             .expect("voice_speak capability");
         assert!(speak.input_schema["properties"]["voice"].is_object());
+    }
+
+    #[test]
+    fn canonical_model_key_normalizes_and_falls_back_without_panic() {
+        let base = std::env::temp_dir().join("axp_cu_voice_cache_key_norm_test");
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).expect("create temp dir");
+
+        let direct = base.to_string_lossy().into_owned();
+        let dotdot = sub.join("..").to_string_lossy().into_owned();
+        assert_eq!(canonical_model_key(&direct), canonical_model_key(&dotdot));
+
+        let missing = "/nonexistent/axp_cu_voice_model_dir_missing";
+        assert_eq!(canonical_model_key(missing), PathBuf::from(missing));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn single_slot_cache_reuses_canonical_key_evicts_on_switch_and_recovers_poison() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let base = std::env::temp_dir().join("axp_cu_voice_single_slot_cache_test");
+        let dir_a = base.join("model_a");
+        let dir_a_sub = dir_a.join("sub");
+        let dir_b = base.join("model_b");
+        std::fs::create_dir_all(&dir_a_sub).expect("create dir_a/sub");
+        std::fs::create_dir_all(&dir_b).expect("create dir_b");
+
+        let cache = SingleSlotCache::<usize>::new();
+        let loads = AtomicUsize::new(0);
+
+        let a1 = cache
+            .get_or_load(&dir_a.to_string_lossy(), |_| {
+                Ok(loads.fetch_add(1, Ordering::Relaxed) + 1)
+            })
+            .expect("load model_a");
+        assert_eq!(*a1, 1);
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+
+        let a1_via_dotdot = cache
+            .get_or_load(&dir_a_sub.join("..").to_string_lossy(), |_| {
+                Ok(loads.fetch_add(1, Ordering::Relaxed) + 1)
+            })
+            .expect("hit cache via non-canonical path");
+        assert!(Arc::ptr_eq(&a1, &a1_via_dotdot));
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+
+        let weak_a = Arc::downgrade(&a1);
+        drop(a1);
+        drop(a1_via_dotdot);
+
+        let b1 = cache
+            .get_or_load(&dir_b.to_string_lossy(), |_| {
+                Ok(loads.fetch_add(1, Ordering::Relaxed) + 1)
+            })
+            .expect("switch to model_b");
+        assert_eq!(*b1, 2);
+        assert_eq!(loads.load(Ordering::Relaxed), 2);
+        assert!(
+            weak_a.upgrade().is_none(),
+            "switching models must free old entry"
+        );
+
+        let weak_b = Arc::downgrade(&b1);
+        drop(b1);
+        cache.clear();
+        assert!(weak_b.upgrade().is_none(), "clear must free cached entry");
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cache.get_or_load(&dir_a.to_string_lossy(), |_| -> CuResult<usize> {
+                panic!("simulated loader panic");
+            });
+        }));
+
+        let recovered = cache
+            .get_or_load(&dir_a.to_string_lossy(), |_| {
+                Ok(loads.fetch_add(1, Ordering::Relaxed) + 1)
+            })
+            .expect("recover from poisoned cache mutex");
+        assert_eq!(*recovered, 3);
+
+        clear_model_caches();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -2,4 +2,4 @@
 
 mod plugin;
 
-pub use plugin::VoicePlugin;
+pub use plugin::{VoicePlugin, clear_model_caches};
