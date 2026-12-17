@@ -1214,6 +1214,7 @@ impl WindowManager for MacOsBackend {
                     )));
                 }
 
+                crate::native::invalidate_window_cache();
                 Ok(matched)
             }
         })

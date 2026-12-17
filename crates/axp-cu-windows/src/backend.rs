@@ -1077,6 +1077,7 @@ impl WindowManager for WindowsBackend {
                     )));
                 }
 
+                crate::native::invalidate_window_cache();
                 Ok(matched)
             }
         })

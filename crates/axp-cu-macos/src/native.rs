@@ -30,6 +30,11 @@ fn window_cache() -> &'static WindowCache {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+pub(crate) fn invalidate_window_cache() {
+    let mut guard = window_cache().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
 fn cached_monitors() -> CuResult<Vec<Monitor>> {
     let mut guard = monitor_cache()
         .lock()

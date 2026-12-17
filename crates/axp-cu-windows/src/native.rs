@@ -21,6 +21,11 @@ thread_local! {
 }
 static WINDOW_CACHE: LazyLock<WindowCache> = LazyLock::new(|| Mutex::new(None));
 
+pub(crate) fn invalidate_window_cache() {
+    let mut guard = WINDOW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
 fn cached_monitors() -> CuResult<Vec<Monitor>> {
     MONITOR_CACHE.with(|cell| {
         let mut guard = cell.borrow_mut();
