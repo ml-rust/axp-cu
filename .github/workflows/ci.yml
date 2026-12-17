@@ -2,7 +2,28 @@ name: CI
 
 on:
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "macOS runner to use"
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - blacksmith-6vcpu-macos-latest
   workflow_call:
+    inputs:
+      macos_runner:
+        description: "macOS runner to use"
+        type: string
+        default: macos-latest
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -42,7 +63,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [blacksmith-6vcpu-macos-latest, windows-latest]
+        os:
+          - ${{ inputs.macos_runner || 'macos-latest' }}
+          - windows-latest
     runs-on: ${{ matrix.os }}
     env:
       RUSTFLAGS: -D warnings

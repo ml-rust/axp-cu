@@ -154,6 +154,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
       - name: Set version from tag
         shell: bash
         run: bash scripts/ci/stamp_version.sh "${{ needs.validate-version.outputs.version }}"
