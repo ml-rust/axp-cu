@@ -218,13 +218,14 @@ mod macos_native {
     }
 
     fn read_element_name(el: &AXUIElement) -> String {
-        for attr_val in [el.title(), el.description(), el.label_value()] {
-            if let Ok(s) = attr_val {
-                let text = s.to_string();
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
-                }
+        for s in [el.title(), el.description(), el.label_value()]
+            .into_iter()
+            .flatten()
+        {
+            let text = s.to_string();
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
             }
         }
         String::new()
@@ -549,7 +550,7 @@ mod macos_native {
             .downcast_into::<AXUIElement>()?;
         let _ = app.set_messaging_timeout(AX_WATCHER_TIMEOUT_SECS);
 
-        let app_pid = app.pid().ok().map(i32::from);
+        let app_pid = app.pid().ok();
         let app_name = app
             .title()
             .ok()
