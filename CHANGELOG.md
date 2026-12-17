@@ -6,6 +6,11 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-17
+
+### Added
+- **GPU-accelerated Whisper, GGUF auto-detection, and stateful Silero VAD streaming gate (`axp-cu-plugin-voice`).** Upgraded to `voxr 0.11` and `boostr 0.13`, added the opt-in `wgpu` feature with automatic GPU-to-CPU fallback (`WhisperBackend::wgpu_or_cpu`), added `.gguf` file and directory auto-detection alongside in-memory `transcribe_pcm_f32()`, and exported `StreamingVadGate` / `VadGateEvent` wrapping `voxr::vad::VadStreamGate` for 512-sample (16 kHz) pre-stream speech gating.
+
 ## [0.12.0] - 2026-12-17
 
 ### Added
