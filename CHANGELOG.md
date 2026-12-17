@@ -6,6 +6,18 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-17
+
+### Added
+- **AXP 1.0 protocol support.** Upgraded the server stack to AXP 1.0 (`1.0.0-beta.1` / `0.11.0-beta.1`) with configurable minimum protocol version enforcement, optional code-job support, and desktop vendor profile negotiation (`x-axp-cu.desktop`).
+- **Built-in MCP endpoint with zero-config local sessions.** Passing `--mcp` now exposes desktop tools and accessibility/monitor state resources directly over `/mcp`, with automatic loopback session setup and strict default tool grants.
+- **Durable session state and local discovery.** Added `--state-dir` and `--host-id` so sessions survive server restarts, idle-session cleanup (`--session-idle-timeout-secs`), and automatic local endpoint discovery for local AXP clients (opt-out via `--no-local-discovery`).
+- **Authentication and allowlist controls.** Added `--bootstrap-token` (or `AXP_BOOTSTRAP_TOKEN`) for session authentication, `--allowed-host` for reverse-proxied or non-loopback `Host` headers, and `--channel-allowed-origin` for desktop WebView and browser clients.
+
+### Fixed
+- **DNS rebinding and WebSocket origin hardening.** Enforced `Host` validation across all media, session, and desktop channel endpoints, tightened loopback `Origin` parsing, required explicit allowlisting for non-loopback WebSocket origins, rejected duplicate auth headers, and capped inbound `/media/stream` frames to 64 KiB.
+- **Fail-closed non-loopback startup.** Non-loopback bindings now require a bootstrap token before the server starts, and empty `--bootstrap-token`, `--state-dir`, or `--host-id` values fail fast at startup.
+
 ## [0.13.0] - 2026-12-17
 
 ### Added
