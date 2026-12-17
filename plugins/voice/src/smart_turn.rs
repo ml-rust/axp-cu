@@ -79,6 +79,10 @@ pub struct SmartTurnDetector {
 
 impl SmartTurnDetector {
     /// Loads (or reuses from cache) a Smart Turn v3 ONNX model from `model_path`.
+    ///
+    /// Prefer the FP32 checkpoint (`smart-turn-v3.2-gpu.onnx`, executed on CPU)
+    /// over the INT8 QDQ checkpoint (`smart-turn-v3.2-cpu.onnx`), as `tract-onnx`
+    /// 0.21 QDQ execution degrades turn accuracy and runs roughly 2x slower.
     pub fn load(model_path: impl AsRef<Path>, config: SmartTurnConfig) -> CuResult<Self> {
         if !config.threshold.is_finite() || !(0.0..=1.0).contains(&config.threshold) {
             return Err(CuError::InvalidInput(format!(
@@ -218,13 +222,35 @@ pub(crate) fn prepare_turn_buffer(pcm_16k_mono: &[f32], max_samples: usize) -> V
     out
 }
 
+/// Applies zero-mean, unit-variance normalization (`WhisperFeatureExtractor(..., do_normalize=True)`).
+pub(crate) fn zero_mean_unit_var_norm(buf: &mut [f32]) {
+    if buf.is_empty() {
+        return;
+    }
+    let n = buf.len() as f64;
+    let mean = buf.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+    let var = buf
+        .iter()
+        .map(|&x| {
+            let d = f64::from(x) - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let inv_std = 1.0 / (var + 1e-7).sqrt();
+    for x in buf.iter_mut() {
+        *x = ((f64::from(*x) - mean) * inv_std) as f32;
+    }
+}
+
 /// Extracts the `[1, 80, 800]` Whisper log-Mel tensor for `pcm_16k_mono`.
 pub(crate) fn extract_whisper_mel(
     mel: &MelFrontend,
     pcm_16k_mono: &[f32],
     max_samples: usize,
 ) -> CuResult<tract_ndarray::Array3<f32>> {
-    let buf = prepare_turn_buffer(pcm_16k_mono, max_samples);
+    let mut buf = prepare_turn_buffer(pcm_16k_mono, max_samples);
+    zero_mean_unit_var_norm(&mut buf);
     let flat = mel
         .compute(&buf)
         .map_err(|e| CuError::Backend(format!("smart-turn mel compute failed: {e}")))?;
@@ -319,5 +345,35 @@ mod tests {
             ..Default::default()
         };
         assert!(SmartTurnDetector::load("nonexistent.onnx", bad_window).is_err());
+    }
+
+    #[test]
+    fn zero_mean_unit_var_norm_normalizes_sine_and_preserves_silence() {
+        let mut silence = vec![0.0f32; 16_000];
+        zero_mean_unit_var_norm(&mut silence);
+        assert!(silence.iter().all(|&s| s == 0.0));
+
+        let mut sine: Vec<f32> = (0..16_000)
+            .map(|i| {
+                0.25 + 0.1
+                    * (2.0 * std::f32::consts::PI * 440.0 * (i as f32)
+                        / SMART_TURN_SAMPLE_RATE as f32)
+                        .sin()
+            })
+            .collect();
+        zero_mean_unit_var_norm(&mut sine);
+
+        let n = sine.len() as f64;
+        let mean = sine.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+        let var = sine
+            .iter()
+            .map(|&x| {
+                let d = f64::from(x) - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / n;
+        assert!(mean.abs() < 1e-5, "expected ~0 mean, got {mean}");
+        assert!((var - 1.0).abs() < 1e-3, "expected ~1 variance, got {var}");
     }
 }
