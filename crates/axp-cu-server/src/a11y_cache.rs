@@ -181,7 +181,7 @@ impl<B: A11yReader + Send + Sync + 'static> A11yCache<B> {
         if let Some(prev) = state
             .history
             .back()
-            .filter(|p| p.hash == hash && *p.compact == compact && *p.raw == raw)
+            .filter(|p| p.hash == hash && p.compact.content_eq(&compact) && *p.raw == raw)
         {
             return Ok(prev.clone());
         }
@@ -269,6 +269,8 @@ mod tests {
                 y: 20,
                 w: 80,
                 h: 30,
+                editable: false,
+                focused: false,
             }],
             truncated: false,
         }

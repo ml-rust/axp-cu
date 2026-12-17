@@ -640,6 +640,11 @@ pub struct VisualDiff {
     pub changed_near_target: Option<bool>,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Single interactive accessibility tree node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct A11yNode {
@@ -650,6 +655,10 @@ pub struct A11yNode {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub editable: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focused: bool,
 }
 
 /// Pruned accessibility tree snapshot.
@@ -657,6 +666,173 @@ pub struct A11yNode {
 pub struct A11ySnapshot {
     pub nodes: Vec<A11yNode>,
     pub truncated: bool,
+}
+
+fn is_static_text_role(role: &str, editable: bool) -> bool {
+    let trimmed = role.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() {
+        return false;
+    }
+    let stripped = if let (Some(prefix), Some(rest)) = (trimmed.get(..12), trimmed.get(12..))
+        && prefix.eq_ignore_ascii_case("ControlType.")
+    {
+        rest
+    } else if let (Some(prefix), Some(rest)) = (trimmed.get(..2), trimmed.get(2..))
+        && prefix.eq_ignore_ascii_case("AX")
+    {
+        rest
+    } else {
+        trimmed
+    };
+    let mut buf = [0u8; 32];
+    if stripped.len() > buf.len() {
+        return false;
+    }
+    for (dst, &src) in buf.iter_mut().zip(stripped.as_bytes()) {
+        *dst = if src == b' ' || src == b'_' {
+            b'-'
+        } else {
+            src.to_ascii_lowercase()
+        };
+    }
+    let normalized = &buf[..stripped.len()];
+    matches!(
+        normalized,
+        b"static-text"
+            | b"statictext"
+            | b"label"
+            | b"heading"
+            | b"caption"
+            | b"tooltip"
+            | b"description"
+            | b"status"
+            | b"statusbar"
+            | b"status-bar"
+            | b"headeritem"
+            | b"header-item"
+            | b"paragraph"
+    ) || (normalized == b"text" && !editable)
+}
+
+impl A11ySnapshot {
+    /// Returns nearby static text / label snippets within `radius_px` of `(x, y)`,
+    /// ordered nearest-first and truncated to `max_chars` Unicode scalar values.
+    #[must_use]
+    pub fn nearby_text(&self, x: i32, y: i32, radius_px: i32, max_chars: usize) -> Option<String> {
+        if radius_px < 0 || max_chars == 0 {
+            return None;
+        }
+        let r = u128::try_from(radius_px).unwrap_or(0);
+        let r_sq = r.saturating_mul(r);
+        let (px, py) = (i64::from(x), i64::from(y));
+
+        let mut matches: Vec<(u128, usize, String)> = Vec::new();
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if node.w <= 0 || node.h <= 0 || !is_static_text_role(&node.role, node.editable) {
+                continue;
+            }
+            let name = node.name.trim();
+            let text = node.text.trim();
+            if name.is_empty() && text.is_empty() {
+                continue;
+            }
+
+            let (x0, y0) = (i64::from(node.x), i64::from(node.y));
+            let x1 = x0 + i64::from(node.w);
+            let y1 = y0 + i64::from(node.h);
+            let dx = if px < x0 {
+                x0 - px
+            } else if px > x1 {
+                px - x1
+            } else {
+                0
+            } as u128;
+            let dy = if py < y0 {
+                y0 - py
+            } else if py > y1 {
+                py - y1
+            } else {
+                0
+            } as u128;
+            let dist_sq = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+            if dist_sq > r_sq {
+                continue;
+            }
+
+            let snippet = if text.is_empty() {
+                name.to_string()
+            } else if name.is_empty() || name == text {
+                text.to_string()
+            } else {
+                format!("{name}: {text}")
+            };
+            matches.push((dist_sq, idx, snippet));
+        }
+
+        if matches.is_empty() {
+            return None;
+        }
+        matches.sort_by_key(|(dist_sq, idx, _)| (*dist_sq, *idx));
+
+        let mut seen: Vec<String> = Vec::new();
+        let mut out = String::new();
+        let mut used_chars = 0usize;
+
+        for (_, _, snippet) in matches {
+            let trimmed = snippet.trim();
+            if trimmed.is_empty() || seen.iter().any(|s| s == trimmed) {
+                continue;
+            }
+            seen.push(trimmed.to_string());
+
+            let snip_chars = trimmed.chars().count();
+            if out.is_empty() {
+                if snip_chars <= max_chars {
+                    out.push_str(trimmed);
+                    used_chars = snip_chars;
+                } else {
+                    out.extend(trimmed.chars().take(max_chars));
+                    break;
+                }
+            } else {
+                const SEP: &str = " | ";
+                const SEP_LEN: usize = 3;
+                let remaining = max_chars.saturating_sub(used_chars);
+                if remaining <= SEP_LEN {
+                    break;
+                }
+                let room = remaining - SEP_LEN;
+                out.push_str(SEP);
+                if snip_chars <= room {
+                    out.push_str(trimmed);
+                    used_chars = used_chars.saturating_add(SEP_LEN + snip_chars);
+                } else {
+                    out.extend(trimmed.chars().take(room));
+                    break;
+                }
+            }
+        }
+
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    /// Returns the most specific focused node (smallest positive-area focused node,
+    /// falling back to the first focused node if none have positive bounds).
+    #[must_use]
+    pub fn focused_node(&self) -> Option<&A11yNode> {
+        let mut best: Option<(&A11yNode, u64)> = None;
+        for node in &self.nodes {
+            if !node.focused || node.w <= 0 || node.h <= 0 {
+                continue;
+            }
+            let area = (i64::from(node.w) as u64).saturating_mul(i64::from(node.h) as u64);
+            if best.is_none_or(|(_, best_area)| area <= best_area) {
+                best = Some((node, area));
+            }
+        }
+        best.map(|(node, _)| node)
+            .or_else(|| self.nodes.iter().find(|n| n.focused))
+    }
 }
 
 /// Metadata for a single display monitor.
@@ -924,5 +1100,108 @@ mod tests {
         let json = serde_json::to_string(&info).expect("serialize MonitorInfo");
         let decoded: MonitorInfo = serde_json::from_str(&json).expect("deserialize MonitorInfo");
         assert_eq!(decoded, info);
+    }
+
+    fn make_a11y_node(
+        role: &str,
+        name: &str,
+        text: &str,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> A11yNode {
+        A11yNode {
+            role: role.to_string(),
+            name: name.to_string(),
+            text: text.to_string(),
+            x,
+            y,
+            w,
+            h,
+            editable: false,
+            focused: false,
+        }
+    }
+
+    #[test]
+    fn nearby_text_extremes_utf8_statusbar_and_editable_exclusion() {
+        let mut editable_text = make_a11y_node("text", "Input", "secret", 10, 10, 40, 20);
+        editable_text.editable = true;
+
+        let snap = A11ySnapshot {
+            truncated: false,
+            nodes: vec![
+                editable_text,
+                make_a11y_node("statusbar", "Ready", "", 15, 15, 50, 12),
+                make_a11y_node("AXStaticText", "", "héllo 🌍", 20, 20, 30, 10),
+                make_a11y_node("label", "Far", "", i32::MAX - 10, i32::MAX - 10, 5, 5),
+            ],
+        };
+
+        // Editable "text" is excluded; statusbar and AXStaticText are included.
+        let near = snap.nearby_text(15, 15, 20, 100).expect("nearby text");
+        assert_eq!(near, "Ready | héllo 🌍");
+
+        // First-snippet truncation on multibyte UTF-8 boundary without trailing " | ".
+        let snap_utf8 = A11ySnapshot {
+            truncated: false,
+            nodes: vec![
+                make_a11y_node("label", "", "héllo 🌍", 0, 0, 20, 10),
+                make_a11y_node("label", "", "world", 0, 12, 20, 10),
+            ],
+        };
+        assert_eq!(
+            snap_utf8.nearby_text(0, 0, 50, 7).as_deref(),
+            Some("héllo 🌍")
+        );
+        assert_eq!(
+            snap_utf8.nearby_text(0, 0, 50, 8).as_deref(),
+            Some("héllo 🌍")
+        );
+
+        // Extreme i32::MIN / i32::MAX coordinates do not overflow.
+        assert!(snap.nearby_text(i32::MIN, i32::MIN, 5, 50).is_none());
+        assert_eq!(
+            snap.nearby_text(i32::MAX, i32::MAX, 20, 50).as_deref(),
+            Some("Far")
+        );
+    }
+
+    #[test]
+    fn focused_node_prefers_smallest_positive_area() {
+        let mut container = make_a11y_node("window", "App", "", 0, 0, 800, 600);
+        container.focused = true;
+        let mut leaf = make_a11y_node("text-field", "Search", "", 20, 20, 200, 30);
+        leaf.focused = true;
+
+        let snap = A11ySnapshot {
+            truncated: false,
+            nodes: vec![container, leaf],
+        };
+        let focused = snap.focused_node().expect("focused node");
+        assert_eq!(focused.name, "Search");
+
+        let empty_snap = A11ySnapshot {
+            truncated: false,
+            nodes: vec![make_a11y_node("button", "OK", "", 0, 0, 50, 20)],
+        };
+        assert!(empty_snap.focused_node().is_none());
+    }
+
+    #[test]
+    fn nearby_text_multibyte_role_and_usize_max_chars_do_not_panic() {
+        let snap = A11ySnapshot {
+            truncated: false,
+            nodes: vec![
+                make_a11y_node("€€", "Currency", "", 10, 10, 20, 10),
+                make_a11y_node("label", "First", "", 10, 10, 20, 10),
+                make_a11y_node("label", "Second", "", 12, 10, 20, 10),
+            ],
+        };
+        assert_eq!(
+            snap.nearby_text(10, 10, 50, usize::MAX).as_deref(),
+            Some("First | Second")
+        );
     }
 }

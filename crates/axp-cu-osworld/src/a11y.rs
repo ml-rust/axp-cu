@@ -326,6 +326,8 @@ pub fn prune_a11y_xml(xml: &str, max_bytes: usize) -> A11ySnapshot {
             y,
             w,
             h,
+            editable: false,
+            focused: false,
         });
     }
 

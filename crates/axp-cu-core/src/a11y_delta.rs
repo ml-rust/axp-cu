@@ -1,6 +1,7 @@
 //! Compact accessibility tree snapshots, stable node IDs, and incremental deltas.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -11,9 +12,16 @@ const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 const COARSE_BUCKET_PX: i32 = 64;
 const DEFAULT_MAX_TEXT_LEN: usize = 80;
 
+static COMPACT_SNAPSHOT_GEN: AtomicU64 = AtomicU64::new(1);
+
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Compact accessibility tree node with a deterministic short ID and bounding box.
@@ -31,6 +39,12 @@ pub struct CompactA11yNode {
     pub text: String,
     /// Screen bounding rectangle `[x, y, width, height]`.
     pub bounds: [i32; 4],
+    /// Whether this node is an editable text input.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub editable: bool,
+    /// Whether this node currently has keyboard focus.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focused: bool,
 }
 
 /// Filtering and compaction rules applied when converting an [`A11ySnapshot`]
@@ -81,6 +95,55 @@ pub struct CompactA11ySnapshot {
     pub truncated: bool,
     /// Total number of nodes in this compact snapshot (`nodes.len()`).
     pub total_nodes: usize,
+    /// Monotonic generation counter assigned when the compact snapshot is built.
+    #[serde(
+        rename = "gen",
+        alias = "generation",
+        default,
+        skip_serializing_if = "is_zero_u64"
+    )]
+    pub generation: u64,
+}
+
+impl CompactA11ySnapshot {
+    /// Compares snapshot contents (`truncated`, `total_nodes`, `nodes`), ignoring `gen`.
+    #[must_use]
+    pub fn content_eq(&self, other: &Self) -> bool {
+        self.truncated == other.truncated
+            && self.total_nodes == other.total_nodes
+            && self.nodes == other.nodes
+    }
+
+    /// Looks up a node by ID, normalizing any `"a11y:"` prefix.
+    #[must_use]
+    pub fn node_by_id(&self, id: &str) -> Option<&CompactA11yNode> {
+        let normalized = normalize_a11y_node_id(id);
+        self.nodes.iter().find(|n| n.id == normalized)
+    }
+
+    /// Returns the smallest-area node whose bounding box contains `(x, y)`.
+    #[must_use]
+    pub fn hit_test(&self, x: i32, y: i32) -> Option<&CompactA11yNode> {
+        let (px, py) = (i64::from(x), i64::from(y));
+        let mut best: Option<(&CompactA11yNode, u64)> = None;
+        for node in &self.nodes {
+            let [nx, ny, nw, nh] = node.bounds;
+            if nw <= 0 || nh <= 0 {
+                continue;
+            }
+            let (x0, y0) = (i64::from(nx), i64::from(ny));
+            let x1 = x0 + i64::from(nw);
+            let y1 = y0 + i64::from(nh);
+            if px < x0 || px >= x1 || py < y0 || py >= y1 {
+                continue;
+            }
+            let area = (i64::from(nw) as u64).saturating_mul(i64::from(nh) as u64);
+            if best.is_none_or(|(_, best_area)| area <= best_area) {
+                best = Some((node, area));
+            }
+        }
+        best.map(|(node, _)| node)
+    }
 }
 
 /// Incremental accessibility delta between a prior snapshot (`since_seq`) and `seq`.
@@ -99,7 +162,7 @@ pub struct A11yDelta {
     /// Nodes present in the current snapshot but absent from the baseline (or all nodes on `full_reset`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<CompactA11yNode>,
-    /// Nodes whose ID exists in both snapshots but whose role, name, text, or bounds changed.
+    /// Nodes whose ID exists in both snapshots but whose role, name, text, bounds, editable, or focused changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<CompactA11yNode>,
     /// IDs of nodes present in the baseline that are absent from the current snapshot.
@@ -309,6 +372,8 @@ pub fn compact_a11y_snapshot(raw: &A11ySnapshot, filter: A11yFilter) -> CompactA
             name: node.name.clone(),
             text: truncate_chars(&node.text, filter.max_text_len),
             bounds: [node.x, node.y, node.w, node.h],
+            editable: node.editable,
+            focused: node.focused,
         });
     }
 
@@ -317,6 +382,7 @@ pub fn compact_a11y_snapshot(raw: &A11ySnapshot, filter: A11yFilter) -> CompactA
         nodes,
         truncated,
         total_nodes,
+        generation: COMPACT_SNAPSHOT_GEN.fetch_add(1, Ordering::Relaxed),
     }
 }
 
@@ -335,6 +401,8 @@ pub fn hash_a11y_snapshot(snapshot: &CompactA11ySnapshot) -> u64 {
         for coord in node.bounds {
             hash = fnv1a_update_bytes(hash, &coord.to_le_bytes());
         }
+        hash = fnv1a_update_u64(hash, u64::from(node.editable));
+        hash = fnv1a_update_u64(hash, u64::from(node.focused));
     }
     hash
 }
@@ -363,7 +431,7 @@ pub fn compute_a11y_delta(
         };
     };
 
-    if std::ptr::eq(prev, curr) || prev == curr {
+    if std::ptr::eq(prev, curr) || prev.content_eq(curr) {
         return A11yDelta {
             seq,
             since_seq,
@@ -541,6 +609,8 @@ mod tests {
             y,
             w,
             h,
+            editable: false,
+            focused: false,
         }
     }
 
@@ -787,16 +857,20 @@ mod tests {
             name: "Dup".to_string(),
             text: String::new(),
             bounds: [0, 0, 10, 10],
+            editable: false,
+            focused: false,
         };
         let prev = CompactA11ySnapshot {
             nodes: vec![dup.clone(), dup],
             truncated: false,
             total_nodes: 2,
+            generation: 1,
         };
         let curr = CompactA11ySnapshot {
             nodes: Vec::new(),
             truncated: false,
             total_nodes: 0,
+            generation: 2,
         };
 
         let delta = compute_a11y_delta(Some(&prev), &curr, 2, Some(1));
@@ -813,6 +887,8 @@ mod tests {
                     name: "Save\n\"Now\"".to_string(),
                     text: "val\r\n1".to_string(),
                     bounds: [10, 20, 80, 30],
+                    editable: false,
+                    focused: false,
                 },
                 CompactA11yNode {
                     id: "b2".to_string(),
@@ -820,10 +896,13 @@ mod tests {
                     name: String::new(),
                     text: String::new(),
                     bounds: [0, 0, 100, 20],
+                    editable: false,
+                    focused: false,
                 },
             ],
             truncated: false,
             total_nodes: 2,
+            generation: 0,
         };
 
         let formatted = format_compact_lines(&snap);
@@ -866,6 +945,8 @@ mod tests {
             name: "OK".to_string(),
             text: String::new(),
             bounds: [1, 2, 3, 4],
+            editable: false,
+            focused: false,
         };
         let changed_node = CompactA11yNode {
             id: "n2".to_string(),
@@ -873,6 +954,8 @@ mod tests {
             name: "Input".to_string(),
             text: "abc".to_string(),
             bounds: [5, 6, 7, 8],
+            editable: false,
+            focused: false,
         };
 
         let inc = A11yDelta {
@@ -923,12 +1006,15 @@ mod tests {
         let snap = CompactA11ySnapshot {
             total_nodes: 1,
             truncated: false,
+            generation: 0,
             nodes: vec![CompactA11yNode {
                 id: "n1".to_string(),
                 role: "push\nbutton\t1".to_string(),
                 name: r"C:\Users\".to_string(),
                 text: "a\\b\t\"c\"\nd".to_string(),
                 bounds: [0, 0, 10, 10],
+                editable: false,
+                focused: false,
             }],
         };
         let out = format_compact_lines(&snap);
@@ -952,6 +1038,8 @@ mod tests {
             y: 200,
             w: 80,
             h: 32,
+            editable: false,
+            focused: false,
         };
         let raw = A11ySnapshot {
             nodes: vec![node.clone()],
@@ -964,5 +1052,96 @@ mod tests {
         assert_eq!(normalize_a11y_node_id("a11y:deadbeef"), "deadbeef");
         assert_eq!(normalize_a11y_node_id("deadbeef-2"), "deadbeef-2");
         assert_eq!(normalize_a11y_node_id("  a11y:deadbeef  "), "deadbeef");
+    }
+
+    #[test]
+    fn compact_snapshot_gen_monotonic_content_eq_and_delta_unchanged() {
+        let raw = A11ySnapshot {
+            nodes: vec![raw_node("push-button", "OK", "", 10, 20, 80, 30)],
+            truncated: false,
+        };
+        let s1 = compact_a11y_snapshot(&raw, A11yFilter::default());
+        let s2 = compact_a11y_snapshot(&raw, A11yFilter::default());
+        assert!(s2.generation > s1.generation);
+        assert!(s1.content_eq(&s2));
+        assert_eq!(hash_a11y_snapshot(&s1), hash_a11y_snapshot(&s2));
+
+        let delta = compute_a11y_delta(Some(&s1), &s2, 2, Some(1));
+        assert!(delta.unchanged);
+        assert!(delta.added.is_empty());
+        assert!(delta.changed.is_empty());
+        assert!(delta.removed.is_empty());
+    }
+
+    #[test]
+    fn compact_snapshot_json_compactness_and_legacy_deserialization() {
+        let legacy_json =
+            r#"{"nodes":[{"id":"a1","role":"push-button","bounds":[0,0,10,10]}],"total_nodes":1}"#;
+        let decoded: CompactA11ySnapshot =
+            serde_json::from_str(legacy_json).expect("deserialize legacy");
+        assert_eq!(decoded.generation, 0);
+        assert!(!decoded.truncated);
+        assert!(!decoded.nodes[0].editable);
+        assert!(!decoded.nodes[0].focused);
+
+        let serialized = serde_json::to_string(&decoded).expect("serialize");
+        assert!(!serialized.contains("editable"));
+        assert!(!serialized.contains("focused"));
+        assert!(!serialized.contains("\"gen\""));
+    }
+
+    #[test]
+    fn compact_snapshot_node_by_id_and_hit_test() {
+        let snap = CompactA11ySnapshot {
+            nodes: vec![
+                CompactA11yNode {
+                    id: "parent".to_string(),
+                    role: "panel".to_string(),
+                    name: "Container".to_string(),
+                    text: String::new(),
+                    bounds: [0, 0, 200, 200],
+                    editable: false,
+                    focused: false,
+                },
+                CompactA11yNode {
+                    id: "child".to_string(),
+                    role: "push-button".to_string(),
+                    name: "Click".to_string(),
+                    text: String::new(),
+                    bounds: [10, 10, 50, 30],
+                    editable: false,
+                    focused: false,
+                },
+                CompactA11yNode {
+                    id: "zero".to_string(),
+                    role: "push-button".to_string(),
+                    name: "Zero".to_string(),
+                    text: String::new(),
+                    bounds: [15, 15, 0, 10],
+                    editable: false,
+                    focused: false,
+                },
+            ],
+            truncated: false,
+            total_nodes: 3,
+            generation: 1,
+        };
+
+        assert_eq!(
+            snap.node_by_id("a11y:child").map(|n| n.id.as_str()),
+            Some("child")
+        );
+        assert_eq!(
+            snap.node_by_id("parent").map(|n| n.id.as_str()),
+            Some("parent")
+        );
+        assert!(snap.node_by_id("missing").is_none());
+
+        assert_eq!(snap.hit_test(15, 15).map(|n| n.id.as_str()), Some("child"));
+        assert_eq!(
+            snap.hit_test(150, 150).map(|n| n.id.as_str()),
+            Some("parent")
+        );
+        assert!(snap.hit_test(200, 200).is_none());
     }
 }

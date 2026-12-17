@@ -5,8 +5,8 @@ use crate::a11y_events::{A11yEvent, A11yEventSubscription};
 use crate::error::{CuError, CuResult};
 use crate::permissions::{PermissionCheck, PermissionReport};
 use crate::types::{
-    A11ySnapshot, ClickButton, CursorState, ExecResult, MonitorInfo, RawFrame, Screenshot,
-    TypeMode, WindowInfo,
+    A11yNode, A11ySnapshot, ClickButton, CursorState, ExecResult, MonitorInfo, RawFrame,
+    Screenshot, TypeMode, WindowInfo,
 };
 
 /// Boxed `Send` future used for object-safe async traits.
@@ -265,6 +265,11 @@ pub trait A11yReader: Send + Sync {
         _tx: tokio::sync::mpsc::Sender<A11yEvent>,
     ) -> CuResult<Option<A11yEventSubscription>> {
         Ok(None)
+    }
+
+    /// Returns the currently focused accessibility node, if known.
+    fn focused_node(&self) -> BoxFuture<'_, CuResult<Option<A11yNode>>> {
+        Box::pin(async { Ok(None) })
     }
 }
 

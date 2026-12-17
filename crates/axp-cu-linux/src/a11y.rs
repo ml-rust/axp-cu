@@ -240,6 +240,8 @@ pub fn parse_a11y_json(raw: &str, max_nodes: usize, max_bytes: usize) -> CuResul
             y: raw_node.y,
             w: raw_node.w,
             h: raw_node.h,
+            editable: false,
+            focused: false,
         });
     }
 

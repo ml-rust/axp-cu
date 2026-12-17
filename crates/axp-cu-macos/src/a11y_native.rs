@@ -344,6 +344,8 @@ mod macos_native {
                                 y,
                                 w,
                                 h,
+                                editable: false,
+                                focused: false,
                             },
                             el,
                         ));
@@ -404,6 +406,8 @@ mod macos_native {
                     y,
                     w,
                     h,
+                    editable: false,
+                    focused: false,
                 },
                 el,
             ));
@@ -686,6 +690,8 @@ mod tests {
             y,
             w: 80,
             h: 24,
+            editable: false,
+            focused: false,
         }
     }
 

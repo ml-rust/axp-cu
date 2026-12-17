@@ -1,8 +1,8 @@
 use axp_cu_core::{
-    A11yEvent, A11yEventSubscription, A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard,
-    CuError, CuResult, CursorState, ExecResult, InputInjector, MonitorInfo, PermissionReport,
-    PhysicalInputEvent, PhysicalInputSubscription, RawFrame, ScreenCapture, Screenshot,
-    ShellExecutor, TypeMode, WindowInfo, WindowManager,
+    A11yEvent, A11yEventSubscription, A11yNode, A11yReader, A11ySnapshot, BoxFuture, ClickButton,
+    Clipboard, CuError, CuResult, CursorState, ExecResult, InputInjector, MonitorInfo,
+    PermissionReport, PhysicalInputEvent, PhysicalInputSubscription, RawFrame, ScreenCapture,
+    Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
 };
 use axp_cu_linux::LinuxBackend;
 use axp_cu_macos::MacOsBackend;
@@ -371,6 +371,15 @@ impl A11yReader for CuBackend {
             Self::Linux(b) => b.subscribe_a11y_events(tx),
             Self::MacOs(b) => b.subscribe_a11y_events(tx),
             Self::Windows(b) => b.subscribe_a11y_events(tx),
+        }
+    }
+
+    fn focused_node(&self) -> BoxFuture<'_, CuResult<Option<A11yNode>>> {
+        match self {
+            Self::OsWorld(b) => b.focused_node(),
+            Self::Linux(b) => b.focused_node(),
+            Self::MacOs(b) => b.focused_node(),
+            Self::Windows(b) => b.focused_node(),
         }
     }
 }

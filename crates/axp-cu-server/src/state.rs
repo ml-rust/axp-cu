@@ -674,6 +674,8 @@ mod tests {
             y,
             w: 80,
             h: 24,
+            editable: false,
+            focused: false,
         }
     }
 

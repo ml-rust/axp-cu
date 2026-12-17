@@ -490,6 +490,8 @@ mod imp {
                 y,
                 w,
                 h,
+                editable: false,
+                focused: false,
             };
 
             let base_id = stable_node_base_id(&node);

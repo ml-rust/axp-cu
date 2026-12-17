@@ -1,9 +1,9 @@
 //! Platform-agnostic host desktop backend selector.
 
 use axp_cu_core::{
-    A11yEvent, A11yEventSubscription, A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard,
-    CuResult, CursorState, ExecResult, InputInjector, MonitorInfo, PermissionReport, RawFrame,
-    ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
+    A11yEvent, A11yEventSubscription, A11yNode, A11yReader, A11ySnapshot, BoxFuture, ClickButton,
+    Clipboard, CuResult, CursorState, ExecResult, InputInjector, MonitorInfo, PermissionReport,
+    RawFrame, ScreenCapture, Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager,
 };
 
 #[cfg(all(target_os = "linux", feature = "linux"))]
@@ -225,6 +225,10 @@ impl A11yReader for HostBackend {
         tx: tokio::sync::mpsc::Sender<A11yEvent>,
     ) -> CuResult<Option<A11yEventSubscription>> {
         self.inner.subscribe_a11y_events(tx)
+    }
+
+    fn focused_node(&self) -> BoxFuture<'_, CuResult<Option<A11yNode>>> {
+        self.inner.focused_node()
     }
 }
 

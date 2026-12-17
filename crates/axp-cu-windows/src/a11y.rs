@@ -264,6 +264,8 @@ pub fn parse_uia_json(raw: &str, max_nodes: usize, max_bytes: usize) -> CuResult
             y,
             w,
             h,
+            editable: false,
+            focused: false,
         });
     }
 

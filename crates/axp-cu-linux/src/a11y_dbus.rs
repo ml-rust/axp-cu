@@ -263,6 +263,8 @@ pub fn build_atspi_node(
         y,
         w,
         h,
+        editable: false,
+        focused: false,
     })
 }
 

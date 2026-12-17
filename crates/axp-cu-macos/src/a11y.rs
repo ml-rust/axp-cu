@@ -306,6 +306,8 @@ pub fn parse_ax_json(json_str: &str, max_nodes: usize, max_bytes: usize) -> CuRe
             y,
             w,
             h,
+            editable: false,
+            focused: false,
         });
     }
 

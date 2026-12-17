@@ -485,9 +485,12 @@ mod tests {
                 name: "Submit".to_owned(),
                 text: String::new(),
                 bounds: [1970, 110, 40, 15],
+                editable: false,
+                focused: false,
             }],
             truncated: false,
             total_nodes: 1,
+            generation: 0,
         };
 
         let a11y_cands = crate::candidates_from_a11y(&snapshot, Some(&display));

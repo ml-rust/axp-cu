@@ -107,17 +107,18 @@ pub fn candidates_from_a11y(
             None
         };
 
-        let is_text_input = [
-            "textbox",
-            "text",
-            "text field",
-            "entry",
-            "searchbox",
-            "combobox",
-            "edit",
-        ]
-        .iter()
-        .any(|r| node.role.eq_ignore_ascii_case(r));
+        let is_text_input = node.editable
+            || [
+                "textbox",
+                "text",
+                "text field",
+                "entry",
+                "searchbox",
+                "combobox",
+                "edit",
+            ]
+            .iter()
+            .any(|r| node.role.eq_ignore_ascii_case(r));
         let action = if is_text_input {
             CandidateAction::Type {
                 x: cx,
@@ -245,6 +246,8 @@ mod tests {
                     name: "Submit".to_string(),
                     text: String::new(),
                     bounds: [10, 20, 40, 20],
+                    editable: false,
+                    focused: false,
                 },
                 CompactA11yNode {
                     id: "2".to_string(),
@@ -252,6 +255,8 @@ mod tests {
                     name: String::new(),
                     text: "Query".to_string(),
                     bounds: [100, 50, 200, 30],
+                    editable: false,
+                    focused: false,
                 },
                 CompactA11yNode {
                     id: "3".to_string(),
@@ -259,11 +264,35 @@ mod tests {
                     name: "Hidden".to_string(),
                     text: String::new(),
                     bounds: [0, 0, 0, 10],
+                    editable: false,
+                    focused: false,
                 },
             ],
             truncated: false,
             total_nodes: 3,
+            generation: 0,
         };
+
+        let editable_snap = CompactA11ySnapshot {
+            nodes: vec![CompactA11yNode {
+                id: "ax-1".to_string(),
+                role: "AXTextField".to_string(),
+                name: "Search".to_string(),
+                text: String::new(),
+                bounds: [10, 10, 120, 28],
+                editable: true,
+                focused: true,
+            }],
+            truncated: false,
+            total_nodes: 1,
+            generation: 0,
+        };
+        let editable_cands = candidates_from_a11y(&editable_snap, None);
+        assert_eq!(editable_cands.len(), 1);
+        assert!(matches!(
+            editable_cands[0].action,
+            CandidateAction::Type { .. }
+        ));
 
         let display = DisplayGeometry {
             scale_factor: 2.0,
