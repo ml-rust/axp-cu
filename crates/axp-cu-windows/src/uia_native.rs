@@ -1,3 +1,51 @@
+/// Returns `true` when a Windows UIA node is editable based on its normalized role
+/// and optional `Value.IsReadOnly` property.
+#[must_use]
+pub fn is_editable_uia_node(role: &str, is_read_only: Option<bool>) -> bool {
+    matches!(role, "edit" | "document") && !is_read_only.unwrap_or(false)
+}
+
+/// Builds a lookup table mapping normalized compact node IDs (`<8-hex>` or `<8-hex>-2`, ...)
+/// to backend element handles, matching [`axp_cu_core::compact_a11y_snapshot`].
+#[must_use]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn build_node_ref_map<T: Clone>(
+    entries: &[(axp_cu_core::A11yNode, T)],
+) -> std::collections::HashMap<String, T> {
+    let mut map = std::collections::HashMap::with_capacity(entries.len());
+    let mut interactive_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut other_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+
+    for (node, handle) in entries {
+        let label = if !node.name.is_empty() {
+            &node.name
+        } else {
+            &node.text
+        };
+        if label.trim().is_empty() {
+            continue;
+        }
+        let base = axp_cu_core::stable_node_base_id(node);
+        let counts = if axp_cu_core::is_interactive_role(&node.role) {
+            &mut interactive_counts
+        } else {
+            &mut other_counts
+        };
+        let count = counts.entry(base.clone()).or_insert(0);
+        *count += 1;
+        let id = if *count == 1 {
+            base
+        } else {
+            format!("{base}-{count}")
+        };
+        map.insert(id, handle.clone());
+    }
+
+    map
+}
+
 #[cfg(not(target_os = "windows"))]
 use axp_cu_core::{A11ySnapshot, CuError, CuResult};
 
@@ -16,7 +64,7 @@ pub fn map_control_type_name(name: &str) -> &'static str {
     } else if stripped.eq_ignore_ascii_case("Edit") {
         "edit"
     } else if stripped.eq_ignore_ascii_case("Text") {
-        "text"
+        "static-text"
     } else if stripped.eq_ignore_ascii_case("CheckBox") {
         "checkbox"
     } else if stripped.eq_ignore_ascii_case("RadioButton") {
@@ -101,14 +149,16 @@ mod imp {
     use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
     use std::time::Duration;
 
-    use axp_cu_core::{A11yNode, A11ySnapshot, CuError, CuResult, stable_node_base_id};
+    use axp_cu_core::{A11yNode, A11ySnapshot, CuError, CuResult};
     use uiautomation::patterns::{
         UIInvokePattern, UISelectionItemPattern, UITogglePattern, UIValuePattern,
     };
     use uiautomation::types::{TreeScope, UIProperty};
     use uiautomation::{UIAutomation, UIElement};
 
-    use super::{is_password_control, map_control_type_name};
+    use super::{
+        build_node_ref_map, is_editable_uia_node, is_password_control, map_control_type_name,
+    };
     use crate::a11y::{DEFAULT_MAX_A11Y_BYTES, DEFAULT_MAX_A11Y_NODES};
 
     const WORKER_CHANNEL_CAP: usize = 8;
@@ -412,6 +462,8 @@ mod imp {
             UIProperty::IsEnabled,
             UIProperty::IsOffscreen,
             UIProperty::ValueValue,
+            UIProperty::HasKeyboardFocus,
+            UIProperty::ValueIsReadOnly,
         ] {
             let _ = cache_req.add_property(prop);
         }
@@ -425,13 +477,12 @@ mod imp {
             .map_err(|err| CuError::Backend(format!("UIA find_all_build_cache failed: {err}")))?;
 
         let max_nodes = max_nodes.min(DEFAULT_MAX_A11Y_NODES);
-        let mut nodes = Vec::new();
-        let mut seen_ids: HashMap<String, usize> = HashMap::new();
+        let mut entries: Vec<(A11yNode, UIElement)> = Vec::new();
         let mut approx_bytes = 0usize;
         let mut truncated = false;
 
         for elem in found {
-            if nodes.len() >= max_nodes || approx_bytes >= DEFAULT_MAX_A11Y_BYTES {
+            if entries.len() >= max_nodes || approx_bytes >= DEFAULT_MAX_A11Y_BYTES {
                 truncated = true;
                 break;
             }
@@ -481,6 +532,16 @@ mod imp {
                 .unwrap_or((0, 0, 0, 0));
 
             let _ = elem.is_cached_enabled().unwrap_or(true);
+            let focused = elem
+                .get_cached_property_value(UIProperty::HasKeyboardFocus)
+                .ok()
+                .and_then(|v| v.get_bool().ok())
+                .unwrap_or(false);
+            let is_read_only = elem
+                .get_cached_property_value(UIProperty::ValueIsReadOnly)
+                .ok()
+                .and_then(|v| v.get_bool().ok());
+            let editable = is_editable_uia_node(&role, is_read_only);
 
             let node = A11yNode {
                 role,
@@ -490,29 +551,23 @@ mod imp {
                 y,
                 w,
                 h,
-                editable: false,
-                focused: false,
-            };
-
-            let base_id = stable_node_base_id(&node);
-            let count = seen_ids.entry(base_id.clone()).or_insert(0);
-            *count += 1;
-            let id = if *count == 1 {
-                base_id
-            } else {
-                format!("{base_id}#{}", *count)
+                editable,
+                focused,
             };
 
             approx_bytes += node.role.len() + node.name.len() + node.text.len() + 32;
-            elements.insert(id, elem);
-            nodes.push(node);
+            entries.push((node, elem));
         }
+
+        *elements = build_node_ref_map(&entries);
+        let nodes = entries.into_iter().map(|(node, _)| node).collect();
 
         Ok(A11ySnapshot { nodes, truncated })
     }
 
     fn invoke_native(elements: &HashMap<String, UIElement>, node_id: &str) -> CuResult<()> {
-        let elem = elements.get(node_id).ok_or_else(|| {
+        let normalized_id = axp_cu_core::normalize_a11y_node_id(node_id);
+        let elem = elements.get(normalized_id).ok_or_else(|| {
             CuError::InvalidInput(format!(
                 "UIA node '{node_id}' not found in current snapshot"
             ))
@@ -544,7 +599,8 @@ mod imp {
         node_id: &str,
         text: &str,
     ) -> CuResult<()> {
-        let elem = elements.get(node_id).ok_or_else(|| {
+        let normalized_id = axp_cu_core::normalize_a11y_node_id(node_id);
+        let elem = elements.get(normalized_id).ok_or_else(|| {
             CuError::InvalidInput(format!(
                 "UIA node '{node_id}' not found in current snapshot"
             ))
@@ -604,12 +660,17 @@ pub(crate) use imp::UiaWorker;
 
 #[cfg(test)]
 mod tests {
-    use super::{is_password_control, map_control_type_name};
+    use axp_cu_core::A11yNode;
+
+    use super::{
+        build_node_ref_map, is_editable_uia_node, is_password_control, map_control_type_name,
+    };
 
     #[test]
     fn maps_control_type_names_with_or_without_prefix() {
         assert_eq!(map_control_type_name("ControlType.Button"), "button");
         assert_eq!(map_control_type_name("controltype.Edit"), "edit");
+        assert_eq!(map_control_type_name("ControlType.Text"), "static-text");
         assert_eq!(map_control_type_name("CheckBox"), "checkbox");
         assert_eq!(map_control_type_name("  TabItem  "), "tabitem");
         assert_eq!(map_control_type_name("SomethingElse"), "unknown");
@@ -621,5 +682,40 @@ mod tests {
         assert!(is_password_control(false, "PasswordBox"));
         assert!(is_password_control(false, "Enter PIN"));
         assert!(!is_password_control(false, "Username"));
+    }
+
+    #[test]
+    fn editable_uia_node_respects_role_and_read_only() {
+        assert!(is_editable_uia_node("edit", None));
+        assert!(is_editable_uia_node("edit", Some(false)));
+        assert!(!is_editable_uia_node("edit", Some(true)));
+        assert!(is_editable_uia_node("document", None));
+        assert!(!is_editable_uia_node("document", Some(true)));
+        assert!(!is_editable_uia_node("button", None));
+        assert!(!is_editable_uia_node("static-text", Some(false)));
+    }
+
+    #[test]
+    fn build_node_ref_map_uses_dash_suffix_for_duplicates() {
+        let mk = |role: &str, name: &str| A11yNode {
+            role: role.to_string(),
+            name: name.to_string(),
+            text: String::new(),
+            x: 10,
+            y: 20,
+            w: 100,
+            h: 30,
+            editable: false,
+            focused: false,
+        };
+        let n1 = mk("button", "Save");
+        let n2 = mk("button", "Save");
+        let n3 = mk("button", "Save");
+        let base = axp_cu_core::stable_node_base_id(&n1);
+        let map = build_node_ref_map(&[(n1, 1usize), (n2, 2usize), (n3, 3usize)]);
+        assert_eq!(map.get(&base), Some(&1));
+        assert_eq!(map.get(&format!("{base}-2")), Some(&2));
+        assert_eq!(map.get(&format!("{base}-3")), Some(&3));
+        assert!(!map.contains_key(&format!("{base}#2")));
     }
 }

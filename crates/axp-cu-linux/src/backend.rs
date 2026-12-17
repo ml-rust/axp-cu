@@ -795,6 +795,9 @@ impl ScreenCapture for LinuxBackend {
         &self,
         tx: tokio::sync::mpsc::Sender<axp_cu_core::PhysicalInputEvent>,
     ) -> CuResult<Option<axp_cu_core::PhysicalInputSubscription>> {
+        if self.session != DisplayServer::X11 {
+            return Ok(None);
+        }
         crate::xi2::subscribe_xi2_physical_input(tx)
     }
 
@@ -2204,5 +2207,15 @@ mod tests {
         assert!(backend.wayland_portal_input_enabled);
         let disabled = backend.with_wayland_portal_input(false);
         assert!(!disabled.wayland_portal_input_enabled);
+    }
+
+    #[test]
+    fn subscribe_physical_input_returns_none_on_wayland() {
+        use axp_cu_core::ScreenCapture;
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let sub = LinuxBackend::with_session(DisplayServer::Wayland)
+            .subscribe_physical_input(tx)
+            .expect("Wayland subscribe_physical_input should not error");
+        assert!(sub.is_none());
     }
 }

@@ -33,6 +33,15 @@ pub fn is_sensitive_macos_role(role: &str, subrole: Option<&str>) -> bool {
     matches_sensitive(role) || subrole.is_some_and(matches_sensitive)
 }
 
+/// Returns `true` when `role` is an editable macOS accessibility role.
+#[must_use]
+pub fn is_editable_macos_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+    )
+}
+
 /// Builds a lookup table mapping normalized compact node IDs (`<8-hex>` or `<8-hex>-2`, ...)
 /// to backend element handles, matching [`axp_cu_core::compact_a11y_snapshot`] and
 /// `axp-cu-linux`'s `build_node_ref_map`.
@@ -155,8 +164,8 @@ mod macos_native {
 
     use super::{
         FocusSnapshot, MAX_A11Y_NODES, MAX_BYTES, MAX_DEPTH, build_a11y_event, build_node_ref_map,
-        classify_focus_transition, is_sensitive_macos_role, is_stale_ax_error_code,
-        is_unsupported_ax_error_code,
+        classify_focus_transition, is_editable_macos_role, is_sensitive_macos_role,
+        is_stale_ax_error_code, is_unsupported_ax_error_code,
     };
     use crate::a11y::is_interesting_ax_role;
 
@@ -256,6 +265,14 @@ mod macos_native {
         Some((x, y, w, h))
     }
 
+    fn read_element_focused(el: &AXUIElement) -> bool {
+        let attr = AXAttribute::new(&CFString::new("AXFocused"));
+        el.attribute(&attr)
+            .ok()
+            .and_then(|v| v.downcast::<CFBoolean>())
+            .is_some_and(bool::from)
+    }
+
     fn read_a11y_blocking(cache: &NativeA11yCache) -> CuResult<A11ySnapshot> {
         if !application_is_trusted() {
             return Err(permission_denied_error());
@@ -335,6 +352,8 @@ mod macos_native {
                             break;
                         }
                         total_bytes = total_bytes.saturating_add(approx_bytes);
+                        let focused = read_element_focused(&el);
+                        let editable = is_editable_macos_role(&role);
                         entries.push((
                             A11yNode {
                                 role,
@@ -344,8 +363,8 @@ mod macos_native {
                                 y,
                                 w,
                                 h,
-                                editable: false,
-                                focused: false,
+                                editable,
+                                focused,
                             },
                             el,
                         ));
@@ -397,6 +416,8 @@ mod macos_native {
             }
 
             total_bytes = total_bytes.saturating_add(approx_bytes);
+            let focused = read_element_focused(&el);
+            let editable = is_editable_macos_role(&role);
             entries.push((
                 A11yNode {
                     role,
@@ -406,8 +427,8 @@ mod macos_native {
                     y,
                     w,
                     h,
-                    editable: false,
-                    focused: false,
+                    editable,
+                    focused,
                 },
                 el,
             ));
@@ -801,5 +822,17 @@ mod tests {
         );
         let win_ev = build_a11y_event(A11yEventKind::WindowActivated, &window_changed, 5678);
         assert_eq!(win_ev.detail.as_deref(), Some("zsh"));
+    }
+
+    #[test]
+    fn editable_macos_roles_match_expected_set() {
+        assert!(is_editable_macos_role("AXTextField"));
+        assert!(is_editable_macos_role("AXTextArea"));
+        assert!(is_editable_macos_role("AXComboBox"));
+        assert!(is_editable_macos_role("AXSearchField"));
+
+        assert!(!is_editable_macos_role("AXStaticText"));
+        assert!(!is_editable_macos_role("AXButton"));
+        assert!(!is_editable_macos_role("AXSlider"));
     }
 }

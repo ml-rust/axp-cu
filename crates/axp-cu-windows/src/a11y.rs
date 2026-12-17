@@ -105,7 +105,12 @@ fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> &'a str {
 }
 
 fn normalize_role(raw: &str) -> String {
-    strip_ascii_prefix_ci(raw.trim(), "controltype.").to_ascii_lowercase()
+    let lower = strip_ascii_prefix_ci(raw.trim(), "controltype.").to_ascii_lowercase();
+    if lower == "text" {
+        "static-text".to_string()
+    } else {
+        lower
+    }
 }
 
 fn is_password_flag(obj: &Map<String, Value>) -> bool {
@@ -256,6 +261,7 @@ pub fn parse_uia_json(raw: &str, max_nodes: usize, max_bytes: usize) -> CuResult
         }
 
         total_bytes = total_bytes.saturating_add(approx_bytes);
+        let editable = crate::uia_native::is_editable_uia_node(&role, None);
         nodes.push(A11yNode {
             role,
             name: clipped_name,
@@ -264,7 +270,7 @@ pub fn parse_uia_json(raw: &str, max_nodes: usize, max_bytes: usize) -> CuResult
             y,
             w,
             h,
-            editable: false,
+            editable,
             focused: false,
         });
     }
