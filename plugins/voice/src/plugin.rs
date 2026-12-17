@@ -1,7 +1,19 @@
 use std::path::Path;
-#[cfg(any(feature = "whisper", feature = "tts", feature = "vad", test))]
+#[cfg(any(
+    feature = "whisper",
+    feature = "tts",
+    feature = "vad",
+    feature = "smart-turn",
+    test
+))]
 use std::path::PathBuf;
-#[cfg(any(feature = "whisper", feature = "tts", feature = "vad", test))]
+#[cfg(any(
+    feature = "whisper",
+    feature = "tts",
+    feature = "vad",
+    feature = "smart-turn",
+    test
+))]
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -12,28 +24,48 @@ use serde_json::{Value, json};
 
 /// Optional Voice plugin implementing [`CuPlugin`] for audio inspection,
 /// resampling, speech-to-text, text-to-speech, and voice activity detection.
-#[cfg(any(feature = "whisper", feature = "tts", feature = "vad", test))]
-fn canonical_model_key(model_dir: &str) -> PathBuf {
-    std::fs::canonicalize(model_dir).unwrap_or_else(|_| PathBuf::from(model_dir))
+#[cfg(any(
+    feature = "whisper",
+    feature = "tts",
+    feature = "vad",
+    feature = "smart-turn",
+    test
+))]
+fn canonical_model_key(model_dir: impl AsRef<Path>) -> PathBuf {
+    let model_dir = model_dir.as_ref();
+    std::fs::canonicalize(model_dir).unwrap_or_else(|_| model_dir.to_path_buf())
 }
 
-#[cfg(any(feature = "whisper", feature = "tts", feature = "vad", test))]
-struct SingleSlotCache<T> {
+#[cfg(any(
+    feature = "whisper",
+    feature = "tts",
+    feature = "vad",
+    feature = "smart-turn",
+    test
+))]
+pub(crate) struct SingleSlotCache<T> {
     slot: Mutex<Option<(PathBuf, Arc<T>)>>,
 }
 
-#[cfg(any(feature = "whisper", feature = "tts", feature = "vad", test))]
+#[cfg(any(
+    feature = "whisper",
+    feature = "tts",
+    feature = "vad",
+    feature = "smart-turn",
+    test
+))]
 impl<T> SingleSlotCache<T> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             slot: Mutex::new(None),
         }
     }
 
-    fn get_or_load<F>(&self, model_dir: &str, load: F) -> CuResult<Arc<T>>
+    pub(crate) fn get_or_load<F>(&self, model_dir: impl AsRef<Path>, load: F) -> CuResult<Arc<T>>
     where
         F: FnOnce(&Path) -> CuResult<T>,
     {
+        let model_dir = model_dir.as_ref();
         let key = canonical_model_key(model_dir);
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_key, cached_val)) = guard.as_ref()
@@ -47,12 +79,12 @@ impl<T> SingleSlotCache<T> {
         let prev = guard.take();
         drop(prev);
 
-        let loaded = Arc::new(load(Path::new(model_dir))?);
+        let loaded = Arc::new(load(model_dir)?);
         *guard = Some((key, Arc::clone(&loaded)));
         Ok(loaded)
     }
 
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         let prev = guard.take();
         drop(guard);
@@ -88,7 +120,7 @@ struct CachedVad {
 #[cfg(feature = "vad")]
 static VAD_CACHE: SingleSlotCache<CachedVad> = SingleSlotCache::new();
 
-/// Clears all cached STT, TTS, and VAD models from memory.
+/// Clears all cached STT, TTS, VAD, and Smart Turn models from memory.
 pub fn clear_model_caches() {
     #[cfg(feature = "whisper")]
     WHISPER_CACHE.clear();
@@ -96,6 +128,8 @@ pub fn clear_model_caches() {
     TTS_CACHE.clear();
     #[cfg(feature = "vad")]
     VAD_CACHE.clear();
+    #[cfg(feature = "smart-turn")]
+    crate::smart_turn::clear_smart_turn_cache();
 }
 
 pub struct VoicePlugin;
@@ -390,8 +424,7 @@ pub fn transcribe_pcm_f32(
 ) -> CuResult<String> {
     use numr::runtime::Runtime as _;
 
-    let model_key = model_path.to_string_lossy();
-    let cached = WHISPER_CACHE.get_or_load(&model_key, load_cached_whisper)?;
+    let cached = WHISPER_CACHE.get_or_load(model_path, load_cached_whisper)?;
     let opts = voxr::whisper::TranscribeOptions {
         language,
         ..Default::default()
@@ -791,15 +824,13 @@ mod tests {
         let loads = AtomicUsize::new(0);
 
         let a1 = cache
-            .get_or_load(&dir_a.to_string_lossy(), |_| {
-                Ok(loads.fetch_add(1, Ordering::Relaxed) + 1)
-            })
+            .get_or_load(&dir_a, |_| Ok(loads.fetch_add(1, Ordering::Relaxed) + 1))
             .expect("load model_a");
         assert_eq!(*a1, 1);
         assert_eq!(loads.load(Ordering::Relaxed), 1);
 
         let a1_via_dotdot = cache
-            .get_or_load(&dir_a_sub.join("..").to_string_lossy(), |_| {
+            .get_or_load(dir_a_sub.join(".."), |_| {
                 Ok(loads.fetch_add(1, Ordering::Relaxed) + 1)
             })
             .expect("hit cache via non-canonical path");
@@ -811,9 +842,7 @@ mod tests {
         drop(a1_via_dotdot);
 
         let b1 = cache
-            .get_or_load(&dir_b.to_string_lossy(), |_| {
-                Ok(loads.fetch_add(1, Ordering::Relaxed) + 1)
-            })
+            .get_or_load(&dir_b, |_| Ok(loads.fetch_add(1, Ordering::Relaxed) + 1))
             .expect("switch to model_b");
         assert_eq!(*b1, 2);
         assert_eq!(loads.load(Ordering::Relaxed), 2);
@@ -828,15 +857,13 @@ mod tests {
         assert!(weak_b.upgrade().is_none(), "clear must free cached entry");
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = cache.get_or_load(&dir_a.to_string_lossy(), |_| -> CuResult<usize> {
+            let _ = cache.get_or_load(&dir_a, |_| -> CuResult<usize> {
                 panic!("simulated loader panic");
             });
         }));
 
         let recovered = cache
-            .get_or_load(&dir_a.to_string_lossy(), |_| {
-                Ok(loads.fetch_add(1, Ordering::Relaxed) + 1)
-            })
+            .get_or_load(&dir_a, |_| Ok(loads.fetch_add(1, Ordering::Relaxed) + 1))
             .expect("recover from poisoned cache mutex");
         assert_eq!(*recovered, 3);
 

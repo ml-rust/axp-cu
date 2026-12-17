@@ -27,6 +27,7 @@
 //! - `office`: Enables Office document automation helpers (when enabled).
 //! - `browser`: Enables browser automation helpers (when enabled).
 //! - `voice`: Enables voice/audio automation helpers (when enabled).
+//! - `smart-turn`: Enables Smart Turn v3 semantic end-of-turn detection within `voice`.
 //! - `all-backends`: Enables `osworld`, `linux`, `macos`, and `windows`.
 //!
 //! # Quick Example
@@ -70,6 +71,9 @@ pub use axp_cu_macos as macos;
 
 #[cfg(feature = "windows")]
 pub use axp_cu_windows as windows;
+
+#[cfg(feature = "voice")]
+pub use axp_cu_plugin_voice as voice;
 
 #[cfg(any(
     all(target_os = "linux", feature = "linux"),

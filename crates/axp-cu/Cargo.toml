@@ -19,6 +19,7 @@ axp-cu-osworld = { workspace = true, optional = true }
 axp-cu-linux = { workspace = true, optional = true }
 axp-cu-macos = { workspace = true, optional = true }
 axp-cu-windows = { workspace = true, optional = true }
+axp-cu-plugin-voice = { workspace = true, optional = true }
 
 [features]
 default = ["reactive", "reactive-ocr", "osworld", "native"]
@@ -30,8 +31,11 @@ osworld = ["dep:axp-cu-osworld"]
 linux = ["dep:axp-cu-linux"]
 macos = ["dep:axp-cu-macos"]
 windows = ["dep:axp-cu-windows"]
+voice = ["dep:axp-cu-plugin-voice"]
+smart-turn = ["voice", "axp-cu-plugin-voice/smart-turn"]
 native = ["linux", "macos", "windows"]
 all-backends = ["osworld", "linux", "macos", "windows"]
+
 
 [dev-dependencies]
 tokio = { workspace = true }

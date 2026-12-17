@@ -148,9 +148,9 @@ pub(crate) fn active_window() -> CuResult<Option<WindowInfo>> {
             bounds,
             focused: w.is_focused().unwrap_or(false),
             coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
-            window_id: None,
-            app_name: None,
-            pid: None,
+            window_id: w.id().ok().map(|id| id.to_string()),
+            app_name: w.app_name().ok().filter(|s| !s.trim().is_empty()),
+            pid: w.pid().ok().filter(|&p| p > 0),
         }
     });
 
