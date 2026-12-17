@@ -3,8 +3,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use axp_cu_core::{
-    ClickButton, CuError, CuResult, CursorState, DisplayGeometry, ExecResult, InputCoordSpace,
-    InputState, MonitorInfo, PixelFormat, RawFrame, Rect, WindowInfo,
+    ClickButton, CuError, CuResult, CursorState, ExecResult, InputCoordSpace, InputState,
+    MonitorInfo, PixelFormat, RawFrame, Rect, WindowInfo,
 };
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
@@ -194,23 +194,16 @@ pub(crate) fn capture_raw() -> CuResult<RawFrame> {
         monitor.scale_factor(),
     ) {
         (Ok(origin_x), Ok(origin_y), Ok(width_pt), Ok(height_pt), Ok(scale_factor)) => {
-            let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
-                scale_factor
-            } else {
-                1.0
-            };
-            Some(DisplayGeometry {
+            let mut geom = crate::backend::monitor_geometry_macos(
                 origin_x,
                 origin_y,
                 width_pt,
                 height_pt,
                 scale_factor,
-                physical_origin_x: origin_x,
-                physical_origin_y: origin_y,
-                physical_width: width,
-                physical_height: height,
-                input_space: InputCoordSpace::LogicalPoints,
-            })
+            );
+            geom.physical_width = width;
+            geom.physical_height = height;
+            Some(geom)
         }
         _ => None,
     };

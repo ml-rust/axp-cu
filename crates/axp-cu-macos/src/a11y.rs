@@ -306,7 +306,7 @@ pub fn parse_ax_json(json_str: &str, max_nodes: usize, max_bytes: usize) -> CuRe
             y,
             w,
             h,
-            editable: false,
+            editable: crate::a11y_native::is_editable_macos_role(role),
             focused: false,
         });
     }

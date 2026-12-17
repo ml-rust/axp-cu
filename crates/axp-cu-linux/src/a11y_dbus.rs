@@ -25,8 +25,12 @@ pub const DBUS_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
 pub const ATSPI_STATE_ACTIVE: u32 = 1;
 /// AT-SPI state bit: `ATSPI_STATE_DEFUNCT` (destroyed backing widget).
 pub const ATSPI_STATE_DEFUNCT: u32 = 6;
+/// AT-SPI state bit: `ATSPI_STATE_EDITABLE` (editable text/widget).
+pub const ATSPI_STATE_EDITABLE: u32 = 7;
+/// AT-SPI state bit: `ATSPI_STATE_FOCUSABLE` (widget can accept keyboard focus).
+pub const ATSPI_STATE_FOCUSABLE: u32 = 11;
 /// AT-SPI state bit: `ATSPI_STATE_FOCUSED` (focused widget/window).
-pub const ATSPI_STATE_FOCUSED: u32 = 11;
+pub const ATSPI_STATE_FOCUSED: u32 = 12;
 /// AT-SPI state bit: `ATSPI_STATE_ICONIFIED` (minimized window/frame).
 pub const ATSPI_STATE_ICONIFIED: u32 = 15;
 /// AT-SPI state bit: `ATSPI_STATE_SENSITIVE` (reacts to user interaction; NOT a password flag).
@@ -229,6 +233,18 @@ pub fn build_atspi_node(
     text: &str,
     bounds: (i32, i32, i32, i32),
 ) -> Option<A11yNode> {
+    build_atspi_node_with_states(role, name, text, bounds, &[])
+}
+
+/// Converts raw AT-SPI node attributes and `GetState` bitmask words into an [`A11yNode`].
+#[must_use]
+pub fn build_atspi_node_with_states(
+    role: &str,
+    name: &str,
+    text: &str,
+    bounds: (i32, i32, i32, i32),
+    state_words: &[u32],
+) -> Option<A11yNode> {
     let normalized_role = normalize_atspi_role(role);
     if normalized_role.is_empty()
         || is_password_role(&normalized_role)
@@ -263,8 +279,8 @@ pub fn build_atspi_node(
         y,
         w,
         h,
-        editable: false,
-        focused: false,
+        editable: has_atspi_state(state_words, ATSPI_STATE_EDITABLE),
+        focused: has_atspi_state(state_words, ATSPI_STATE_FOCUSED),
     })
 }
 
@@ -379,7 +395,7 @@ mod linux_dbus {
     use super::{
         ATSPI_REGISTRY_BUS, ATSPI_ROOT_PATH, DBUS_CALL_TIMEOUT, DBUS_TOTAL_TIMEOUT,
         MAX_CHILDREN_PER_NODE, MAX_DBUS_DEPTH, MAX_DBUS_VISITED_NODES, MAX_DBUS_VISITED_PER_APP,
-        SnapshotBuilder, atspi_role_name_from_id, build_atspi_node, format_atspi_value,
+        SnapshotBuilder, atspi_role_name_from_id, build_atspi_node_with_states, format_atspi_value,
         has_atspi_state, is_password_role, is_valid_atspi_ref, is_valid_bounds,
         normalize_atspi_role, sanitize_bus_address, should_skip_atspi_state,
     };
@@ -790,7 +806,7 @@ mod linux_dbus {
                 continue;
             }
 
-            if let Some(state) = dbus_call::<_, Vec<u32>>(
+            let state_words = dbus_call::<_, Vec<u32>>(
                 &conn,
                 &dest,
                 &path,
@@ -800,8 +816,8 @@ mod linux_dbus {
                 deadline,
             )
             .await
-                && should_skip_atspi_state(&state)
-            {
+            .unwrap_or_default();
+            if !state_words.is_empty() && should_skip_atspi_state(&state_words) {
                 continue;
             }
 
@@ -848,7 +864,9 @@ mod linux_dbus {
                         text = fetch_value_text(&conn, &dest, &path, deadline).await;
                     }
 
-                    if let Some(node) = build_atspi_node(&role, &name, &text, bounds) {
+                    if let Some(node) =
+                        build_atspi_node_with_states(&role, &name, &text, bounds, &state_words)
+                    {
                         if !builder.push(node.clone()) {
                             break;
                         }
@@ -1164,5 +1182,27 @@ mod tests {
                 "/org/a11y/atspi/accessible/4".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn build_atspi_node_with_states_maps_editable_and_focused_bits() {
+        let focusable_only = [1u32 << ATSPI_STATE_FOCUSABLE];
+        let n_focusable =
+            build_atspi_node_with_states("push-button", "OK", "", (0, 0, 40, 20), &focusable_only)
+                .expect("focusable button");
+        assert!(!n_focusable.editable);
+        assert!(!n_focusable.focused);
+
+        let editable_and_focused = [(1u32 << ATSPI_STATE_EDITABLE) | (1u32 << ATSPI_STATE_FOCUSED)];
+        let n_edit = build_atspi_node_with_states(
+            "entry",
+            "Search",
+            "hello",
+            (0, 0, 100, 24),
+            &editable_and_focused,
+        )
+        .expect("editable focused entry");
+        assert!(n_edit.editable);
+        assert!(n_edit.focused);
     }
 }
