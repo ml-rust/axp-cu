@@ -336,6 +336,14 @@ impl UserTakeoverMonitor {
         guard.last_phys_move = None;
     }
 
+    /// Disarms expected-cursor polling drift (`CursorMoved`, e.g. while waiting
+    /// on an LLM round-trip) without stopping the monitor or disarming
+    /// `DoubleEscape`. Hardware `UserMouseMoved` events on
+    /// `subscribe_physical_input` backends remain governed by `set_suspended`.
+    pub fn disarm_cursor_drift(&self) {
+        self.clear_expected_cursor();
+    }
+
     /// Suspends or resumes takeover detection without altering `paused` or
     /// `last_escape_pressed`.
     pub fn set_suspended(&self, suspended: bool) {
@@ -1092,6 +1100,53 @@ mod tests {
         monitor.begin_agent_motion();
         monitor.end_agent_motion(f64::NAN, 30.0, InputCoordSpace::PhysicalPixels);
         assert!(!monitor.is_paused());
+        monitor.stop();
+    }
+
+    #[tokio::test]
+    async fn disarm_cursor_drift_suppresses_cursor_moved_while_keeping_double_escape() {
+        let backend = Arc::new(MockInputBackend::new(
+            Some(crate::types::CursorState {
+                x: 100,
+                y: 100,
+                coord_space: InputCoordSpace::PhysicalPixels,
+                shape: None,
+            }),
+            true,
+        ));
+        let monitor = UserTakeoverMonitor::start(
+            Arc::clone(&backend),
+            TakeoverConfig {
+                poll_interval_ms: 5,
+                drift_threshold_px: 18.0,
+                agent_grace_ms: 10,
+                double_escape_window_ms: 500,
+            },
+        )
+        .unwrap();
+
+        monitor.notify_agent_cursor(100.0, 100.0, InputCoordSpace::PhysicalPixels);
+        monitor.disarm_cursor_drift();
+
+        backend.set_cursor(Some(crate::types::CursorState {
+            x: 300,
+            y: 300,
+            coord_space: InputCoordSpace::PhysicalPixels,
+            shape: None,
+        }));
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert!(
+            !monitor.is_paused(),
+            "cursor drift after disarm_cursor_drift must not trigger CursorMoved"
+        );
+
+        // DoubleEscape must still trigger takeover.
+        monitor.record_escape_state(true);
+        monitor.record_escape_state(false);
+        monitor.record_escape_state(true);
+        let ev = monitor.latest().expect("DoubleEscape event");
+        assert_eq!(ev.reason, TakeoverReason::DoubleEscape);
+        assert!(monitor.is_paused());
         monitor.stop();
     }
 }
