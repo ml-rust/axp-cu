@@ -137,11 +137,17 @@ fn default_cu_capabilities(
         .collect())
 }
 
-fn resolve_bootstrap_token(args: &Args) -> Option<String> {
-    args.bootstrap_token
-        .clone()
-        .or_else(|| std::env::var("AXP_BOOTSTRAP_TOKEN").ok())
-        .filter(|t| !t.is_empty())
+fn resolve_bootstrap_token(args: &Args) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    if let Some(raw) = args.bootstrap_token.as_deref() {
+        if raw.trim().is_empty() {
+            return Err("--bootstrap-token must not be empty or whitespace-only".into());
+        }
+        return Ok(Some(raw.to_owned()));
+    }
+    match std::env::var("AXP_BOOTSTRAP_TOKEN") {
+        Ok(raw) if !raw.is_empty() => Ok(Some(raw)),
+        _ => Ok(None),
+    }
 }
 
 fn build_server_policy(
@@ -158,6 +164,9 @@ fn build_server_policy(
 
     let resolved_state_dir = match args.state_dir.as_ref() {
         Some(dir) => {
+            if dir.as_os_str().is_empty() {
+                return Err("--state-dir must not be empty".into());
+            }
             let abs = if dir.is_absolute() {
                 dir.clone()
             } else {
@@ -343,7 +352,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(None) | Err(_) => None,
     };
 
-    let bootstrap_token = resolve_bootstrap_token(&args);
+    let bootstrap_token = resolve_bootstrap_token(&args)?;
     let policy = build_server_policy(
         &args,
         backend.label(),
@@ -372,13 +381,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         a11y_cache: Arc::clone(&a11y_cache),
         backend: Arc::clone(&backend),
     };
-    let router = axp_transport::build_router(app_state.clone())
-        .merge(media::media_router_with_allowed_origins(
-            Arc::clone(&media_cache),
-            Arc::new(app_state.policy.channel_allowed_origins.clone()),
-        ))
-        .merge(ws::ws_router(ws_state))
-        .merge(channel::channel_router(channel_state));
+    let allowed_hosts = Arc::new(app_state.policy.allowed_hosts.clone());
+    let custom_routes = media::media_router_with_allowed_origins(
+        Arc::clone(&media_cache),
+        Arc::new(app_state.policy.channel_allowed_origins.clone()),
+    )
+    .merge(ws::ws_router(ws_state))
+    .merge(channel::channel_router(channel_state))
+    .layer(axum::middleware::from_fn_with_state(
+        allowed_hosts,
+        ws::host_guard_middleware,
+    ));
+    let router = axp_transport::build_router(app_state.clone()).merge(custom_routes);
 
     use axum::serve::ListenerExt as _;
     let listener = TcpListener::bind(args.listen).await?;
@@ -448,6 +462,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(handle) = reaper_handle {
         handle.abort();
+        let _ = handle.await;
     }
 
     Ok(())
@@ -564,7 +579,7 @@ mod tests {
             Some(std::path::Path::new("/tmp/axp-cu-state"))
         );
 
-        let token = resolve_bootstrap_token(&args);
+        let token = resolve_bootstrap_token(&args).expect("resolve token");
         let policy =
             build_server_policy(&args, "test", &[], token.as_deref()).expect("build server policy");
         assert_eq!(policy.min_protocol_version, "1.0.0");
@@ -823,18 +838,35 @@ mod tests {
         server.abort();
     }
 
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("time")
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[tokio::test]
     async fn durable_state_persists_session_across_restart() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "axp-cu-durable-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let tmp_guard = TempDirGuard::new("axp-cu-durable-test");
+        let tmp_dir = &tmp_guard.0;
         let tmp_str = tmp_dir.to_string_lossy().to_string();
 
         let args = Args::try_parse_from([
@@ -919,8 +951,6 @@ mod tests {
                 .unwrap_or(false),
             "restored session should remain authorized"
         );
-
-        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
@@ -937,18 +967,12 @@ mod tests {
 
     #[test]
     fn local_discovery_publishes_and_cleans_up_on_drop() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "axp-cu-discovery-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let tmp_guard = TempDirGuard::new("axp-cu-discovery-test");
+        let tmp_dir = &tmp_guard.0;
 
         let addr: SocketAddr = "127.0.0.1:17878".parse().expect("addr");
         let guard = axp_transport::LocalEndpointGuard::publish_in(
-            &tmp_dir,
+            tmp_dir,
             "axp-cu",
             format!("http://{addr}"),
             None,
@@ -970,7 +994,73 @@ mod tests {
 
         drop(guard);
         assert!(!pid_file.exists(), "pid manifest should be removed on drop");
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn policy_rejects_empty_bootstrap_token_state_dir_parent_dir_and_host_id() {
+        let empty_tok = Args::try_parse_from(["axp-cu-server", "--bootstrap-token", ""])
+            .expect("parse empty token");
+        assert!(resolve_bootstrap_token(&empty_tok).is_err());
+
+        assert!(Args::try_parse_from(["axp-cu-server", "--state-dir", ""]).is_err());
+        let mut empty_state = Args::try_parse_from(["axp-cu-server"]).expect("parse defaults");
+        empty_state.state_dir = Some(std::path::PathBuf::new());
+        assert!(build_server_policy(&empty_state, "test", &[], None).is_err());
+
+        let parent_state = Args::try_parse_from(["axp-cu-server", "--state-dir", "../escape"])
+            .expect("parse parent state-dir");
+        assert!(build_server_policy(&parent_state, "test", &[], None).is_err());
+
+        let empty_host = Args::try_parse_from(["axp-cu-server", "--host-id", "   "])
+            .expect("parse blank host-id");
+        assert!(build_server_policy(&empty_host, "test", &[], None).is_err());
+    }
+
+    #[tokio::test]
+    async fn custom_routes_enforce_host_guard_middleware() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let backend = Arc::new(
+            CuBackend::resolve(BackendArg::Auto, None, std::env::consts::OS).expect("backend"),
+        );
+        let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let allowed_hosts = Arc::new(vec!["studio.internal".to_string()]);
+        let router =
+            media::media_router_with_allowed_origins(media_cache, Arc::new(Vec::new())).layer(
+                axum::middleware::from_fn_with_state(allowed_hosts, ws::host_guard_middleware),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        async fn get_status(addr: SocketAddr, host: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let req = format!(
+                "GET /media/screen.jpg HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = vec![0u8; 256];
+            let n = stream.read(&mut buf).await.expect("read");
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        }
+
+        let evil = get_status(addr, "evil.example:7878").await;
+        assert!(
+            evil.starts_with("HTTP/1.1 403"),
+            "expected 403, got: {evil}"
+        );
+
+        let allowed = get_status(addr, "studio.internal:7878").await;
+        assert!(
+            !allowed.starts_with("HTTP/1.1 403") && !allowed.starts_with("HTTP/1.1 400"),
+            "expected allowed Host to pass middleware, got: {allowed}"
+        );
+
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

@@ -1396,16 +1396,28 @@ async fn delta_handler<B: ScreenCapture + Send + Sync + 'static>(
     Json(resp).into_response()
 }
 
+const MAX_MEDIA_STREAM_INBOUND_BYTES: usize = 64 * 1024;
+
 async fn stream_handler<B: ScreenCapture + Send + Sync + 'static>(
     headers: HeaderMap,
     axum::Extension(allowed_origins): axum::Extension<Arc<Vec<String>>>,
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
     State(cache): State<Arc<MediaCache<B>>>,
     Query(query): Query<StreamQuery>,
 ) -> Response {
     if let Err(status) = crate::ws::validate_origin(&headers, &allowed_origins) {
         return (status, "cross-origin WebSocket upgrade rejected").into_response();
     }
+    let Ok(ws) = ws else {
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            "expected WebSocket upgrade headers",
+        )
+            .into_response();
+    };
+    let ws = ws
+        .max_message_size(MAX_MEDIA_STREAM_INBOUND_BYTES)
+        .max_frame_size(MAX_MEDIA_STREAM_INBOUND_BYTES);
     let q = query.q.unwrap_or(DEFAULT_JPEG_QUALITY).clamp(1, 100);
     let max_w = query
         .max_w

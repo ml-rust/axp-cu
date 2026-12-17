@@ -11,6 +11,18 @@
 | `--listen` | `127.0.0.1:7878` | TCP address to listen on |
 | `--plugin <NAME>` | None (repeatable) | Enable a Layer-3 plugin (supported: `office`, `browser`, `voice`) |
 | `--dry-run` | `false` | Validate mutating actions and return `{ dry_run: true, planned }` without executing them on the backend |
+| `--ocr-models-dir <DIR>` | `AXP_CU_OCR_MODELS_DIR` | Directory containing PP-OCRv6 model files for `desktop://scene` OCR fallback |
+| `--ocr-tier <TIER>` | `tiny` | OCR model tier when `--ocr-models-dir` is set (`tiny` or `small`) |
+| `--min-protocol-version <VER>` | `0.2.0` | Minimum accepted AXP protocol version (`0.2.0` or `1.0.0`) |
+| `--mcp` | `false` | Enable the inbound MCP edge (`POST /mcp`) and expose `desktop://` state resources |
+| `--allow-code-jobs` | `false` | Enable in-process `code` jobs on AXP 1.x sessions |
+| `--bootstrap-token <TOKEN>` | `AXP_BOOTSTRAP_TOKEN` | Bearer token required on `session.open` (mandatory on non-loopback `--listen`) |
+| `--state-dir <DIR>` | `None` | Directory for durable AXP 1.0 host state across restarts |
+| `--host-id <ID>` | auto | Stable host identifier for durable state (`--state-dir`) |
+| `--session-idle-timeout-secs <SECS>` | AXP default | Sliding session inactivity timeout (`0` disables idle expiry) |
+| `--allowed-host <HOST>` | loopback only (repeatable) | Additional allowed HTTP `Host` header values (applies across control, media, and WS planes) |
+| `--channel-allowed-origin <ORIGIN>` | loopback only (repeatable) | Additional allowed browser `Origin` values for `/ws/session`, `/channel/desktop`, and `/media/stream` |
+| `--no-local-discovery` | `false` | Disable local endpoint manifest publishing (`LocalEndpointGuard`) on loopback |
 
 ### Diagnostics (`axp-cu-server doctor`)
 
@@ -39,9 +51,10 @@ curl -sS -X POST http://127.0.0.1:7878/ \
     "method": "session.open",
     "params": {
       "protocol_version": "1.0.0",
-      "resources": [
-        { "kind": "workspace", "id": "/tmp" }
-      ],
+      "resources": [],
+      "profiles": {
+        "x-axp-cu.desktop": ["0.1"]
+      },
       "sandbox_tier": "dev-none",
       "capabilities": [
         "tool:ui_click",
@@ -157,7 +170,7 @@ curl -sS -X POST http://127.0.0.1:7878/ \
 Multiplexed WebSocket endpoint for subscribing to live frames/a11y events and invoking capabilities on a single connection.
 
 - **Authentication**: Pass `Authorization: Bearer <cap_token>` and `X-Axp-Session-Id` headers (query-string tokens are rejected).
-- **CSWSH protection**: Browser `Origin` headers are rejected unless they match the loopback listener host.
+- **CSWSH & Host protection**: Non-loopback `Host` headers require `--allowed-host`, and non-loopback browser `Origin` headers require `--channel-allowed-origin`.
 - **Client messages (JSON)**:
   - `{"type":"subscribe","frames":true,"a11y":true,"quality":75,"format":"lines"}`
   - `{"type":"call","id":"1","capability":"ui_click","args":{"x":120,"y":240}}`
@@ -187,7 +200,7 @@ Native `axp.channel` 0.1 WebSocket endpoint using `axp_proto`'s RFC 0003 binary 
 | `GET /media/screen.jpg` | `q` (`1..=100`, default `75`), `max_w` (`64..=3840`, default `1280`), `monitor` (optional monitor ID) | Cached resized JPEG frame with `ETag: "<seq>"`, `Cache-Control: no-cache`, `X-Frame-Seq`, `X-Image-Width`, `X-Image-Height`, and `X-Display-*` geometry headers (`If-None-Match` returns `304 Not Modified`); when `monitor=<id>` is set, bypasses primary cache and returns the target monitor's JPEG, weak monitor `ETag`, and monitor `X-Display-*` headers |
 | `GET /media/crop` | `x`, `y`, `w`, `h`, `q` (`1..=100`, default `85`), `seq` (optional) | Crop a region from the current or cached `seq` frame as JPEG |
 | `GET /media/delta` | `since` (optional `seq`), `q` (`1..=100`, default `75`), `max_w` (`64..=3840`, default `1280`) | JSON tile delta (`{ seq, unchanged, width, height, changed_ratio, dirty_rects, changed_tiles, total_tiles, jpeg_bytes_len }`) against cached `since` frame (falls back to full-frame if `since` is absent, evicted, or resized) |
-| `GET /media/history` | `limit` (optional) | List recent cached frame metadata (`seq`, `timestamp_ms`, `width`, `height`) |
+| `GET /media/history` | `n` (default `5`), `stride_ms`, `q` (`1..=100`), `max_w` (`64..=3840`) | List recent cached frames (`seq`, `timestamp_ms`, `width`, `height`, `jpeg_base64`) |
 | `GET /media/stream` | `codec` (`jpeg`\|`h264`, default `jpeg`), `q` (`1..=100`), `max_w` (`64..=3840`), `fps` (`1..=30`, default `10`), `dedup` (`0`\|`1`, default `1`) | Continuous WebSocket stream of binary JPEG or H.264 frames (`h264` requires `--features video-h264`); skips duplicate unchanged frames when `dedup != 0` |
 
 ```sh
