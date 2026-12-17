@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [blacksmith-6vcpu-macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
       RUSTFLAGS: -D warnings
