@@ -6,6 +6,16 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-17
+
+### Added
+- **Zero-spawn native macOS accessibility and event push.** `axp-cu-macos` now reads the accessibility tree, invokes elements (`a11y_invoke`), and sets field values (`a11y_set_value`) directly via macOS Accessibility APIs with per-element timeouts, `AXRole`+`AXSubrole` password redaction, and automatic `osascript` fallback, plus a native focus-change event watcher (`subscribe_a11y_events`) bringing all three desktop operating systems to native accessibility parity.
+- **Wayland XDG Desktop Portal capture and input on Linux.** `axp-cu-linux` now uses `org.freedesktop.portal.Screenshot` via pure-Rust `ashpd` (enabled by default via `wayland-portal`) with a bounded timeout and automatic fallback to `grim`/`spectacle`/`gnome-screenshot`, plus opt-in `RemoteDesktop` + `ScreenCast` portal input (`AXP_CU_WAYLAND_PORTAL_INPUT=1` or `with_wayland_portal_input(true)`) using native Linux evdev keycodes and pointer events.
+- **Native `axp.channel` 0.1 binary frame stream (`GET /channel/desktop`).** `axp-cu-server` now exposes an RFC 0003 binary WebSocket channel using `axp_proto` binary framing and `Hello`/`Ack`/`End` control frames, streaming resized JPEG frames, optional H.264 Annex-B NAL units (`--features video-h264`), and incremental `a11y/delta` lines with sliding-window backpressure and latest-frame-wins coalescing alongside authenticated upstream capability dispatch.
+
+### Fixed
+- **WebSocket authentication documentation.** Aligned `/ws/session` client message examples and required auth headers (`Authorization: Bearer <cap_token>` and `X-Axp-Session-Id`) in `docs/API.md` with the server implementation.
+
 ## [0.11.0] - 2026-12-16
 
 ### Added
@@ -154,7 +164,8 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Desktop input.** The Windows, macOS, and Linux backends check input before passing it to platform tools.
 - **Protocol routes.** JPEG endpoints use `/media/*`. JSON-RPC commands use `/`.
 
-[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/ml-rust/axp-cu/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/ml-rust/axp-cu/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/ml-rust/axp-cu/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/ml-rust/axp-cu/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/ml-rust/axp-cu/compare/v0.8.0...v0.9.0
