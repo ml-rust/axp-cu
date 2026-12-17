@@ -61,13 +61,20 @@ impl<T> SingleSlotCache<T> {
 }
 
 #[cfg(feature = "whisper")]
-struct CachedWhisper {
-    device: numr::runtime::cpu::CpuDevice,
-    bundle: voxr::whisper::WhisperBundle<numr::runtime::cpu::CpuRuntime>,
+enum CachedWhisperRuntime {
+    #[cfg(feature = "wgpu")]
+    Wgpu {
+        client: numr::runtime::wgpu::WgpuClient,
+        bundle: voxr::whisper::WhisperBundle<numr::runtime::wgpu::WgpuRuntime>,
+    },
+    Cpu {
+        device: numr::runtime::cpu::CpuDevice,
+        bundle: voxr::whisper::WhisperBundle<numr::runtime::cpu::CpuRuntime>,
+    },
 }
 
 #[cfg(feature = "whisper")]
-static WHISPER_CACHE: SingleSlotCache<CachedWhisper> = SingleSlotCache::new();
+static WHISPER_CACHE: SingleSlotCache<CachedWhisperRuntime> = SingleSlotCache::new();
 
 #[cfg(feature = "tts")]
 static TTS_CACHE: SingleSlotCache<voxr::tts::TtsBundle> = SingleSlotCache::new();
@@ -322,22 +329,96 @@ fn resample_audio(input: &Value) -> CuResult<Value> {
     }))
 }
 
+#[cfg(feature = "whisper")]
+fn load_cached_whisper(model_path: &Path) -> CuResult<CachedWhisperRuntime> {
+    #[cfg(feature = "wgpu")]
+    if let Ok(backend) = voxr::whisper::WhisperBackend::wgpu_or_cpu(0) {
+        match backend {
+            voxr::whisper::WhisperBackend::Wgpu { device, client } => {
+                let bundle = if model_path.is_file() {
+                    voxr::whisper::WhisperBundle::<numr::runtime::wgpu::WgpuRuntime>::from_gguf(
+                        model_path, &device,
+                    )
+                    .map_err(|e| CuError::Backend(format!("whisper gguf load failed: {e}")))?
+                } else {
+                    voxr::whisper::WhisperBundle::<numr::runtime::wgpu::WgpuRuntime>::from_dir(
+                        model_path, &device,
+                    )
+                    .map_err(|e| CuError::Backend(format!("whisper dir load failed: {e}")))?
+                };
+                return Ok(CachedWhisperRuntime::Wgpu { client, bundle });
+            }
+            voxr::whisper::WhisperBackend::Cpu { device, .. } => {
+                let bundle = if model_path.is_file() {
+                    voxr::whisper::WhisperBundle::<numr::runtime::cpu::CpuRuntime>::from_gguf(
+                        model_path, &device,
+                    )
+                    .map_err(|e| CuError::Backend(format!("whisper gguf load failed: {e}")))?
+                } else {
+                    voxr::whisper::WhisperBundle::<numr::runtime::cpu::CpuRuntime>::from_dir(
+                        model_path, &device,
+                    )
+                    .map_err(|e| CuError::Backend(format!("whisper dir load failed: {e}")))?
+                };
+                return Ok(CachedWhisperRuntime::Cpu { device, bundle });
+            }
+        }
+    }
+
+    let device = numr::runtime::cpu::CpuDevice::new();
+    let bundle = if model_path.is_file() {
+        voxr::whisper::WhisperBundle::<numr::runtime::cpu::CpuRuntime>::from_gguf(
+            model_path, &device,
+        )
+        .map_err(|e| CuError::Backend(format!("whisper gguf load failed: {e}")))?
+    } else {
+        voxr::whisper::WhisperBundle::<numr::runtime::cpu::CpuRuntime>::from_dir(
+            model_path, &device,
+        )
+        .map_err(|e| CuError::Backend(format!("whisper dir load failed: {e}")))?
+    };
+    Ok(CachedWhisperRuntime::Cpu { device, bundle })
+}
+
+/// Transcribes in-memory mono PCM `f32` samples using the cached Whisper runtime.
+#[cfg(feature = "whisper")]
+pub fn transcribe_pcm_f32(
+    model_path: &Path,
+    samples: &[f32],
+    sample_rate: usize,
+    language: Option<&str>,
+) -> CuResult<String> {
+    use numr::runtime::Runtime as _;
+
+    let model_key = model_path.to_string_lossy();
+    let cached = WHISPER_CACHE.get_or_load(&model_key, load_cached_whisper)?;
+    let opts = voxr::whisper::TranscribeOptions {
+        language,
+        ..Default::default()
+    };
+
+    let transcription = match cached.as_ref() {
+        #[cfg(feature = "wgpu")]
+        CachedWhisperRuntime::Wgpu { client, bundle } => bundle
+            .transcribe(client, samples, sample_rate, &opts)
+            .map_err(|e| CuError::Backend(format!("whisper transcribe failed: {e}")))?,
+        CachedWhisperRuntime::Cpu { device, bundle } => {
+            let client = numr::runtime::cpu::CpuRuntime::default_client(device);
+            bundle
+                .transcribe(&client, samples, sample_rate, &opts)
+                .map_err(|e| CuError::Backend(format!("whisper transcribe failed: {e}")))?
+        }
+    };
+
+    Ok(transcription.text)
+}
+
 fn transcribe_audio(input: &Value) -> CuResult<Value> {
     let _path = require_non_empty_str(input, "path")?;
     let _model_dir = resolve_model_dir(input, "AXP_CU_VOICE_WHISPER_DIR")?;
 
     #[cfg(feature = "whisper")]
     {
-        use numr::runtime::Runtime as _;
-        let cached = WHISPER_CACHE.get_or_load(&_model_dir, |dir| {
-            let device = numr::runtime::cpu::CpuDevice::new();
-            let bundle = voxr::whisper::WhisperBundle::<numr::runtime::cpu::CpuRuntime>::from_dir(
-                dir, &device,
-            )
-            .map_err(|e| CuError::Backend(format!("whisper load failed: {e}")))?;
-            Ok(CachedWhisper { device, bundle })
-        })?;
-        let client = numr::runtime::cpu::CpuRuntime::default_client(&cached.device);
         let samples = voxr::decode::decode_audio_file_mono_at(Path::new(_path), 16_000)
             .map_err(|e| CuError::Backend(format!("audio decode failed: {e}")))?;
         let language = input
@@ -345,15 +426,8 @@ fn transcribe_audio(input: &Value) -> CuResult<Value> {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let opts = voxr::whisper::TranscribeOptions {
-            language,
-            ..Default::default()
-        };
-        let transcription = cached
-            .bundle
-            .transcribe(&client, &samples, 16_000, &opts)
-            .map_err(|e| CuError::Backend(format!("whisper transcribe failed: {e}")))?;
-        Ok(json!({ "text": transcription.text }))
+        let text = transcribe_pcm_f32(Path::new(&_model_dir), &samples, 16_000, language)?;
+        Ok(json!({ "text": text }))
     }
 
     #[cfg(not(feature = "whisper"))]
@@ -411,8 +485,18 @@ fn detect_vad(input: &Value) -> CuResult<Value> {
         use numr::runtime::Runtime as _;
         let cached = VAD_CACHE.get_or_load(&_model_dir, |dir| {
             let device = numr::runtime::cpu::CpuDevice::new();
+            let model_file = if dir.is_file() {
+                dir.to_path_buf()
+            } else {
+                let silero_16k = dir.join("silero_vad_16k.safetensors");
+                if silero_16k.is_file() {
+                    silero_16k
+                } else {
+                    dir.join("model.safetensors")
+                }
+            };
             let vad = boostr::model::audio::vad::SileroVad::<numr::runtime::cpu::CpuRuntime>::from_safetensors(
-                dir.join("model.safetensors"),
+                model_file,
                 &device,
             )
             .map_err(|e| CuError::Backend(format!("vad load failed: {e}")))?;
@@ -440,6 +524,106 @@ fn detect_vad(input: &Value) -> CuResult<Value> {
         Err(CuError::Unsupported(
             "voice_vad requires the vad feature".to_string(),
         ))
+    }
+}
+
+/// Streaming voice-activity event emitted by [`StreamingVadGate`].
+#[cfg(feature = "vad")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum VadGateEvent {
+    Silence {
+        prob: f32,
+    },
+    SpeechStart {
+        prob: f32,
+        audio: Vec<f32>,
+    },
+    SpeechChunk {
+        prob: f32,
+    },
+    SpeechEnd {
+        audio: Vec<f32>,
+        start_sample: usize,
+        end_sample: usize,
+    },
+    SpeechCancel {
+        duration_samples: usize,
+    },
+}
+
+#[cfg(feature = "vad")]
+impl From<voxr::vad::VadStreamEvent> for VadGateEvent {
+    fn from(event: voxr::vad::VadStreamEvent) -> Self {
+        match event {
+            voxr::vad::VadStreamEvent::Silence { prob } => Self::Silence { prob },
+            voxr::vad::VadStreamEvent::SpeechStart { prob, audio } => {
+                Self::SpeechStart { prob, audio }
+            }
+            voxr::vad::VadStreamEvent::SpeechChunk { prob } => Self::SpeechChunk { prob },
+            voxr::vad::VadStreamEvent::SpeechEnd {
+                audio,
+                start_sample,
+                end_sample,
+            } => Self::SpeechEnd {
+                audio,
+                start_sample,
+                end_sample,
+            },
+            voxr::vad::VadStreamEvent::SpeechCancel { duration_samples } => {
+                Self::SpeechCancel { duration_samples }
+            }
+        }
+    }
+}
+
+/// Streaming Silero VAD gate wrapping [`voxr::vad::VadStreamGate`].
+#[cfg(feature = "vad")]
+pub struct StreamingVadGate {
+    client: numr::runtime::cpu::CpuClient,
+    gate: voxr::vad::VadStreamGate<numr::runtime::cpu::CpuRuntime>,
+}
+
+#[cfg(feature = "vad")]
+impl StreamingVadGate {
+    /// Loads a streaming VAD gate from a model directory or `.safetensors` file.
+    pub fn from_dir(path: &Path) -> CuResult<Self> {
+        use numr::runtime::Runtime as _;
+
+        let device = numr::runtime::cpu::CpuDevice::new();
+        let client = numr::runtime::cpu::CpuRuntime::default_client(&device);
+        let gate = voxr::vad::VadStreamGate::from_dir(
+            path,
+            device,
+            voxr::vad::VadStreamOptions::default(),
+        )
+        .map_err(|e| CuError::Backend(format!("vad stream gate load failed: {e}")))?;
+        Ok(Self { client, gate })
+    }
+
+    /// Expected PCM chunk length in samples (512 samples @ 16 kHz).
+    #[must_use]
+    pub fn chunk_samples(&self) -> usize {
+        512
+    }
+
+    /// Processes one 512-sample mono 16 kHz PCM chunk.
+    pub fn process_chunk(&mut self, pcm_f32: &[f32]) -> CuResult<VadGateEvent> {
+        self.gate
+            .process_chunk(&self.client, pcm_f32)
+            .map(VadGateEvent::from)
+            .map_err(|e| CuError::Backend(format!("vad process_chunk failed: {e}")))
+    }
+
+    /// Flushes any pending speech state at end-of-stream.
+    pub fn flush(&mut self) -> Option<VadGateEvent> {
+        self.gate.flush().map(VadGateEvent::from)
+    }
+
+    /// Resets the internal VAD gate state.
+    pub fn reset(&mut self) -> CuResult<()> {
+        self.gate
+            .reset()
+            .map_err(|e| CuError::Backend(format!("vad gate reset failed: {e}")))
     }
 }
 
@@ -658,5 +842,41 @@ mod tests {
 
         clear_model_caches();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clear_caches_and_capabilities_compile_across_features() {
+        clear_model_caches();
+        let plugin = VoicePlugin::new();
+        assert_eq!(plugin.capabilities().len(), 5);
+
+        #[cfg(feature = "vad")]
+        {
+            assert_ne!(
+                VadGateEvent::Silence { prob: 0.1 },
+                VadGateEvent::SpeechStart {
+                    prob: 0.9,
+                    audio: vec![],
+                }
+            );
+            assert_ne!(
+                VadGateEvent::SpeechChunk { prob: 0.8 },
+                VadGateEvent::SpeechEnd {
+                    audio: vec![],
+                    start_sample: 0,
+                    end_sample: 512,
+                }
+            );
+            assert_ne!(
+                VadGateEvent::SpeechEnd {
+                    audio: vec![],
+                    start_sample: 0,
+                    end_sample: 512,
+                },
+                VadGateEvent::SpeechCancel {
+                    duration_samples: 512,
+                }
+            );
+        }
     }
 }
