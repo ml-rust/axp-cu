@@ -94,17 +94,34 @@ fn origin_matches_host(origin: &str, host: &str) -> bool {
         && origin_host_port == host.trim().to_ascii_lowercase()
 }
 
-pub(crate) fn validate_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
-    let Some(origin_val) = headers.get(header::ORIGIN) else {
+pub(crate) fn validate_origin(
+    headers: &HeaderMap,
+    allowed_origins: &[String],
+) -> Result<(), StatusCode> {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin_val) = origins.next() else {
         return Ok(());
     };
+    if origins.next().is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let origin = origin_val.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
-    if is_loopback_origin(origin) {
+    if !origin.is_ascii() || origin.trim().is_empty() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let trimmed = origin.trim();
+    if is_loopback_origin(trimmed) {
         return Ok(());
     }
     if let Some(host_val) = headers.get(header::HOST)
         && let Ok(host) = host_val.to_str()
-        && origin_matches_host(origin, host)
+        && origin_matches_host(trimmed, host)
+    {
+        return Ok(());
+    }
+    if allowed_origins
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(trimmed))
     {
         return Ok(());
     }
@@ -162,7 +179,8 @@ where
             .into_response();
     }
 
-    if let Err(status) = validate_origin(&headers) {
+    if let Err(status) = validate_origin(&headers, &state.app_state.policy.channel_allowed_origins)
+    {
         return (status, "cross-origin WebSocket upgrade rejected").into_response();
     }
 
@@ -430,20 +448,15 @@ async fn handle_ws_session<B>(
                                 let mut c_rx = cancel_rx.clone();
                                 inflight.spawn(async move {
                                     let _permit = permit;
-                                    let req = JobStartRequest {
-                                        session_id: SessionId(sid),
-                                        cap_token: tok,
-                                        payload: JobPayload::Capability {
+                                    let req = JobStartRequest::new(
+                                        SessionId(sid),
+                                        tok,
+                                        JobPayload::Capability {
                                             name: capability,
                                             params: args,
                                         },
-                                        cwd: None,
-                                        capabilities: Vec::new(),
-                                        idempotency_key: None,
-                                        dry_run: false,
-                                        expected_revision: None,
-                                        wait_ms: Some(wait_ms.unwrap_or(DEFAULT_CALL_WAIT_MS)),
-                                    };
+                                    )
+                                    .with_wait_ms(wait_ms.unwrap_or(DEFAULT_CALL_WAIT_MS));
                                     let msg = tokio::select! {
                                         _ = c_rx.changed() => return,
                                         res = app_state.runtime.start_job_response(&req) => {
@@ -588,13 +601,24 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "example.com:8080".parse().unwrap());
         h.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
-        assert_eq!(validate_origin(&h), Err(StatusCode::FORBIDDEN));
+        assert_eq!(validate_origin(&h, &[]), Err(StatusCode::FORBIDDEN));
 
         h.insert(header::ORIGIN, "http://127.0.0.1:3000".parse().unwrap());
-        assert_eq!(validate_origin(&h), Ok(()));
+        assert_eq!(validate_origin(&h, &[]), Ok(()));
 
         h.insert(header::ORIGIN, "http://localhost:5173".parse().unwrap());
-        assert_eq!(validate_origin(&h), Ok(()));
+        assert_eq!(validate_origin(&h, &[]), Ok(()));
+
+        let allowed = vec!["https://app.example".to_string()];
+        h.insert(header::ORIGIN, "https://APP.EXAMPLE".parse().unwrap());
+        assert_eq!(validate_origin(&h, &allowed), Ok(()));
+
+        h.insert(header::ORIGIN, "https://other.example".parse().unwrap());
+        assert_eq!(validate_origin(&h, &allowed), Err(StatusCode::FORBIDDEN));
+
+        h.insert(header::ORIGIN, "https://app.example".parse().unwrap());
+        h.append(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert_eq!(validate_origin(&h, &allowed), Err(StatusCode::FORBIDDEN));
     }
 
     #[tokio::test]
@@ -604,11 +628,11 @@ mod tests {
         let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
         let runtime = AxpRuntime::new();
         let app_state = AppState::with_runtime(runtime)
-            .try_with_policy(ServerPolicy {
-                allow_dev_none: true,
-                allow_in_process_providers: true,
-                ..Default::default()
-            })
+            .try_with_policy(
+                ServerPolicy::default()
+                    .with_allow_dev_none(true)
+                    .with_allow_in_process_providers(true),
+            )
             .expect("policy");
         let router = ws_router(WsSessionState {
             app_state,
@@ -671,11 +695,11 @@ mod tests {
         let _a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
         let runtime = AxpRuntime::new();
         let app_state = AppState::with_runtime(runtime)
-            .try_with_policy(ServerPolicy {
-                allow_dev_none: true,
-                allow_in_process_providers: true,
-                ..Default::default()
-            })
+            .try_with_policy(
+                ServerPolicy::default()
+                    .with_allow_dev_none(true)
+                    .with_allow_in_process_providers(true),
+            )
             .expect("policy");
 
         let sid = SessionId("sess-1".to_string());
@@ -706,7 +730,7 @@ mod tests {
             header::ORIGIN,
             HeaderValue::from_static("http://[::1]:8080@evil.com"),
         );
-        assert_eq!(validate_origin(&headers), Err(StatusCode::FORBIDDEN));
+        assert_eq!(validate_origin(&headers, &[]), Err(StatusCode::FORBIDDEN));
 
         let mut bearer_headers = HeaderMap::new();
         bearer_headers.insert(
@@ -724,11 +748,11 @@ mod tests {
         let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
         let runtime = AxpRuntime::new();
         let app_state = AppState::with_runtime(runtime)
-            .try_with_policy(ServerPolicy {
-                allow_dev_none: true,
-                allow_in_process_providers: true,
-                ..Default::default()
-            })
+            .try_with_policy(
+                ServerPolicy::default()
+                    .with_allow_dev_none(true)
+                    .with_allow_in_process_providers(true),
+            )
             .expect("policy");
         let state = WsSessionState {
             app_state,
