@@ -3,6 +3,7 @@
 //! Exposes a configured computer-use backend over the AXP transport layer.
 mod a11y_cache;
 mod backend;
+mod channel;
 mod coherence;
 mod crop;
 mod doctor;
@@ -226,9 +227,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         a11y_cache: Arc::clone(&a11y_cache),
         backend: Arc::clone(&backend),
     };
+    let channel_state = channel::ChannelState {
+        app_state: app_state.clone(),
+        media_cache: Arc::clone(&media_cache),
+        a11y_cache: Arc::clone(&a11y_cache),
+        backend: Arc::clone(&backend),
+    };
     let router = axp_transport::build_router(app_state.clone())
         .merge(media::media_router(Arc::clone(&media_cache)))
-        .merge(ws::ws_router(ws_state));
+        .merge(ws::ws_router(ws_state))
+        .merge(channel::channel_router(channel_state));
 
     let listener = TcpListener::bind(args.listen).await?;
     eprintln!(

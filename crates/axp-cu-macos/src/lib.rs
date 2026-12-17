@@ -4,6 +4,7 @@
 //! accessibility tree reading, and shell execution on macOS desktops.
 
 pub mod a11y;
+pub mod a11y_native;
 pub mod backend;
 pub mod capture;
 pub mod input;

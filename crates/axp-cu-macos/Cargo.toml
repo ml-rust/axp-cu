@@ -19,7 +19,10 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "process", "sync", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+accessibility-ng = "0.1"
+core-foundation-09 = { package = "core-foundation", version = "0.9" }
 core-graphics = { version = "0.24", features = ["highsierra"] }
+core-graphics-types-01 = { package = "core-graphics-types", version = "0.1" }
 device_query = "4"
 macos-accessibility-client = "0.0.2"
 xcap = "0.8"

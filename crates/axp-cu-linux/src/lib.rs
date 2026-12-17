@@ -9,6 +9,7 @@ pub mod a11y_events;
 pub mod backend;
 pub mod capture;
 pub mod input;
+pub mod portal;
 pub mod shell;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11;

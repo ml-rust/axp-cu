@@ -2,10 +2,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axp_cu_core::{
-    A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult, CursorState,
-    DisplayGeometry, ExecResult, InputCoordSpace, InputInjector, InputState, MonitorInfo,
-    PermissionCheck, PermissionReport, RawFrame, ScreenCapture, Screenshot, ShellExecutor,
-    TypeMode, WindowInfo, WindowManager, normalize_a11y_node_id,
+    A11yEvent, A11yEventSubscription, A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard,
+    CuError, CuResult, CursorState, DisplayGeometry, ExecResult, InputCoordSpace, InputInjector,
+    InputState, MonitorInfo, PermissionCheck, PermissionReport, RawFrame, ScreenCapture,
+    Screenshot, ShellExecutor, TypeMode, WindowInfo, WindowManager, normalize_a11y_node_id,
 };
 
 use crate::{a11y, capture, input, shell};
@@ -45,6 +45,8 @@ pub(crate) fn monitor_geometry_macos(
 pub struct MacOsBackend {
     input_lock: Arc<tokio::sync::Mutex<()>>,
     input_state: Arc<Mutex<InputState>>,
+    #[cfg(target_os = "macos")]
+    a11y_cache: crate::a11y_native::NativeA11yCache,
 }
 
 impl MacOsBackend {
@@ -54,6 +56,8 @@ impl MacOsBackend {
         Self {
             input_lock: Arc::new(tokio::sync::Mutex::new(())),
             input_state: Arc::new(Mutex::new(InputState::default())),
+            #[cfg(target_os = "macos")]
+            a11y_cache: crate::a11y_native::new_native_a11y_cache(),
         }
     }
 
@@ -1020,8 +1024,42 @@ impl InputInjector for MacOsBackend {
 }
 
 impl A11yReader for MacOsBackend {
+    fn subscribe_a11y_events(
+        &self,
+        tx: tokio::sync::mpsc::Sender<A11yEvent>,
+    ) -> CuResult<Option<A11yEventSubscription>> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::a11y_native::subscribe_a11y_events_native(tx)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = tx;
+            Ok(None)
+        }
+    }
+
     fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
-        Box::pin(a11y::read_a11y())
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                if !crate::a11y_native::is_accessibility_trusted() {
+                    return Err(CuError::Backend(
+                        "macOS Accessibility permission denied; enable Accessibility for this application in System Settings > Privacy & Security > Accessibility"
+                            .to_string(),
+                    ));
+                }
+                match crate::a11y_native::read_a11y_native(&self.a11y_cache).await {
+                    Ok(snapshot) => return Ok(snapshot),
+                    Err(_) => {
+                        if let Ok(mut guard) = self.a11y_cache.write() {
+                            guard.clear();
+                        }
+                    }
+                }
+            }
+            a11y::read_a11y().await
+        })
     }
 
     fn a11y_invoke(&self, node_id: &str) -> BoxFuture<'_, CuResult<()>> {
@@ -1032,9 +1070,16 @@ impl A11yReader for MacOsBackend {
                     "a11y node_id must not be empty".to_string(),
                 ));
             }
-            Err(CuError::Unsupported(
-                "focus-free macOS AX invoke requires native AXUIElement handle".to_string(),
-            ))
+            #[cfg(target_os = "macos")]
+            {
+                crate::a11y_native::a11y_invoke_native(&self.a11y_cache, &normalized).await
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err(CuError::Unsupported(
+                    "focus-free macOS AX invoke requires native AXUIElement handle".to_string(),
+                ))
+            }
         })
     }
 
@@ -1052,9 +1097,18 @@ impl A11yReader for MacOsBackend {
                     "a11y_set_value text must not contain NUL bytes".to_string(),
                 ));
             }
-            Err(CuError::Unsupported(
-                "focus-free macOS AX set_value requires native AXUIElement handle".to_string(),
-            ))
+            #[cfg(target_os = "macos")]
+            {
+                crate::a11y_native::a11y_set_value_native(&self.a11y_cache, &normalized, &text)
+                    .await
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = &text;
+                Err(CuError::Unsupported(
+                    "focus-free macOS AX set_value requires native AXUIElement handle".to_string(),
+                ))
+            }
         })
     }
 }
@@ -1323,15 +1377,36 @@ mod tests {
             backend.a11y_invoke("a11y:   ").await,
             Err(CuError::InvalidInput(_))
         ));
-        assert!(matches!(
-            backend.a11y_invoke("a11y:deadbeef").await,
-            Err(CuError::Unsupported(msg))
-                if msg == "focus-free macOS AX invoke requires native AXUIElement handle"
-        ));
-        assert!(matches!(
-            backend.a11y_set_value("deadbeef", "ok").await,
-            Err(CuError::Unsupported(_))
-        ));
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(matches!(
+                backend.a11y_invoke("a11y:deadbeef").await,
+                Err(CuError::Unsupported(msg))
+                    if msg == "focus-free macOS AX invoke requires native AXUIElement handle"
+            ));
+            assert!(matches!(
+                backend.a11y_set_value("deadbeef", "ok").await,
+                Err(CuError::Unsupported(_))
+            ));
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            assert!(
+                backend
+                    .subscribe_a11y_events(tx)
+                    .expect("subscribe_a11y_events off macOS")
+                    .is_none()
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(matches!(
+                backend.a11y_invoke("a11y:deadbeef").await,
+                Err(CuError::InvalidInput(_) | CuError::Backend(_))
+            ));
+            assert!(matches!(
+                backend.a11y_set_value("deadbeef", "ok").await,
+                Err(CuError::InvalidInput(_) | CuError::Backend(_))
+            ));
+        }
         assert!(matches!(
             backend.a11y_set_value("deadbeef", "bad\0").await,
             Err(CuError::InvalidInput(_))

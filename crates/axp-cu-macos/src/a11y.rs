@@ -95,7 +95,7 @@ fn has_secure_ax_field(obj: &serde_json::Map<String, Value>) -> bool {
         .any(is_secure_ax_role)
 }
 
-fn is_interesting_ax_role(role: &str) -> bool {
+pub(crate) fn is_interesting_ax_role(role: &str) -> bool {
     let trimmed = role.trim();
     let lowered = trimmed.to_ascii_lowercase();
     let normalized = lowered.strip_prefix("ax").unwrap_or(&lowered);

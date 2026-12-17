@@ -94,7 +94,7 @@ fn origin_matches_host(origin: &str, host: &str) -> bool {
         && origin_host_port == host.trim().to_ascii_lowercase()
 }
 
-fn validate_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
+pub(crate) fn validate_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
     let Some(origin_val) = headers.get(header::ORIGIN) else {
         return Ok(());
     };
@@ -111,7 +111,7 @@ fn validate_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
     Err(StatusCode::FORBIDDEN)
 }
 
-fn extract_bearer_and_session(headers: &HeaderMap) -> Option<(String, String)> {
+pub(crate) fn extract_bearer_and_session(headers: &HeaderMap) -> Option<(String, String)> {
     let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     if auth.len() < 7 || !auth[..7].eq_ignore_ascii_case("bearer ") {
         return None;
@@ -127,7 +127,7 @@ fn extract_bearer_and_session(headers: &HeaderMap) -> Option<(String, String)> {
     Some((sid.to_string(), token.to_string()))
 }
 
-fn verify_session_live(app_state: &AppState, session_id: &str, cap_token: &str) -> bool {
+pub(crate) fn verify_session_live(app_state: &AppState, session_id: &str, cap_token: &str) -> bool {
     let sid = SessionId(session_id.to_string());
     matches!(
         app_state
@@ -193,7 +193,7 @@ where
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum ClientMsg {
+pub(crate) enum ClientMsg {
     Subscribe {
         #[serde(default)]
         frames: bool,
@@ -203,6 +203,8 @@ enum ClientMsg {
         quality: u8,
         #[serde(default)]
         format: A11yFormat,
+        #[serde(default)]
+        codec: VideoCodec,
     },
     Call {
         id: String,
@@ -220,10 +222,18 @@ enum ClientMsg {
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum A11yFormat {
+pub(crate) enum A11yFormat {
     #[default]
     Lines,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum VideoCodec {
+    #[default]
+    Jpeg,
+    H264,
 }
 
 fn default_quality() -> u8 {
@@ -384,7 +394,7 @@ async fn handle_ws_session<B>(
                                     break;
                                 }
                             }
-                            ClientMsg::Subscribe { frames, a11y, quality, format } => {
+                            ClientMsg::Subscribe { frames, a11y, quality, format, .. } => {
                                 sub_frames = frames;
                                 sub_a11y = a11y;
                                 frame_quality = quality.clamp(1, 100);

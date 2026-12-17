@@ -153,12 +153,29 @@ curl -sS -X POST http://127.0.0.1:7878/ \
 
 Multiplexed WebSocket endpoint for subscribing to live frames/a11y events and invoking capabilities on a single connection.
 
-- **Authentication**: Pass `X-Session-Id` and `X-Cap-Token` headers (or `Authorization: Bearer <cap_token>` with `X-Session-Id`).
+- **Authentication**: Pass `Authorization: Bearer <cap_token>` and `X-Axp-Session-Id` headers (query-string tokens are rejected).
 - **CSWSH protection**: Browser `Origin` headers are rejected unless they match the loopback listener host.
 - **Client messages (JSON)**:
-  - `{"op":"subscribe","streams":["frames","a11y"],"fps":10,"q":75,"max_w":1280}`
-  - `{"op":"call","id":"1","method":"ui_click","params":{"x":120,"y":240}}`
-  - `{"op":"ping"}`
+  - `{"type":"subscribe","frames":true,"a11y":true,"quality":75,"format":"lines"}`
+  - `{"type":"call","id":"1","capability":"ui_click","args":{"x":120,"y":240}}`
+  - `{"type":"ping"}`
+
+## AXP binary channel (`GET /channel/desktop`)
+
+Native `axp.channel` 0.1 WebSocket endpoint using `axp_proto`'s RFC 0003 binary frame codec (`[seq: u64 BE | payload...]`) and JSON `ChannelControlFrame` text frames (`Hello`, `Ack`, `End`).
+
+- **Authentication & concurrency**: Same `Authorization: Bearer <cap_token>` + `X-Axp-Session-Id` headers and loopback `Origin` CSWSH validation as `/ws/session` (query-string tokens rejected). Bounded to `8` concurrent connections and `1 MiB` (`1_048_576` bytes) max frame size.
+- **Control frames (`Message::Text`)**:
+  - Server sends `Hello` on connect (`role: "control"`, `down_next_seq: 1`, `up_next_seq: 1`, `window_bytes: 2_097_152`, `max_frame_bytes: 1_048_576`).
+  - Client sends `Ack { dir: "down", seq }` to advance the `2 MiB` downstream flow-control window; when full, intermediate video frames are coalesced (latest-frame-wins).
+  - Server sends `Ack { dir: "up", seq }` for each monotonic upstream binary frame and `End { close_reason, detail }` on shutdown.
+- **Binary payload tags (`Message::Binary`, after 8-byte BE `seq`)**:
+  - `0x01` (JPEG): `[0x01 | frame_seq: u64 LE | width: u32 LE | height: u32 LE | jpeg_bytes...]`
+  - `0x02` (H.264 Annex-B, `video-h264` feature): `[0x02 | frame_seq: u64 LE | width: u32 LE | height: u32 LE | h264_bytes...]`
+  - `0x03` (`a11y/delta` lines): `[0x03 | a11y_seq: u64 LE | utf8_bytes...]`
+  - `0x04` (reserved for future `scene` lines): `[0x04 | scene_seq: u64 LE | utf8_bytes...]`
+  - `0x05` (Upstream call result): `[0x05 | utf8_json_bytes...]`
+- **Upstream binary payloads**: JSON matching `{"type":"subscribe","frames":true,"a11y":true,"quality":75,"codec":"jpeg"}` (or `"h264"`) or `{"type":"call","id":"1","capability":"ui_click","args":{"x":120,"y":240}}`; results return on `0x05`. On disconnect, held inputs are released via `release_all_inputs()`.
 
 ## Binary media plane
 

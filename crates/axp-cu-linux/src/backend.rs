@@ -4,6 +4,9 @@ use std::ffi::OsStr;
 use std::fmt;
 #[cfg(any(target_os = "linux", test))]
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+#[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -32,6 +35,15 @@ use crate::input::{
 };
 use crate::shell::exec_local_shell;
 
+fn wayland_portal_input_from_env_value(val: Option<&str>) -> bool {
+    val.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn wayland_portal_input_from_env() -> bool {
+    let val = std::env::var("AXP_CU_WAYLAND_PORTAL_INPUT").ok();
+    wayland_portal_input_from_env_value(val.as_deref())
+}
+
 /// Native Linux desktop computer-use backend targeting X11 or Wayland.
 #[derive(Clone)]
 pub struct LinuxBackend {
@@ -39,6 +51,18 @@ pub struct LinuxBackend {
     input_lock: Arc<tokio::sync::Mutex<()>>,
     input_state: Arc<Mutex<InputState>>,
     a11y_refs: Arc<RwLock<HashMap<String, (String, String)>>>,
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "wayland-portal")),
+        allow(dead_code)
+    )]
+    portal_screenshot_failed: Arc<AtomicBool>,
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "wayland-portal")),
+        allow(dead_code)
+    )]
+    wayland_portal_input_enabled: bool,
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    portal_input: Arc<tokio::sync::Mutex<Option<crate::portal::PortalInputSession>>>,
     #[cfg(target_os = "linux")]
     x11: Arc<Mutex<Option<crate::x11::X11Client>>>,
 }
@@ -66,15 +90,37 @@ impl LinuxBackend {
             input_lock: Arc::new(tokio::sync::Mutex::new(())),
             input_state: Arc::new(Mutex::new(InputState::default())),
             a11y_refs: Arc::new(RwLock::new(HashMap::new())),
+            portal_screenshot_failed: Arc::new(AtomicBool::new(false)),
+            wayland_portal_input_enabled: wayland_portal_input_from_env(),
+            #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+            portal_input: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(target_os = "linux")]
             x11: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Enables or disables XDG Desktop Portal (`RemoteDesktop`) input injection on Wayland.
+    #[must_use]
+    pub fn with_wayland_portal_input(mut self, enabled: bool) -> Self {
+        self.wayland_portal_input_enabled = enabled;
+        self
     }
 
     /// Returns the detected or configured display server session.
     #[must_use]
     pub const fn session(&self) -> DisplayServer {
         self.session
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    async fn ensure_portal_input(
+        slot: &tokio::sync::Mutex<Option<crate::portal::PortalInputSession>>,
+    ) -> CuResult<tokio::sync::MutexGuard<'_, Option<crate::portal::PortalInputSession>>> {
+        let mut guard = slot.lock().await;
+        if guard.is_none() {
+            *guard = Some(crate::portal::PortalInputSession::connect().await?);
+        }
+        Ok(guard)
     }
 
     fn has_held_modifiers(&self) -> bool {
@@ -159,6 +205,21 @@ impl LinuxBackend {
                 Err(_) => {}
             }
         }
+        #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+        if session == DisplayServer::Wayland
+            && self.wayland_portal_input_enabled
+            && let Ok(mut guard) = Self::ensure_portal_input(&self.portal_input).await
+            && let Some(portal) = guard.as_ref()
+        {
+            if portal
+                .move_absolute(f64::from(x), f64::from(y))
+                .await
+                .is_ok()
+            {
+                return Ok(ok_exec_result());
+            }
+            *guard = None;
+        }
         let cmds = build_mouse_move_args(session, x, y)?;
         execute_input_commands(session, cmds).await
     }
@@ -175,6 +236,23 @@ impl LinuxBackend {
                 Err(err @ CuError::InvalidInput(_)) => return Err(err),
                 Err(_) => {}
             }
+        }
+        #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+        if session == DisplayServer::Wayland
+            && self.wayland_portal_input_enabled
+            && let Ok(mut guard) = Self::ensure_portal_input(&self.portal_input).await
+            && let Some(portal) = guard.as_ref()
+        {
+            let res = async {
+                portal.move_absolute(f64::from(x), f64::from(y)).await?;
+                portal.button(button, true).await
+            }
+            .await;
+            if res.is_ok() {
+                self.record_button_down(button);
+                return Ok(ok_exec_result());
+            }
+            *guard = None;
         }
         let cmds = build_mouse_down_args(session, x, y, button)?;
         let res = execute_input_commands(session, cmds).await?;
@@ -195,6 +273,23 @@ impl LinuxBackend {
                 Err(_) => {}
             }
         }
+        #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+        if session == DisplayServer::Wayland
+            && self.wayland_portal_input_enabled
+            && let Ok(mut guard) = Self::ensure_portal_input(&self.portal_input).await
+            && let Some(portal) = guard.as_ref()
+        {
+            let res = async {
+                portal.move_absolute(f64::from(x), f64::from(y)).await?;
+                portal.button(button, false).await
+            }
+            .await;
+            if res.is_ok() {
+                self.record_button_up(button);
+                return Ok(ok_exec_result());
+            }
+            *guard = None;
+        }
         let cmds = build_mouse_up_args(session, x, y, button)?;
         let res = execute_input_commands(session, cmds).await?;
         self.record_button_up(button);
@@ -213,6 +308,18 @@ impl LinuxBackend {
                 Err(err @ CuError::InvalidInput(_)) => return Err(err),
                 Err(_) => {}
             }
+        }
+        #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+        if session == DisplayServer::Wayland
+            && self.wayland_portal_input_enabled
+            && let Ok(mut guard) = Self::ensure_portal_input(&self.portal_input).await
+            && let Some(portal) = guard.as_ref()
+        {
+            if portal.button(button, false).await.is_ok() {
+                self.record_button_up(button);
+                return Ok(ok_exec_result());
+            }
+            *guard = None;
         }
         let cmds = build_mouse_up_current_args(session, button)?;
         let res = execute_input_commands(session, cmds).await?;
@@ -234,6 +341,19 @@ impl LinuxBackend {
                 Err(_) => {}
             }
         }
+        #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+        if session == DisplayServer::Wayland && self.wayland_portal_input_enabled {
+            let code = key_to_evdev_code(key)?;
+            if let Ok(mut guard) = Self::ensure_portal_input(&self.portal_input).await
+                && let Some(portal) = guard.as_ref()
+            {
+                if portal.key_keycode(i32::from(code), true).await.is_ok() {
+                    self.record_key_down(key);
+                    return Ok(ok_exec_result());
+                }
+                *guard = None;
+            }
+        }
         let cmds = build_key_down_args(session, key)?;
         let res = execute_input_commands(session, cmds).await?;
         self.record_key_down(key);
@@ -252,6 +372,19 @@ impl LinuxBackend {
                 }
                 Err(err @ CuError::InvalidInput(_)) => return Err(err),
                 Err(_) => {}
+            }
+        }
+        #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+        if session == DisplayServer::Wayland && self.wayland_portal_input_enabled {
+            let code = key_to_evdev_code(key)?;
+            if let Ok(mut guard) = Self::ensure_portal_input(&self.portal_input).await
+                && let Some(portal) = guard.as_ref()
+            {
+                if portal.key_keycode(i32::from(code), false).await.is_ok() {
+                    self.record_key_up(key);
+                    return Ok(ok_exec_result());
+                }
+                *guard = None;
             }
         }
         let cmds = build_key_up_args(session, key)?;
@@ -288,6 +421,31 @@ impl LinuxBackend {
                 Ok(res) => return Ok(res),
                 Err(err @ CuError::InvalidInput(_)) => return Err(err),
                 Err(_) => {}
+            }
+        }
+        #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+        if session == DisplayServer::Wayland && self.wayland_portal_input_enabled {
+            let mut codes = Vec::with_capacity(keys.len());
+            for key in keys {
+                codes.push(key_to_evdev_code(key)?);
+            }
+            if let Ok(mut guard) = Self::ensure_portal_input(&self.portal_input).await
+                && let Some(portal) = guard.as_ref()
+            {
+                let res = async {
+                    for &code in &codes {
+                        portal.key_keycode(i32::from(code), true).await?;
+                    }
+                    for &code in codes.iter().rev() {
+                        portal.key_keycode(i32::from(code), false).await?;
+                    }
+                    Ok::<(), CuError>(())
+                }
+                .await;
+                if res.is_ok() {
+                    return Ok(ok_exec_result());
+                }
+                *guard = None;
             }
         }
         let clear_modifiers = !self.has_held_modifiers();
@@ -446,6 +604,10 @@ struct DragCancelGuard {
     button: ClickButton,
     session: DisplayServer,
     input_state: Arc<Mutex<InputState>>,
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    wayland_portal_input_enabled: bool,
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    portal_input: Arc<tokio::sync::Mutex<Option<crate::portal::PortalInputSession>>>,
     #[cfg(target_os = "linux")]
     x11: Arc<Mutex<Option<crate::x11::X11Client>>>,
 }
@@ -460,6 +622,10 @@ impl Drop for DragCancelGuard {
         }
         let button = self.button;
         let session = self.session;
+        #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+        let portal_enabled = self.wayland_portal_input_enabled;
+        #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+        let portal_input = Arc::clone(&self.portal_input);
         #[cfg(target_os = "linux")]
         let x11 = Arc::clone(&self.x11);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -480,6 +646,16 @@ impl Drop for DragCancelGuard {
                         return;
                     }
                 }
+                #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+                if session == DisplayServer::Wayland && portal_enabled {
+                    let mut guard = portal_input.lock().await;
+                    if let Some(portal) = guard.as_ref() {
+                        if portal.button(button, false).await.is_ok() {
+                            return;
+                        }
+                        *guard = None;
+                    }
+                }
                 if let Ok(cmds) = build_mouse_up_current_args(session, button) {
                     let _ = execute_input_commands(session, cmds).await;
                 }
@@ -493,6 +669,10 @@ struct KeyCancelGuard {
     key: String,
     session: DisplayServer,
     input_state: Arc<Mutex<InputState>>,
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    wayland_portal_input_enabled: bool,
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    portal_input: Arc<tokio::sync::Mutex<Option<crate::portal::PortalInputSession>>>,
     #[cfg(target_os = "linux")]
     x11: Arc<Mutex<Option<crate::x11::X11Client>>>,
 }
@@ -507,6 +687,10 @@ impl Drop for KeyCancelGuard {
         }
         let key = std::mem::take(&mut self.key);
         let session = self.session;
+        #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+        let portal_enabled = self.wayland_portal_input_enabled;
+        #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+        let portal_input = Arc::clone(&self.portal_input);
         #[cfg(target_os = "linux")]
         let x11 = Arc::clone(&self.x11);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -526,6 +710,19 @@ impl Drop for KeyCancelGuard {
                     .unwrap_or(false);
                     if released {
                         return;
+                    }
+                }
+                #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+                if session == DisplayServer::Wayland
+                    && portal_enabled
+                    && let Ok(code) = key_to_evdev_code(&key)
+                {
+                    let mut guard = portal_input.lock().await;
+                    if let Some(portal) = guard.as_ref() {
+                        if portal.key_keycode(i32::from(code), false).await.is_ok() {
+                            return;
+                        }
+                        *guard = None;
                     }
                 }
                 if let Ok(cmds) = build_key_up_args(session, &key) {
@@ -624,6 +821,17 @@ impl ScreenCapture for LinuxBackend {
                     tokio::task::spawn_blocking(move || encode_raw_frame_png(&raw)).await
             {
                 return Ok(shot);
+            }
+            #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+            if session == DisplayServer::Wayland
+                && !self.portal_screenshot_failed.load(Ordering::Relaxed)
+            {
+                match crate::portal::portal_capture_screenshot().await {
+                    Ok(shot) => return Ok(shot),
+                    Err(_) => {
+                        self.portal_screenshot_failed.store(true, Ordering::Relaxed);
+                    }
+                }
             }
             capture_screen(session).await
         })
@@ -829,7 +1037,8 @@ impl ScreenCapture for LinuxBackend {
                         }
                     }
                     DisplayServer::Wayland => {
-                        let sc = if !env_non_empty("WAYLAND_DISPLAY") {
+                        #[cfg_attr(not(feature = "wayland-portal"), allow(unused_mut))]
+                        let mut sc = if !env_non_empty("WAYLAND_DISPLAY") {
                             PermissionCheck::unavailable(
                                 "WAYLAND_DISPLAY environment variable is not set",
                                 "start a Wayland compositor and set WAYLAND_DISPLAY",
@@ -842,6 +1051,16 @@ impl ScreenCapture for LinuxBackend {
                                 "install grim for Wayland screen capture",
                             )
                         };
+                        #[cfg(feature = "wayland-portal")]
+                        {
+                            let portal_note = if crate::portal::portal_desktop_available().await {
+                                "xdg-desktop-portal (org.freedesktop.portal.Desktop) available"
+                            } else {
+                                "xdg-desktop-portal (org.freedesktop.portal.Desktop) unavailable"
+                            };
+                            sc.detail.push_str("; ");
+                            sc.detail.push_str(portal_note);
+                        }
 
                         let inp = if !find_in_path("ydotool") {
                             PermissionCheck::unavailable(
@@ -923,6 +1142,27 @@ impl InputInjector for LinuxBackend {
                     Err(_) => {}
                 }
             }
+            #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+            if session == DisplayServer::Wayland
+                && self.wayland_portal_input_enabled
+                && let Ok(mut guard) = Self::ensure_portal_input(&self.portal_input).await
+                && let Some(portal) = guard.as_ref()
+            {
+                let res = async {
+                    portal.click(f64::from(x), f64::from(y), button).await?;
+                    if double {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        portal.button(button, true).await?;
+                        portal.button(button, false).await?;
+                    }
+                    Ok::<(), CuError>(())
+                }
+                .await;
+                if res.is_ok() {
+                    return Ok(ok_exec_result());
+                }
+                *guard = None;
+            }
             let cmds = build_click_args(session, x, y, button, double)?;
             execute_input_commands(session, cmds).await
         })
@@ -1002,6 +1242,25 @@ impl InputInjector for LinuxBackend {
                     Err(_) => {}
                 }
             }
+            #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+            if session == DisplayServer::Wayland
+                && self.wayland_portal_input_enabled
+                && let Ok(mut guard) = Self::ensure_portal_input(&self.portal_input).await
+                && let Some(portal) = guard.as_ref()
+            {
+                let res = async {
+                    portal.move_absolute(f64::from(x), f64::from(y)).await?;
+                    if clicks != 0 {
+                        portal.scroll(0, clicks.saturating_neg()).await?;
+                    }
+                    Ok::<(), CuError>(())
+                }
+                .await;
+                if res.is_ok() {
+                    return Ok(ok_exec_result());
+                }
+                *guard = None;
+            }
             let cmds = build_scroll_args(session, x, y, clicks)?;
             execute_input_commands(session, cmds).await
         })
@@ -1027,6 +1286,21 @@ impl InputInjector for LinuxBackend {
                     Err(err @ CuError::InvalidInput(_)) => return Err(err),
                     Err(_) => {}
                 }
+            }
+            #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+            if session == DisplayServer::Wayland
+                && self.wayland_portal_input_enabled
+                && let Ok(mut guard) = Self::ensure_portal_input(&self.portal_input).await
+                && let Some(portal) = guard.as_ref()
+            {
+                if portal
+                    .move_relative(f64::from(dx), f64::from(dy))
+                    .await
+                    .is_ok()
+                {
+                    return Ok(ok_exec_result());
+                }
+                *guard = None;
             }
             let cmds = build_mouse_move_rel_args(session, dx, dy)?;
             execute_input_commands(session, cmds).await
@@ -1075,6 +1349,10 @@ impl InputInjector for LinuxBackend {
                 button,
                 session,
                 input_state: Arc::clone(&self.input_state),
+                #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+                wayland_portal_input_enabled: self.wayland_portal_input_enabled,
+                #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+                portal_input: Arc::clone(&self.portal_input),
                 #[cfg(target_os = "linux")]
                 x11: Arc::clone(&self.x11),
             };
@@ -1123,6 +1401,10 @@ impl InputInjector for LinuxBackend {
                 key: key.clone(),
                 session,
                 input_state: Arc::clone(&self.input_state),
+                #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+                wayland_portal_input_enabled: self.wayland_portal_input_enabled,
+                #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+                portal_input: Arc::clone(&self.portal_input),
                 #[cfg(target_os = "linux")]
                 x11: Arc::clone(&self.x11),
             };
@@ -1905,5 +2187,22 @@ mod tests {
         assert_eq!(windows[0].title, "Firefox");
         assert_eq!(windows[0].app_name.as_deref(), Some("firefox"));
         assert_eq!(windows[0].pid, Some(5678));
+    }
+
+    #[test]
+    fn wayland_portal_input_env_and_builder_work_across_targets() {
+        assert!(!wayland_portal_input_from_env_value(None));
+        assert!(!wayland_portal_input_from_env_value(Some("")));
+        assert!(!wayland_portal_input_from_env_value(Some("0")));
+        assert!(!wayland_portal_input_from_env_value(Some("false")));
+        assert!(wayland_portal_input_from_env_value(Some("1")));
+        assert!(wayland_portal_input_from_env_value(Some("true")));
+        assert!(wayland_portal_input_from_env_value(Some("TRUE")));
+
+        let backend =
+            LinuxBackend::with_session(DisplayServer::Wayland).with_wayland_portal_input(true);
+        assert!(backend.wayland_portal_input_enabled);
+        let disabled = backend.with_wayland_portal_input(false);
+        assert!(!disabled.wayland_portal_input_enabled);
     }
 }

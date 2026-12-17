@@ -12,8 +12,9 @@ categories.workspace = true
 description = "Native Linux X11 and Wayland desktop backend for AXP computer-use"
 
 [features]
-default = []
+default = ["wayland-portal"]
 wayland-pipewire = []
+wayland-portal = ["dep:ashpd"]
 
 [dependencies]
 axp-cu-core = { workspace = true }
@@ -23,6 +24,7 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["tokio", "screenshot", "remote_desktop", "screencast"], optional = true }
 rustix = { version = "1", features = ["event"] }
 x11rb = { version = "0.13", default-features = false, features = ["xtest", "randr", "xfixes", "xinput"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
