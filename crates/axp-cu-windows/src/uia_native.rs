@@ -532,15 +532,11 @@ mod imp {
                 .unwrap_or((0, 0, 0, 0));
 
             let _ = elem.is_cached_enabled().unwrap_or(true);
-            let focused = elem
-                .get_cached_property_value(UIProperty::HasKeyboardFocus)
-                .ok()
-                .and_then(|v| v.get_bool().ok())
-                .unwrap_or(false);
+            let focused = elem.has_cached_keyboard_focus().unwrap_or(false);
             let is_read_only = elem
                 .get_cached_property_value(UIProperty::ValueIsReadOnly)
                 .ok()
-                .and_then(|v| v.get_bool().ok());
+                .and_then(|v| TryInto::<bool>::try_into(v).ok());
             let editable = is_editable_uia_node(&role, is_read_only);
 
             let node = A11yNode {
