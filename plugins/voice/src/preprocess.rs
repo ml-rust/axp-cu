@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use axp_cu_core::{CuError, CuResult};
 use serde::{Deserialize, Serialize};
@@ -83,13 +84,16 @@ impl FromStr for PreprocessMode {
 #[derive(Debug, Clone)]
 pub struct PreprocessedAudio {
     /// Mono PCM buffer routed to VAD.
-    pub vad_pcm: Vec<f32>,
+    pub vad_pcm: Arc<[f32]>,
     /// Mono PCM buffer routed to Smart Turn end-of-turn detection.
-    pub turn_pcm: Vec<f32>,
+    pub turn_pcm: Arc<[f32]>,
     /// Mono PCM buffer routed to Whisper ASR.
-    pub asr_pcm: Vec<f32>,
+    pub asr_pcm: Arc<[f32]>,
     /// Optional enhancement report when `voxr::enhance` is used.
     pub enhance_report: Option<EnhanceReport>,
+    /// `true` when `voxr::enhance::enhance` failed or returned non-finite samples
+    /// and preprocessing fell back to an 80 Hz high-pass filter.
+    pub enhance_fallback: bool,
 }
 
 /// Preprocesses mono PCM samples according to `mode`.
@@ -113,65 +117,79 @@ pub fn preprocess_turn_audio(
     }
 
     if pcm_16k_mono.is_empty() {
+        let empty: Arc<[f32]> = Arc::from([]);
         return Ok(PreprocessedAudio {
-            vad_pcm: Vec::new(),
-            turn_pcm: Vec::new(),
-            asr_pcm: Vec::new(),
+            vad_pcm: Arc::clone(&empty),
+            turn_pcm: Arc::clone(&empty),
+            asr_pcm: empty,
             enhance_report: None,
+            enhance_fallback: false,
         });
     }
 
     match mode {
-        PreprocessMode::Raw => Ok(PreprocessedAudio {
-            vad_pcm: pcm_16k_mono.to_vec(),
-            turn_pcm: pcm_16k_mono.to_vec(),
-            asr_pcm: pcm_16k_mono.to_vec(),
-            enhance_report: None,
-        }),
-        PreprocessMode::Hpf => {
-            let hpf = apply_dc_and_hpf_80hz(pcm_16k_mono, sample_rate)?;
+        PreprocessMode::Raw => {
+            let shared: Arc<[f32]> = Arc::from(pcm_16k_mono);
             Ok(PreprocessedAudio {
-                vad_pcm: hpf.clone(),
-                turn_pcm: hpf.clone(),
-                asr_pcm: hpf,
+                vad_pcm: Arc::clone(&shared),
+                turn_pcm: Arc::clone(&shared),
+                asr_pcm: shared,
                 enhance_report: None,
+                enhance_fallback: false,
+            })
+        }
+        PreprocessMode::Hpf => {
+            let shared: Arc<[f32]> = Arc::from(apply_dc_and_hpf_80hz(pcm_16k_mono, sample_rate)?);
+            Ok(PreprocessedAudio {
+                vad_pcm: Arc::clone(&shared),
+                turn_pcm: Arc::clone(&shared),
+                asr_pcm: shared,
+                enhance_report: None,
+                enhance_fallback: false,
             })
         }
         PreprocessMode::HpfGatedNorm => {
-            let norm = apply_hpf_gated_norm(pcm_16k_mono, sample_rate)?;
+            let shared: Arc<[f32]> = Arc::from(apply_hpf_gated_norm(pcm_16k_mono, sample_rate)?);
             Ok(PreprocessedAudio {
-                vad_pcm: norm.clone(),
-                turn_pcm: norm.clone(),
-                asr_pcm: norm,
+                vad_pcm: Arc::clone(&shared),
+                turn_pcm: Arc::clone(&shared),
+                asr_pcm: shared,
                 enhance_report: None,
+                enhance_fallback: false,
             })
         }
         PreprocessMode::VoxrEnhance => {
-            let (enhanced, report) = apply_voxr_enhance_or_hpf(pcm_16k_mono, sample_rate)?;
+            let (enhanced, report, enhance_fallback) =
+                apply_voxr_enhance_or_hpf(pcm_16k_mono, sample_rate)?;
+            let shared: Arc<[f32]> = Arc::from(enhanced);
             Ok(PreprocessedAudio {
-                vad_pcm: enhanced.clone(),
-                turn_pcm: enhanced.clone(),
-                asr_pcm: enhanced,
+                vad_pcm: Arc::clone(&shared),
+                turn_pcm: Arc::clone(&shared),
+                asr_pcm: shared,
                 enhance_report: report,
+                enhance_fallback,
             })
         }
         PreprocessMode::StreamingDenoise => {
-            let denoised = apply_streaming_denoise(pcm_16k_mono, sample_rate)?;
+            let shared: Arc<[f32]> = Arc::from(apply_streaming_denoise(pcm_16k_mono, sample_rate)?);
             Ok(PreprocessedAudio {
-                vad_pcm: denoised.clone(),
-                turn_pcm: denoised.clone(),
-                asr_pcm: denoised,
+                vad_pcm: Arc::clone(&shared),
+                turn_pcm: Arc::clone(&shared),
+                asr_pcm: shared,
                 enhance_report: None,
+                enhance_fallback: false,
             })
         }
         PreprocessMode::DualPath => {
-            let hpf = apply_dc_and_hpf_80hz(pcm_16k_mono, sample_rate)?;
-            let (enhanced, report) = apply_voxr_enhance_or_hpf(pcm_16k_mono, sample_rate)?;
+            let hpf: Arc<[f32]> = Arc::from(apply_dc_and_hpf_80hz(pcm_16k_mono, sample_rate)?);
+            let (enhanced, report, enhance_fallback) =
+                apply_voxr_enhance_or_hpf(pcm_16k_mono, sample_rate)?;
             Ok(PreprocessedAudio {
-                vad_pcm: enhanced,
-                turn_pcm: hpf.clone(),
+                vad_pcm: Arc::from(enhanced),
+                turn_pcm: Arc::clone(&hpf),
                 asr_pcm: hpf,
                 enhance_report: report,
+                enhance_fallback,
             })
         }
     }
@@ -247,14 +265,14 @@ fn apply_hpf_gated_norm(pcm: &[f32], sample_rate: u32) -> CuResult<Vec<f32>> {
 fn apply_voxr_enhance_or_hpf(
     pcm: &[f32],
     sample_rate: u32,
-) -> CuResult<(Vec<f32>, Option<EnhanceReport>)> {
+) -> CuResult<(Vec<f32>, Option<EnhanceReport>, bool)> {
     match voxr::enhance::enhance(pcm, sample_rate, EnhanceOptions::default()) {
         Ok((enhanced, report)) if enhanced.iter().all(|s| s.is_finite()) => {
-            Ok((enhanced, Some(report)))
+            Ok((enhanced, Some(report), false))
         }
         _ => {
             let fallback = apply_dc_and_hpf_80hz(pcm, sample_rate)?;
-            Ok((fallback, None))
+            Ok((fallback, None, true))
         }
     }
 }
@@ -400,7 +418,33 @@ mod tests {
         assert_eq!(dual.turn_pcm, hpf.turn_pcm);
         assert_eq!(dual.asr_pcm, hpf.asr_pcm);
         assert_eq!(dual.vad_pcm, enhanced.vad_pcm);
+        assert!(Arc::ptr_eq(&dual.turn_pcm, &dual.asr_pcm));
         assert!(dual.enhance_report.is_some());
+        assert!(!dual.enhance_fallback);
+    }
+
+    #[test]
+    fn single_path_modes_share_buffers_without_copying() {
+        let sr = 16_000;
+        let input = sine_wave(440.0, 0.25, sr, 500);
+        for mode in [
+            PreprocessMode::Raw,
+            PreprocessMode::Hpf,
+            PreprocessMode::HpfGatedNorm,
+            PreprocessMode::VoxrEnhance,
+            PreprocessMode::StreamingDenoise,
+        ] {
+            let out = preprocess_turn_audio(&input, sr, mode).expect("preprocess");
+            assert!(
+                Arc::ptr_eq(&out.vad_pcm, &out.turn_pcm),
+                "mode {mode} should share vad_pcm and turn_pcm"
+            );
+            assert!(
+                Arc::ptr_eq(&out.turn_pcm, &out.asr_pcm),
+                "mode {mode} should share turn_pcm and asr_pcm"
+            );
+            assert!(!out.enhance_fallback);
+        }
     }
 
     #[test]
