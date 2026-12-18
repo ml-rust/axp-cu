@@ -6,7 +6,7 @@ use axp_cu_core::{
 };
 use serde_json::{Value, json};
 
-#[cfg(any(feature = "whisper", feature = "tts", feature = "vad"))]
+#[cfg(any(feature = "whisper", feature = "vad"))]
 use crate::cache::SingleSlotCache;
 
 #[cfg(feature = "whisper")]
@@ -25,9 +25,6 @@ enum CachedWhisperRuntime {
 #[cfg(feature = "whisper")]
 static WHISPER_CACHE: SingleSlotCache<CachedWhisperRuntime> = SingleSlotCache::new();
 
-#[cfg(feature = "tts")]
-static TTS_CACHE: SingleSlotCache<voxr::tts::TtsBundle> = SingleSlotCache::new();
-
 #[cfg(feature = "vad")]
 struct CachedVad {
     client: numr::runtime::cpu::CpuClient,
@@ -38,11 +35,15 @@ struct CachedVad {
 static VAD_CACHE: SingleSlotCache<CachedVad> = SingleSlotCache::new();
 
 /// Clears all cached STT, TTS, VAD, and Smart Turn models from memory.
+///
+/// Dropping a resident `VoxCpm2Engine` joins its background worker thread, so
+/// callers on async executors should call this from a blocking context when
+/// VoxCPM2 may be loaded.
 pub fn clear_model_caches() {
     #[cfg(feature = "whisper")]
     WHISPER_CACHE.clear();
-    #[cfg(feature = "tts")]
-    TTS_CACHE.clear();
+    #[cfg(any(feature = "tts", feature = "kokoro", feature = "voxcpm"))]
+    crate::tts::clear_tts_cache();
     #[cfg(feature = "vad")]
     VAD_CACHE.clear();
     #[cfg(feature = "smart-turn")]
@@ -79,7 +80,11 @@ impl CuPlugin for VoicePlugin {
     fn is_read_only(&self, capability: &str) -> bool {
         matches!(
             capability,
-            "voice_inspect_audio" | "voice_transcribe" | "voice_vad"
+            "voice_inspect_audio"
+                | "voice_transcribe"
+                | "voice_tts_voices"
+                | "voice_vad"
+                | "voice_smart_turn"
         )
     }
 
@@ -132,9 +137,23 @@ impl CuPlugin for VoicePlugin {
                         "text": { "type": "string", "minLength": 1 },
                         "output_path": { "type": "string", "minLength": 1 },
                         "model_dir": { "type": "string", "minLength": 1 },
-                        "voice": { "type": "string", "minLength": 1 }
+                        "voice": { "type": "string", "minLength": 1 },
+                        "speed": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 4.0 },
+                        "engine": { "type": "string", "enum": ["auto", "kokoro", "vits", "voxcpm", "voxcpm2"] },
+                        "format": { "type": "string", "enum": ["pcm16", "f32"] }
                     },
                     "required": ["text", "output_path"]
+                }),
+            },
+            PluginCapabilitySpec {
+                name: "voice_tts_voices".to_string(),
+                description: "List voices exposed by a local TTS model checkpoint".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "model_dir": { "type": "string", "minLength": 1 },
+                        "engine": { "type": "string", "enum": ["auto", "kokoro", "vits", "voxcpm", "voxcpm2"] }
+                    }
                 }),
             },
             PluginCapabilitySpec {
@@ -145,6 +164,23 @@ impl CuPlugin for VoicePlugin {
                     "properties": {
                         "path": { "type": "string", "minLength": 1 },
                         "model_dir": { "type": "string", "minLength": 1 }
+                    },
+                    "required": ["path"]
+                }),
+            },
+            PluginCapabilitySpec {
+                name: "voice_smart_turn".to_string(),
+                description: "Predict end-of-turn probability from an audio file using Smart Turn".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "minLength": 1 },
+                        "model_dir": { "type": "string", "minLength": 1 },
+                        "threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "preprocess": {
+                            "type": "string",
+                            "enum": ["raw", "hpf", "hpf_gated_norm", "voxr_enhance", "streaming_denoise", "dual_path"]
+                        }
                     },
                     "required": ["path"]
                 }),
@@ -163,7 +199,9 @@ impl CuPlugin for VoicePlugin {
             | "voice_resample"
             | "voice_transcribe"
             | "voice_speak"
-            | "voice_vad" => capability.to_string(),
+            | "voice_tts_voices"
+            | "voice_vad"
+            | "voice_smart_turn" => capability.to_string(),
             _ => {
                 return Err(CuError::Unsupported(format!(
                     "unknown voice capability: {capability}"
@@ -175,7 +213,9 @@ impl CuPlugin for VoicePlugin {
             "voice_resample" => resample_audio(&params),
             "voice_transcribe" => transcribe_audio(&params),
             "voice_speak" => speak_text(&params),
+            "voice_tts_voices" => list_voices(&params),
             "voice_vad" => detect_vad(&params),
+            "voice_smart_turn" => predict_smart_turn(&params),
             _ => Err(CuError::Unsupported(format!(
                 "unknown voice capability: {cap}"
             ))),
@@ -383,40 +423,237 @@ fn transcribe_audio(input: &Value) -> CuResult<Value> {
     }
 }
 
+fn validate_bare_voice_id(voice: &str) -> CuResult<&str> {
+    let trimmed = voice.trim();
+    if trimmed.is_empty() {
+        return Err(CuError::InvalidInput(
+            "voice ID must not be empty".to_string(),
+        ));
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains(':')
+        || trimmed.contains("..")
+    {
+        return Err(CuError::InvalidInput(
+            "voice ID must be a bare name without path separators, drive prefixes, or '..'"
+                .to_string(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".safetensors") || lower.ends_with(".pt") || lower.ends_with(".pth") {
+        return Err(CuError::InvalidInput(
+            "voice ID must not reference a model file path (.safetensors/.pt/.pth)".to_string(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+#[cfg(any(feature = "tts", feature = "kokoro", feature = "voxcpm"))]
+fn parse_tts_engine(input: &Value) -> CuResult<crate::tts::TtsEngineKind> {
+    match input.get("engine") {
+        None | Some(Value::Null) => Ok(crate::tts::TtsEngineKind::Auto),
+        Some(v) => match v.as_str().map(str::trim) {
+            Some("auto") => Ok(crate::tts::TtsEngineKind::Auto),
+            Some("kokoro") => Ok(crate::tts::TtsEngineKind::Kokoro),
+            Some("vits") => Ok(crate::tts::TtsEngineKind::Vits),
+            Some("voxcpm" | "voxcpm2") => Ok(crate::tts::TtsEngineKind::VoxCpm2),
+            _ => Err(CuError::InvalidInput(
+                "invalid 'engine': expected 'auto', 'kokoro', 'vits', 'voxcpm', or 'voxcpm2'"
+                    .to_string(),
+            )),
+        },
+    }
+}
+
+fn parse_wav_format(input: &Value) -> CuResult<&'static str> {
+    match input.get("format") {
+        None | Some(Value::Null) => Ok("pcm16"),
+        Some(v) => match v.as_str().map(str::trim) {
+            Some("pcm16") => Ok("pcm16"),
+            Some("f32") => Ok("f32"),
+            _ => Err(CuError::InvalidInput(
+                "invalid 'format': expected 'pcm16' or 'f32'".to_string(),
+            )),
+        },
+    }
+}
+
+fn parse_tts_speed(input: &Value) -> CuResult<f32> {
+    match input.get("speed") {
+        None | Some(Value::Null) => Ok(1.0),
+        Some(v) => v
+            .as_f64()
+            .map(|n| n as f32)
+            .filter(|n| n.is_finite() && *n > 0.0 && *n <= 4.0)
+            .ok_or_else(|| {
+                CuError::InvalidInput(
+                    "invalid 'speed': expected finite number in (0.0, 4.0]".to_string(),
+                )
+            }),
+    }
+}
+
+#[cfg(any(feature = "tts", feature = "kokoro", feature = "voxcpm"))]
+fn encode_wav_bytes(samples: &[f32], sample_rate: u32, format: &str) -> CuResult<Vec<u8>> {
+    match format {
+        "pcm16" => voxr::wav::encode_wav_pcm16(samples, sample_rate)
+            .map_err(|e| CuError::Backend(format!("wav encode failed: {e}"))),
+        "f32" => voxr::wav::encode_wav_f32(samples, sample_rate)
+            .map_err(|e| CuError::Backend(format!("wav encode failed: {e}"))),
+        other => Err(CuError::InvalidInput(format!(
+            "unsupported wav format: {other}"
+        ))),
+    }
+}
+
 fn speak_text(input: &Value) -> CuResult<Value> {
     let _text = require_non_empty_str(input, "text")?;
     let _output_path = require_non_empty_str(input, "output_path")?;
     let _model_dir = resolve_model_dir(input, "AXP_CU_VOICE_TTS_DIR")?;
+    let _speed = parse_tts_speed(input)?;
+    let _format = parse_wav_format(input)?;
+    let _voice = match input.get("voice") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                CuError::InvalidInput("invalid 'voice': expected string".to_string())
+            })?;
+            Some(validate_bare_voice_id(s)?.to_string())
+        }
+    };
 
-    #[cfg(feature = "tts")]
+    #[cfg(any(feature = "tts", feature = "kokoro", feature = "voxcpm"))]
     {
-        let voice_id = input
-            .get("voice")
-            .and_then(|v| v.as_str())
-            .unwrap_or("default");
-        let bundle = TTS_CACHE.get_or_load(&_model_dir, |dir| {
-            voxr::tts::vits::load_vits_from_dir(dir)
-                .map_err(|e| CuError::Backend(format!("tts load failed: {e}")))
-        })?;
-        let sample_rate = bundle.sample_rate;
-        let samples = bundle
-            .synthesize(_text, voice_id, &voxr::tts::SynthesizeOptions::default())
-            .map_err(|e| CuError::Backend(format!("tts synthesize failed: {e}")))?;
-        let out_bytes = voxr::wav::encode_wav_pcm16(&samples, sample_rate)
-            .map_err(|e| CuError::Backend(format!("wav encode failed: {e}")))?;
+        let engine = parse_tts_engine(input)?;
+        let opts = crate::tts::TtsSynthesizeOptions {
+            voice: _voice,
+            speed: _speed,
+            engine,
+        };
+        let out = crate::tts::synthesize_pcm_f32(Path::new(&_model_dir), _text, &opts)?;
+        let out_bytes = encode_wav_bytes(&out.samples, out.sample_rate, _format)?;
         std::fs::write(Path::new(_output_path), out_bytes)
             .map_err(|e| CuError::Backend(format!("wav write failed: {e}")))?;
+        let duration_ms = if out.sample_rate > 0 {
+            (out.samples.len() as u64 * 1000) / u64::from(out.sample_rate)
+        } else {
+            0
+        };
         Ok(json!({
             "output_path": _output_path,
-            "sample_rate": sample_rate,
-            "num_samples": samples.len(),
+            "engine": out.engine.as_str(),
+            "voice": out.voice,
+            "sample_rate": out.sample_rate,
+            "num_samples": out.samples.len(),
+            "duration_ms": duration_ms,
         }))
     }
 
-    #[cfg(not(feature = "tts"))]
+    #[cfg(not(any(feature = "tts", feature = "kokoro", feature = "voxcpm")))]
     {
         Err(CuError::Unsupported(
-            "voice_speak requires the tts feature".to_string(),
+            "voice_speak requires the 'tts', 'kokoro', or 'voxcpm' feature".to_string(),
+        ))
+    }
+}
+
+fn list_voices(input: &Value) -> CuResult<Value> {
+    let _model_dir = resolve_model_dir(input, "AXP_CU_VOICE_TTS_DIR")?;
+
+    #[cfg(any(feature = "tts", feature = "kokoro", feature = "voxcpm"))]
+    {
+        let engine = parse_tts_engine(input)?;
+        let synth = crate::tts::TtsSynthesizer::load(Path::new(&_model_dir), engine)?;
+        let voices: Vec<Value> = synth
+            .voices()
+            .into_iter()
+            .map(|v| {
+                json!({
+                    "id": v.id,
+                    "language": v.language,
+                    "display_name": v.display_name,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "engine": synth.engine().as_str(),
+            "sample_rate": synth.sample_rate(),
+            "voices": voices,
+        }))
+    }
+
+    #[cfg(not(any(feature = "tts", feature = "kokoro", feature = "voxcpm")))]
+    {
+        Err(CuError::Unsupported(
+            "voice_tts_voices requires the 'tts', 'kokoro', or 'voxcpm' feature".to_string(),
+        ))
+    }
+}
+
+fn predict_smart_turn(input: &Value) -> CuResult<Value> {
+    let _path = require_non_empty_str(input, "path")?;
+    let _model_dir = resolve_model_dir(input, "AXP_CU_VOICE_SMART_TURN_DIR")?;
+
+    let _threshold = match input.get("threshold") {
+        None | Some(Value::Null) => 0.5_f32,
+        Some(v) => v
+            .as_f64()
+            .map(|n| n as f32)
+            .filter(|n| n.is_finite() && (0.0..=1.0).contains(n))
+            .ok_or_else(|| {
+                CuError::InvalidInput(
+                    "invalid 'threshold': expected number in [0.0, 1.0]".to_string(),
+                )
+            })?,
+    };
+
+    let _preprocess_name = match input.get("preprocess") {
+        None | Some(Value::Null) => "voxr_enhance",
+        Some(v) => v.as_str().map(str::trim).ok_or_else(|| {
+            CuError::InvalidInput("invalid 'preprocess': expected string".to_string())
+        })?,
+    };
+    let _mode = match _preprocess_name {
+        "raw" => crate::preprocess::PreprocessMode::Raw,
+        "hpf" => crate::preprocess::PreprocessMode::Hpf,
+        "hpf_gated_norm" => crate::preprocess::PreprocessMode::HpfGatedNorm,
+        "voxr_enhance" => crate::preprocess::PreprocessMode::VoxrEnhance,
+        "streaming_denoise" => crate::preprocess::PreprocessMode::StreamingDenoise,
+        "dual_path" => crate::preprocess::PreprocessMode::DualPath,
+        _ => {
+            return Err(CuError::InvalidInput(
+                "invalid 'preprocess': expected one of raw, hpf, hpf_gated_norm, voxr_enhance, streaming_denoise, dual_path"
+                    .to_string(),
+            ));
+        }
+    };
+
+    #[cfg(feature = "smart-turn")]
+    {
+        let samples = voxr::decode::decode_audio_file_mono_at(Path::new(_path), 16_000)
+            .map_err(|e| CuError::Backend(format!("audio decode failed: {e}")))?;
+        let prep = crate::preprocess::preprocess_turn_audio(&samples, 16_000, _mode)?;
+        let config = crate::smart_turn::SmartTurnConfig {
+            threshold: _threshold,
+            ..Default::default()
+        };
+        let detector = crate::smart_turn::SmartTurnDetector::load(Path::new(&_model_dir), config)?;
+        let pred = detector.predict_turn_end(&prep.turn_pcm)?;
+        Ok(json!({
+            "probability": pred.probability,
+            "complete": pred.complete,
+            "threshold": _threshold,
+            "preprocess": _preprocess_name,
+            "enhance_fallback": prep.enhance_fallback,
+        }))
+    }
+
+    #[cfg(not(feature = "smart-turn"))]
+    {
+        Err(CuError::Unsupported(
+            "voice_smart_turn requires the smart-turn feature".to_string(),
         ))
     }
 }
@@ -596,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn registers_all_five_capabilities_with_short_descriptions() {
+    fn registers_all_seven_capabilities_with_short_descriptions() {
         let mut registry = PluginRegistry::new();
         registry
             .register(Arc::new(VoicePlugin::new()))
@@ -611,7 +848,9 @@ mod tests {
                 "voice_resample",
                 "voice_transcribe",
                 "voice_speak",
+                "voice_tts_voices",
                 "voice_vad",
+                "voice_smart_turn",
             ]
         );
         for cap in &caps {
@@ -622,6 +861,63 @@ mod tests {
                 cap.description.len()
             );
         }
+    }
+
+    #[test]
+    fn is_read_only_matches_expected_capabilities() {
+        let plugin = VoicePlugin::new();
+        assert!(plugin.is_read_only("voice_inspect_audio"));
+        assert!(plugin.is_read_only("voice_transcribe"));
+        assert!(plugin.is_read_only("voice_tts_voices"));
+        assert!(plugin.is_read_only("voice_vad"));
+        assert!(plugin.is_read_only("voice_smart_turn"));
+        assert!(!plugin.is_read_only("voice_resample"));
+        assert!(!plugin.is_read_only("voice_speak"));
+    }
+
+    #[test]
+    fn validate_bare_voice_id_blocks_paths_and_allows_dotted_stems() {
+        assert_eq!(validate_bare_voice_id("af_heart").unwrap(), "af_heart");
+        assert_eq!(validate_bare_voice_id("speaker.v2").unwrap(), "speaker.v2");
+        assert_eq!(validate_bare_voice_id("zero-shot").unwrap(), "zero-shot");
+        assert!(validate_bare_voice_id("").is_err());
+        assert!(validate_bare_voice_id("../secret").is_err());
+        assert!(validate_bare_voice_id("dir/voice").is_err());
+        assert!(validate_bare_voice_id(r"dir\voice").is_err());
+        assert!(validate_bare_voice_id("C:voice").is_err());
+        assert!(validate_bare_voice_id("bad\0id").is_err());
+        assert!(validate_bare_voice_id("model.safetensors").is_err());
+        assert!(validate_bare_voice_id("voice.PT").is_err());
+        assert!(validate_bare_voice_id("voice.pth").is_err());
+    }
+
+    #[test]
+    fn voice_smart_turn_and_tts_voices_validate_inputs() {
+        assert!(predict_smart_turn(&json!({ "model_dir": "/tmp" })).is_err());
+        assert!(
+            predict_smart_turn(&json!({
+                "path": "/tmp/a.wav",
+                "model_dir": "/tmp",
+                "threshold": 1.5
+            }))
+            .is_err()
+        );
+        assert!(
+            predict_smart_turn(&json!({
+                "path": "/tmp/a.wav",
+                "model_dir": "/tmp",
+                "preprocess": "unknown_mode"
+            }))
+            .is_err()
+        );
+        assert!(parse_tts_speed(&json!({ "speed": 0.0 })).is_err());
+        assert!(parse_tts_speed(&json!({ "speed": 5.0 })).is_err());
+        assert_eq!(parse_tts_speed(&json!({ "speed": 1.25 })).unwrap(), 1.25);
+        assert!(parse_wav_format(&json!({ "format": "mp3" })).is_err());
+        assert_eq!(
+            parse_wav_format(&json!({ "format": "f32" })).unwrap(),
+            "f32"
+        );
     }
 
     #[tokio::test]
@@ -709,7 +1005,7 @@ mod tests {
     fn clear_caches_and_capabilities_compile_across_features() {
         clear_model_caches();
         let plugin = VoicePlugin::new();
-        assert_eq!(plugin.capabilities().len(), 5);
+        assert_eq!(plugin.capabilities().len(), 7);
 
         #[cfg(feature = "vad")]
         {
