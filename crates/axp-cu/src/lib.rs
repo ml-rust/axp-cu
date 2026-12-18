@@ -24,8 +24,17 @@
 //!   automation.
 //! - `windows`: Enables [`windows`] (`axp-cu-windows`) for native Windows
 //!   desktop automation.
-//! - `voice`: Enables voice/audio automation helpers (when enabled).
-//! - `smart-turn`: Enables Smart Turn v3 semantic end-of-turn detection within `voice`.
+//! - `voice`: Enables [`voice`] (`axp-cu-plugin-voice`) for voice/audio automation helpers.
+//! - `voice-whisper`: Enables local Whisper ASR within [`voice`].
+//! - `voice-tts`: Enables VITS/MMS-TTS synthesis within [`voice`].
+//! - `voice-kokoro`: Enables Kokoro-82M TTS synthesis within [`voice`].
+//! - `voice-voxcpm`: Enables VoxCPM2 zero-shot and reference-cloned TTS within [`voice`].
+//! - `voice-tts-all`: Enables all TTS backends (`tts`, `kokoro`, `voxcpm`) within [`voice`].
+//! - `voice-vad`: Enables voice activity detection (VAD) within [`voice`].
+//! - `voice-smart-turn`: Enables Smart Turn v3 semantic end-of-turn detection within [`voice`].
+//! - `voice-wgpu`: Enables `wgpu` GPU acceleration (with CPU fallback) within [`voice`].
+//! - `voice-all`: Enables `voice-whisper`, `voice-tts-all`, `voice-vad`, and `voice-smart-turn`.
+//! - `smart-turn`: Backwards-compatible alias for `voice-smart-turn` (0.15.0).
 //! - `all-backends`: Enables `osworld`, `linux`, `macos`, and `windows`.
 //!
 //! # Quick Example
