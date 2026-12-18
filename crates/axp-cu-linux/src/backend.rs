@@ -2018,6 +2018,7 @@ fn clamp_non_negative_rect(bounds: Rect) -> CuResult<(i32, i32, u32, u32)> {
 
 /// Extracts the 1-based field 22 (`starttime`, in clock ticks since boot) from
 /// `/proc/<pid>/stat` content, handling process names containing spaces or nested `)`.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_proc_stat_start_ticks(stat: &str) -> Option<u64> {
     let close_paren = stat.rfind(')')?;
     let after = stat.get(close_paren + 1..)?;
