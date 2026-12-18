@@ -855,6 +855,10 @@ impl A11yReader for OsWorldBackend {
             Ok(prune_a11y_xml(&xml, DEFAULT_MAX_A11Y_BYTES))
         })
     }
+
+    fn focused_node(&self) -> BoxFuture<'_, CuResult<Option<axp_cu_core::A11yNode>>> {
+        Box::pin(async move { Ok(self.read_a11y().await?.focused_node().cloned()) })
+    }
 }
 
 impl OsWorldBackend {

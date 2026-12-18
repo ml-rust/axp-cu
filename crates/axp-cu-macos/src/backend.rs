@@ -1024,6 +1024,20 @@ impl InputInjector for MacOsBackend {
 }
 
 impl A11yReader for MacOsBackend {
+    fn focused_node(&self) -> BoxFuture<'_, CuResult<Option<axp_cu_core::A11yNode>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                if crate::a11y_native::is_accessibility_trusted()
+                    && let Ok(node) = crate::a11y_native::focused_node_native().await
+                {
+                    return Ok(node);
+                }
+            }
+            Ok(self.read_a11y().await?.focused_node().cloned())
+        })
+    }
+
     fn subscribe_a11y_events(
         &self,
         tx: tokio::sync::mpsc::Sender<A11yEvent>,

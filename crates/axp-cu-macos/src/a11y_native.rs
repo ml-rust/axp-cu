@@ -442,6 +442,80 @@ mod macos_native {
         Ok(A11ySnapshot { nodes, truncated })
     }
 
+    fn focused_node_blocking() -> CuResult<Option<A11yNode>> {
+        if !application_is_trusted() {
+            return Err(permission_denied_error());
+        }
+
+        let system = AXUIElement::system_wide();
+        let _ = system.set_messaging_timeout(AX_MESSAGING_TIMEOUT_SECS);
+        let focused_app_attr = AXAttribute::new(&CFString::new("AXFocusedApplication"));
+        let app_cf = system.attribute(&focused_app_attr).map_err(|err| {
+            CuError::Backend(format!("failed to query AXFocusedApplication: {err}"))
+        })?;
+        let app = app_cf.downcast_into::<AXUIElement>().ok_or_else(|| {
+            CuError::Backend("AXFocusedApplication attribute was not an AXUIElement".to_string())
+        })?;
+        let _ = app.set_messaging_timeout(AX_MESSAGING_TIMEOUT_SECS);
+
+        let focused_ui_attr = AXAttribute::new(&CFString::new("AXFocusedUIElement"));
+        let Ok(el_cf) = app.attribute(&focused_ui_attr) else {
+            return Ok(None);
+        };
+        let Some(el) = el_cf.downcast_into::<AXUIElement>() else {
+            return Ok(None);
+        };
+        let _ = el.set_messaging_timeout(AX_MESSAGING_TIMEOUT_SECS);
+
+        let role = el
+            .role()
+            .ok()
+            .map(|s| s.to_string().trim().to_string())
+            .unwrap_or_default();
+        let subrole = el.subrole().ok().map(|s| s.to_string());
+        let name = read_element_name(&el);
+        let clipped_name: String = name.chars().take(MAX_TEXT_CHARS).collect();
+        let clipped_text: String = if is_sensitive_macos_role(&role, subrole.as_deref()) {
+            // Never read AXValue on secure/password fields.
+            String::new()
+        } else {
+            let text = el
+                .value()
+                .ok()
+                .map(|v| cf_type_to_string(&v).trim().to_string())
+                .unwrap_or_default();
+            if !text.is_empty() && text != name {
+                text.chars().take(MAX_TEXT_CHARS).collect()
+            } else {
+                String::new()
+            }
+        };
+        let (x, y, w, h) = read_element_bounds(&el).unwrap_or((0, 0, 0, 0));
+        let editable = is_editable_macos_role(&role);
+
+        Ok(Some(A11yNode {
+            role,
+            name: clipped_name,
+            text: clipped_text,
+            x,
+            y,
+            w,
+            h,
+            editable,
+            focused: true,
+        }))
+    }
+
+    /// Reads the currently focused macOS UI element via native `AXUIElement` IPC.
+    pub async fn focused_node_native() -> CuResult<Option<A11yNode>> {
+        if !application_is_trusted() {
+            return Err(permission_denied_error());
+        }
+        tokio::task::spawn_blocking(focused_node_blocking)
+            .await
+            .map_err(|err| CuError::Backend(format!("focused_node_native task panicked: {err}")))?
+    }
+
     /// Reads the focused macOS application accessibility tree via native `AXUIElement` IPC.
     pub async fn read_a11y_native(cache: &NativeA11yCache) -> CuResult<A11ySnapshot> {
         if !application_is_trusted() {
@@ -693,8 +767,9 @@ mod macos_native {
 
 #[cfg(target_os = "macos")]
 pub use macos_native::{
-    NativeA11yCache, a11y_invoke_native, a11y_set_value_native, is_accessibility_trusted,
-    new_native_a11y_cache, read_a11y_native, subscribe_a11y_events_native,
+    NativeA11yCache, a11y_invoke_native, a11y_set_value_native, focused_node_native,
+    is_accessibility_trusted, new_native_a11y_cache, read_a11y_native,
+    subscribe_a11y_events_native,
 };
 
 #[cfg(test)]

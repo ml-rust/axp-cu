@@ -511,10 +511,14 @@ fn find_in_path(bin: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn ydotool_version_hint() -> Option<&'static str> {
-    let out = std::process::Command::new("ydotool")
+async fn ydotool_version_hint() -> Option<&'static str> {
+    let fut = tokio::process::Command::new("ydotool")
         .arg("--version")
-        .output()
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(2), fut)
+        .await
+        .ok()?
         .ok()?;
     let combined = format!(
         "{}{}",
@@ -529,10 +533,11 @@ fn ydotool_version_hint() -> Option<&'static str> {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_ydotoold_socket(candidates: &[PathBuf]) -> PermissionCheck {
+fn probe_ydotoold_socket(
+    candidates: &[PathBuf],
+    version_hint: Option<&'static str>,
+) -> PermissionCheck {
     use std::os::unix::fs::PermissionsExt;
-
-    let version_hint = ydotool_version_hint();
     let mut denied_path: Option<&PathBuf> = None;
     for path in candidates {
         match std::os::unix::net::UnixStream::connect(path) {
@@ -1077,7 +1082,17 @@ impl ScreenCapture for LinuxBackend {
                                 ydotool_sock.as_deref(),
                                 xdg_runtime.as_deref(),
                             );
-                            probe_ydotoold_socket(&candidates)
+                            let version_hint = ydotool_version_hint().await;
+                            tokio::task::spawn_blocking(move || {
+                                probe_ydotoold_socket(&candidates, version_hint)
+                            })
+                            .await
+                            .unwrap_or_else(|err| {
+                                PermissionCheck::unavailable(
+                                    format!("ydotoold socket probe task failed: {err}"),
+                                    "check ydotoold status and retry",
+                                )
+                            })
                         };
 
                         (sc, inp)
@@ -1473,6 +1488,10 @@ impl InputInjector for LinuxBackend {
 }
 
 impl A11yReader for LinuxBackend {
+    fn focused_node(&self) -> BoxFuture<'_, CuResult<Option<axp_cu_core::A11yNode>>> {
+        Box::pin(async move { Ok(self.read_a11y().await?.focused_node().cloned()) })
+    }
+
     fn subscribe_a11y_events(
         &self,
         tx: tokio::sync::mpsc::Sender<A11yEvent>,
@@ -2217,5 +2236,20 @@ mod tests {
             .subscribe_physical_input(tx)
             .expect("Wayland subscribe_physical_input should not error");
         assert!(sub.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_ydotoold_socket_appends_version_hint_when_unreachable() {
+        let missing = PathBuf::from("/tmp/axp-cu-nonexistent-ydotool-socket-test");
+        let hint =
+            "ydotool 0.1.x detected (incompatible with >=1.0 flags); upgrade to ydotool >= 1.0";
+        let check = probe_ydotoold_socket(&[missing], Some(hint));
+        assert_eq!(check.state, axp_cu_core::PermissionState::Unavailable);
+        assert!(
+            check.detail.contains(hint),
+            "expected version hint in detail: {}",
+            check.detail
+        );
     }
 }

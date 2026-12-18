@@ -190,6 +190,9 @@ mod imp {
             max_nodes: usize,
             reply: mpsc::SyncSender<CuResult<A11ySnapshot>>,
         },
+        FocusedNode {
+            reply: mpsc::SyncSender<CuResult<Option<axp_cu_core::A11yNode>>>,
+        },
         Invoke {
             node_id: String,
             reply: mpsc::SyncSender<CuResult<()>>,
@@ -244,6 +247,31 @@ mod imp {
                     Ok(res) => res,
                     Err(RecvTimeoutError::Timeout) => Err(CuError::Backend(
                         "native UIA read_tree timed out".to_string(),
+                    )),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        Err(CuError::Backend("UIA worker disconnected".to_string()))
+                    }
+                }
+            })
+            .await
+            .map_err(|err| CuError::Backend(format!("UIA spawn_blocking failed: {err}")))?
+        }
+
+        pub async fn focused_node(&self) -> CuResult<Option<axp_cu_core::A11yNode>> {
+            let Some(tx) = self.tx.clone() else {
+                return Err(CuError::Backend(
+                    "UIA worker thread unavailable".to_string(),
+                ));
+            };
+            tokio::task::spawn_blocking(move || {
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                tx.send(UiaRequest::FocusedNode { reply: reply_tx })
+                    .map_err(|_| CuError::Backend("UIA worker channel closed".to_string()))?;
+
+                match reply_rx.recv_timeout(WORKER_TIMEOUT) {
+                    Ok(res) => res,
+                    Err(RecvTimeoutError::Timeout) => Err(CuError::Backend(
+                        "native UIA focused_node timed out".to_string(),
                     )),
                     Err(RecvTimeoutError::Disconnected) => {
                         Err(CuError::Backend("UIA worker disconnected".to_string()))
@@ -378,6 +406,10 @@ mod imp {
                     let res = read_tree_native(&automation, max_nodes, &mut elements);
                     let _ = reply.send(res);
                 }
+                UiaRequest::FocusedNode { reply } => {
+                    let res = focused_node_native(&automation);
+                    let _ = reply.send(res);
+                }
                 UiaRequest::Invoke { node_id, reply } => {
                     let res = invoke_native(&elements, &node_id);
                     let _ = reply.send(res);
@@ -414,6 +446,68 @@ mod imp {
                 }
             }
         }
+    }
+
+    fn focused_node_native(automation: &UIAutomation) -> CuResult<Option<A11yNode>> {
+        let Ok(elem) = automation.get_focused_element() else {
+            return Ok(None);
+        };
+        if elem.is_offscreen().unwrap_or(false) {
+            return Ok(None);
+        }
+
+        let control_name = elem
+            .get_control_type()
+            .map(|ct| format!("{ct:?}"))
+            .unwrap_or_default();
+        let role = map_control_type_name(&control_name).to_string();
+        let name = elem
+            .get_name()
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        let is_pwd = elem.is_password().unwrap_or(false);
+        let redact = is_password_control(is_pwd, &control_name)
+            || (!name.is_empty() && is_password_control(false, &name));
+        let text = if redact {
+            String::new()
+        } else {
+            elem.get_property_value(UIProperty::ValueValue)
+                .ok()
+                .and_then(|v| v.get_string().ok())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        let (x, y, w, h) = elem
+            .get_bounding_rectangle()
+            .ok()
+            .map(|r| {
+                (
+                    r.get_left(),
+                    r.get_top(),
+                    r.get_width().max(0),
+                    r.get_height().max(0),
+                )
+            })
+            .unwrap_or((0, 0, 0, 0));
+        let is_read_only = elem
+            .get_property_value(UIProperty::ValueIsReadOnly)
+            .ok()
+            .and_then(|v| TryInto::<bool>::try_into(v).ok());
+        let editable = is_editable_uia_node(&role, is_read_only);
+
+        Ok(Some(A11yNode {
+            role,
+            name,
+            text,
+            x,
+            y,
+            w,
+            h,
+            editable,
+            focused: true,
+        }))
     }
 
     fn read_tree_native(
@@ -626,6 +720,12 @@ mod imp {
         }
 
         pub async fn read_tree(&self) -> CuResult<A11ySnapshot> {
+            Err(CuError::Unsupported(
+                "native Windows UIA is only available on Windows".to_string(),
+            ))
+        }
+
+        pub async fn focused_node(&self) -> CuResult<Option<axp_cu_core::A11yNode>> {
             Err(CuError::Unsupported(
                 "native Windows UIA is only available on Windows".to_string(),
             ))
