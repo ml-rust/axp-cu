@@ -6,6 +6,13 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-18
+
+### Added
+- **Window-scoped capture (`ScreenCapture::{capture_window, capture_window_raw}`).** Added per-window PNG and raw pixel capture across `axp-cu-core`, `HostBackend`, `CuBackend`, Linux (X11 `GetImage` with `BadMatch` clipped fallback and Wayland `grim`), macOS (`xcap::Window` with monitor scale factor), Windows (`xcap::Window` with HiDPI display geometry), and OSWorld (`import -window` with host-side cropped `/screenshot` fallback).
+- **Window-scoped accessibility (`A11yReader::read_a11y_for_window`).** Added per-window accessibility tree snapshots across Linux (AT-SPI2 bus `GetConnectionUnixProcessID` + frame scoring with `a11y_refs` preservation), macOS (`AXUIElement::application(pid)` with fail-closed permissions and password redaction), Windows (UIA `ElementFromHandle` on `UiaWorker`), and OSWorld (filtered AT-SPI XML subtree with entity unescaping and password redaction).
+- **Process start-time identity (`WindowInfo.process_start_time_ms`).** Added `#[serde(default)] pub process_start_time_ms: Option<u64>` to `WindowInfo` for PID-reuse detection across turns, populated on Linux (`/proc/<pid>/stat` + `/proc/stat` `btime`), macOS & Windows (`sysinfo`), and OSWorld, plus `parse_window_id_u64` and `window_id_matches` helpers in `axp-cu-core` with hex/decimal cross-matching.
+
 ## [0.16.0] - 2026-12-18
 
 ### Added
