@@ -338,11 +338,11 @@ fn print_usage() {
          \n\
          Options:\n\
          \x20 --manifest <path.jsonl>     JSONL evaluation manifest (required)\n\
-         \x20 --smart-turn <model.onnx>   Smart Turn v3 ONNX checkpoint (requires --features smart-turn)\n\
+         \x20 --smart-turn <path>         Smart Turn v3 .safetensors file or directory (requires --features smart-turn)\n\
          \x20 --vad <path>                Silero VAD dir or .safetensors (requires --features vad)\n\
          \x20 --whisper <path>            Whisper dir or .gguf (requires --features whisper)\n\
          \x20 --language <code>           Optional Whisper language code (e.g. en)\n\
-         \x20 --modes <comma-list>        Subset of: raw,hpf,hpf_gated_norm,voxr_enhance,dual_path\n\
+         \x20 --modes <comma-list>        Subset of: raw,hpf,hpf_gated_norm,voxr_enhance,streaming_denoise,dual_path\n\
          \x20 --conditions <comma-list>   Subset of: clean,snr_20db,snr_10db,snr_5db,snr_0db,quiet_m24db,hot_clip\n\
          \x20 --json-out <path>           Write structured JSON report to file\n\
          \x20 -h, --help                  Show this help"
