@@ -880,10 +880,13 @@ impl A11yReader for WindowsBackend {
     fn focused_node(&self) -> BoxFuture<'_, CuResult<Option<axp_cu_core::A11yNode>>> {
         let uia = Arc::clone(&self.uia);
         Box::pin(async move {
-            if let Ok(node) = uia.focused_node().await {
-                return Ok(node);
+            match uia.focused_node().await {
+                Ok(node) => Ok(node),
+                Err(CuError::Unsupported(_)) => {
+                    Ok(a11y::read_a11y().await?.focused_node().cloned())
+                }
+                Err(err) => Err(err),
             }
-            Ok(self.read_a11y().await?.focused_node().cloned())
         })
     }
 
