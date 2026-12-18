@@ -633,10 +633,10 @@ impl StreamingVadGate {
         Ok(Self { client, gate })
     }
 
-    /// Expected PCM chunk length in samples (512 samples @ 16 kHz).
+    /// Expected PCM chunk length in samples.
     #[must_use]
     pub fn chunk_samples(&self) -> usize {
-        512
+        self.gate.config().chunk_samples
     }
 
     /// Processes one 512-sample mono 16 kHz PCM chunk.

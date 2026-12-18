@@ -5,7 +5,10 @@ use std::str::FromStr;
 
 use axp_cu_core::{CuError, CuResult};
 use serde::{Deserialize, Serialize};
-use voxr::enhance::{EnhanceOptions, EnhanceReport, LimiterOptions, integrated_lufs, limit};
+use voxr::enhance::{
+    EnhanceOptions, EnhanceReport, LimiterOptions, StreamingDenoiser, StreamingDenoiserOptions,
+    highpass, integrated_lufs, limit,
+};
 
 const HPF_CORNER_HZ: f64 = 80.0;
 const TARGET_LUFS: f64 = -18.0;
@@ -25,17 +28,20 @@ pub enum PreprocessMode {
     HpfGatedNorm,
     /// Full `voxr::enhance` pipeline (HPF, spectral denoise, tone shelves, LUFS leveling, limiter) across all three paths.
     VoxrEnhance,
+    /// Streaming spectral denoiser (`voxr::enhance::StreamingDenoiser`) across all three paths.
+    StreamingDenoise,
     /// `VoxrEnhance` for `vad_pcm` and `Hpf` for `turn_pcm` / `asr_pcm`.
     DualPath,
 }
 
 impl PreprocessMode {
     /// All preprocessing modes in evaluation order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Raw,
         Self::Hpf,
         Self::HpfGatedNorm,
         Self::VoxrEnhance,
+        Self::StreamingDenoise,
         Self::DualPath,
     ];
 }
@@ -47,6 +53,7 @@ impl fmt::Display for PreprocessMode {
             Self::Hpf => "hpf",
             Self::HpfGatedNorm => "hpf_gated_norm",
             Self::VoxrEnhance => "voxr_enhance",
+            Self::StreamingDenoise => "streaming_denoise",
             Self::DualPath => "dual_path",
         };
         f.write_str(name)
@@ -63,9 +70,10 @@ impl FromStr for PreprocessMode {
             "hpf" => Ok(Self::Hpf),
             "hpf_gated_norm" | "hpfgatednorm" => Ok(Self::HpfGatedNorm),
             "voxr_enhance" | "voxrenhance" => Ok(Self::VoxrEnhance),
+            "streaming_denoise" | "streamingdenoise" => Ok(Self::StreamingDenoise),
             "dual_path" | "dualpath" => Ok(Self::DualPath),
             _ => Err(CuError::InvalidInput(format!(
-                "unknown preprocess mode '{s}' (expected raw, hpf, hpf_gated_norm, voxr_enhance, dual_path)"
+                "unknown preprocess mode '{s}' (expected raw, hpf, hpf_gated_norm, voxr_enhance, streaming_denoise, dual_path)"
             ))),
         }
     }
@@ -137,6 +145,15 @@ pub fn preprocess_turn_audio(
                 enhance_report: report,
             })
         }
+        PreprocessMode::StreamingDenoise => {
+            let denoised = apply_streaming_denoise(pcm_16k_mono, sample_rate)?;
+            Ok(PreprocessedAudio {
+                vad_pcm: denoised.clone(),
+                turn_pcm: denoised.clone(),
+                asr_pcm: denoised,
+                enhance_report: None,
+            })
+        }
         PreprocessMode::DualPath => {
             let hpf = apply_dc_and_hpf_80hz(pcm_16k_mono, sample_rate)?;
             let (enhanced, report) = apply_voxr_enhance_or_hpf(pcm_16k_mono, sample_rate)?;
@@ -150,37 +167,30 @@ pub fn preprocess_turn_audio(
     }
 }
 
-/// Removes DC offset and applies a 2nd-order Butterworth 80 Hz high-pass filter
-/// (Direct Form II transposed in `f64`).
 fn apply_dc_and_hpf_80hz(pcm: &[f32], sample_rate: u32) -> CuResult<Vec<f32>> {
-    let nyquist = f64::from(sample_rate) * 0.5;
-    if sample_rate == 0 || HPF_CORNER_HZ >= nyquist {
-        return Err(CuError::InvalidInput(format!(
-            "sample_rate {sample_rate} Hz is too low for {HPF_CORNER_HZ} Hz high-pass filter"
-        )));
-    }
+    highpass(pcm, sample_rate, HPF_CORNER_HZ)
+        .map_err(|e| CuError::InvalidInput(format!("highpass failed: {e}")))
+}
 
-    let mean = pcm.iter().map(|&s| f64::from(s)).sum::<f64>() / pcm.len() as f64;
-    let omega0 = 2.0 * std::f64::consts::PI * HPF_CORNER_HZ / f64::from(sample_rate);
-    let cos_w = omega0.cos();
-    let alpha = omega0.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
-    let a0 = 1.0 + alpha;
-    let b0 = (1.0 + cos_w) * 0.5 / a0;
-    let b1 = -(1.0 + cos_w) / a0;
-    let b2 = b0;
-    let a1 = -2.0 * cos_w / a0;
-    let a2 = (1.0 - alpha) / a0;
+fn apply_streaming_denoise(pcm: &[f32], sample_rate: u32) -> CuResult<Vec<f32>> {
+    const CHUNK_SAMPLES: usize = 512;
+    let mut denoiser = StreamingDenoiser::new(sample_rate, StreamingDenoiserOptions::default())
+        .map_err(|e| CuError::InvalidInput(format!("streaming denoiser init failed: {e}")))?;
+    let delay = denoiser.algorithmic_delay_samples();
+    let mut raw_out = Vec::with_capacity(pcm.len() + delay);
 
-    let mut z1 = 0.0f64;
-    let mut z2 = 0.0f64;
-    let mut out = Vec::with_capacity(pcm.len());
-    for &sample in pcm {
-        let x = f64::from(sample) - mean;
-        let y = b0 * x + z1;
-        z1 = b1 * x - a1 * y + z2;
-        z2 = b2 * x - a2 * y;
-        out.push(y as f32);
+    for chunk in pcm.chunks(CHUNK_SAMPLES) {
+        raw_out.extend(denoiser.process_chunk(chunk));
     }
+    raw_out.extend(denoiser.flush());
+
+    let trimmed = if raw_out.len() > delay {
+        raw_out[delay..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut out = trimmed;
+    out.resize(pcm.len(), 0.0);
     Ok(out)
 }
 
@@ -381,5 +391,23 @@ mod tests {
         assert_eq!(dual.asr_pcm, hpf.asr_pcm);
         assert_eq!(dual.vad_pcm, enhanced.vad_pcm);
         assert!(dual.enhance_report.is_some());
+    }
+
+    #[test]
+    fn streaming_denoise_produces_finite_length_matched_output() {
+        let sr = 16_000;
+        let speech = sine_wave(440.0, 0.25, sr, 1000);
+        let silence = vec![0.0f32; sr as usize];
+        let short = sine_wave(440.0, 0.25, sr, 20);
+
+        for input in [&speech, &silence, &short] {
+            let out = preprocess_turn_audio(input, sr, PreprocessMode::StreamingDenoise)
+                .expect("streaming_denoise");
+            assert_eq!(out.vad_pcm.len(), input.len());
+            assert_eq!(out.turn_pcm.len(), input.len());
+            assert_eq!(out.asr_pcm.len(), input.len());
+            assert!(out.vad_pcm.iter().all(|s| s.is_finite()));
+            assert!(out.enhance_report.is_none());
+        }
     }
 }
