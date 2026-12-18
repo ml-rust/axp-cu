@@ -6,6 +6,8 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-18
+
 ### Added
 - **Multi-engine neural TTS (`axp-cu-plugin-voice`).** Added Kokoro-82M (`kokoro`), VITS/MMS-TTS (`tts`), and VoxCPM2 (`voxcpm`) synthesis backends with `tts-all` convenience feature, automatic checkpoint detection, `wgpu` GPU execution with panic-free CPU fallback, in-memory (`TtsSynthesizer`, `synthesize_pcm_f32`) and streaming (`synthesize_stream`) Rust APIs, `voice_tts_voices`, and `voice_smart_turn` plugin capabilities.
 - **Async voice wrappers and feature passthrough parity.** Added `spawn_blocking` async helpers (`transcribe_pcm_f32_async`, `TtsSynthesizer::{load_async, synthesize_async}`, `synthesize_pcm_f32_async`, `SmartTurnDetector::{load_async, predict_turn_end_async}`) and matching feature flags on `axp-cu` (`voice-*`, `voice-all`) and `axp-cu-server` (`plugin-voice`, `plugin-voice-{whisper,tts,kokoro,voxcpm,vad,smart-turn,wgpu,full}`).
@@ -19,6 +21,7 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **VITS default voice resolution.** Omitting `voice` or passing `"default"` in `voice_speak` now resolves the loaded checkpoint's canonical default voice instead of rejecting literal `"default"`.
 - **`voice_speak` voice-ID path-traversal hardening.** Restricted `voice_speak` to bare voice IDs, rejecting path separators, `..`, `:`, `\0`, and model file suffixes (`.safetensors`, `.pt`, `.pth`).
 - **Non-blocking Linux `ydotool` probing.** Bounded `ydotool --version` checks with a timeout and moved socket/metadata probing onto `spawn_blocking` in Linux `check_permissions()`.
+- **FP16 Whisper `wgpu` loading and TTS `config.json` validation.** Whisper directory loading on `wgpu` now casts checkpoints to `F32` cleanly, and malformed TTS `config.json` files now fail with `CuError::InvalidInput` instead of falling through to layout heuristics.
 
 ## [0.15.0] - 2026-12-18
 
