@@ -390,12 +390,22 @@ fn detect_tts_engine(model_path: &Path) -> CuResult<TtsEngineKind> {
 
     if model_path.is_dir() {
         let config_path = model_path.join("config.json");
-        if config_path.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&config_path)
-            && let Ok(json) = serde_json::from_str::<Value>(&raw)
-            && let Some(kind) = detect_from_config_json(&json)
-        {
-            return Ok(kind);
+        if config_path.is_file() {
+            let raw = std::fs::read_to_string(&config_path).map_err(|e| {
+                CuError::InvalidInput(format!(
+                    "failed to read TTS config.json at {}: {e}",
+                    config_path.display()
+                ))
+            })?;
+            let json = serde_json::from_str::<Value>(&raw).map_err(|e| {
+                CuError::InvalidInput(format!(
+                    "invalid TTS config.json at {}: {e}",
+                    config_path.display()
+                ))
+            })?;
+            if let Some(kind) = detect_from_config_json(&json) {
+                return Ok(kind);
+            }
         }
 
         let has_audiovae = model_path.join("audiovae.safetensors").is_file()
@@ -561,7 +571,10 @@ struct ResolvedVoxCpmPaths {
 fn resolve_voxcpm_paths(model_path: &Path) -> CuResult<ResolvedVoxCpmPaths> {
     let is_file = model_path.is_file();
     let parent = if is_file {
-        model_path.parent().unwrap_or_else(|| Path::new("."))
+        model_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
     } else {
         model_path
     };
@@ -974,5 +987,20 @@ mod tests {
         assert_eq!(from_canonical, TtsEngineKind::VoxCpm2);
         let from_alias: TtsEngineKind = serde_json::from_str("\"voxcpm\"").expect("parse voxcpm");
         assert_eq!(from_alias, TtsEngineKind::VoxCpm2);
+    }
+
+    #[test]
+    fn detect_tts_engine_rejects_malformed_config_json() {
+        let dir =
+            std::env::temp_dir().join(format!("axp-cu-tts-bad-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join("config.json"), "{ not valid json").expect("write config.json");
+        std::fs::write(dir.join("vocab.json"), "{}").expect("write vocab.json");
+
+        let err = detect_tts_engine(&dir).expect_err("expected InvalidInput");
+        assert!(matches!(err, CuError::InvalidInput(_)), "got: {err:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

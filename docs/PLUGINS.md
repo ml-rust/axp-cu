@@ -29,7 +29,7 @@ Official plugins live under `plugins/` and are decoupled from `crates/axp-cu-ser
     - `voice_inspect_audio` — inspect audio file metadata (sample rate, channels, duration)
     - `voice_resample` — resample audio files to a target sample rate
     - `voice_transcribe` — transcribe speech audio using local Whisper models
-    - `voice_speak` — synthesize speech to `pcm16` or `f32` WAV (`format`), supporting `engine` (`auto`, `kokoro`, `vits`, `voxcpm`/`voxcpm2`), `voice`, and `speed` (`(0.0, 4.0]`, default `1.0`). For security, `voice_speak` accepts bare voice IDs only (rejects `/`, `\`, `\0`, `:`, `..`, and `.safetensors`/`.pt`/`.pth` suffixes) to prevent arbitrary filesystem probing.
+    - `voice_speak` — synthesize speech to `pcm16` or `f32` WAV (`format`), supporting `engine` (`auto`, `kokoro`, `vits`, `voxcpm`/`voxcpm2`), `voice`, and `speed` (`(0.0, 4.0]`, default `1.0`; `voxcpm`/`voxcpm2` requires `speed: 1.0`). For security, `voice_speak` accepts bare voice IDs only (rejects `/`, `\`, `\0`, `:`, `..`, and `.safetensors`/`.pt`/`.pth` suffixes) to prevent arbitrary filesystem probing.
     - `voice_tts_voices` — list available voices and sample rate for a TTS model directory or file (read-only)
     - `voice_vad` — run Silero voice activity detection on an audio file
     - `voice_smart_turn` — predict semantic end-of-turn probability with configurable preprocessing and threshold (read-only)

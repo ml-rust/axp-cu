@@ -332,8 +332,11 @@ fn load_cached_whisper(model_path: &Path) -> CuResult<CachedWhisperRuntime> {
             )
             .map_err(|e| CuError::Backend(format!("whisper gguf load failed: {e}")))?
         } else {
-            voxr::whisper::WhisperBundle::<numr::runtime::wgpu::WgpuRuntime>::from_dir(
-                model_path, &device,
+            voxr::whisper::WhisperBundle::<numr::runtime::wgpu::WgpuRuntime>::from_dir_with_dtype(
+                model_path,
+                &device,
+                &client,
+                numr::dtype::DType::F32,
             )
             .map_err(|e| CuError::Backend(format!("whisper dir load failed: {e}")))?
         };
@@ -485,8 +488,8 @@ fn parse_tts_speed(input: &Value) -> CuResult<f32> {
         None | Some(Value::Null) => Ok(1.0),
         Some(v) => v
             .as_f64()
-            .map(|n| n as f32)
             .filter(|n| n.is_finite() && *n > 0.0 && *n <= 4.0)
+            .map(|n| n as f32)
             .ok_or_else(|| {
                 CuError::InvalidInput(
                     "invalid 'speed': expected finite number in (0.0, 4.0]".to_string(),
@@ -600,8 +603,8 @@ fn predict_smart_turn(input: &Value) -> CuResult<Value> {
         None | Some(Value::Null) => 0.5_f32,
         Some(v) => v
             .as_f64()
-            .map(|n| n as f32)
             .filter(|n| n.is_finite() && (0.0..=1.0).contains(n))
+            .map(|n| n as f32)
             .ok_or_else(|| {
                 CuError::InvalidInput(
                     "invalid 'threshold': expected number in [0.0, 1.0]".to_string(),

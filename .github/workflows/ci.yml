@@ -60,7 +60,7 @@ jobs:
       - name: Check isolated voice feature matrix
         run: |
           cargo clippy -p axp-cu-plugin-voice --no-default-features --all-targets -- -D warnings
-          for feat in tts kokoro voxcpm whisper vad smart-turn wgpu; do
+          for feat in tts kokoro voxcpm whisper vad smart-turn wgpu tts-all tts,wgpu kokoro,wgpu voxcpm,wgpu smart-turn,wgpu; do
             cargo clippy -p axp-cu-plugin-voice --no-default-features --features "$feat" --all-targets -- -D warnings
           done
           cargo clippy -p axp-cu --features "voice-all,voice-wgpu" --all-targets -- -D warnings
