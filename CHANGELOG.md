@@ -6,6 +6,17 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-18
+
+### Added
+- **Semantic end-of-turn detection (`smart-turn` feature).** Added `SmartTurnDetector`, `SmartTurnConfig`, and `TurnEndPrediction` in `axp-cu-plugin-voice` (and re-exported via `axp-cu`'s new `voice` and `smart-turn` features), powered natively by `voxr 0.12` / `boostr 0.14` (`SmartTurnBundle`) with CPU and optional `wgpu` GPU execution, automatic CPU fallback, and model cache clearing via `clear_model_caches()`.
+- **Turn audio preprocessing and causal streaming denoising.** Added `PreprocessMode`, `PreprocessedAudio`, and `preprocess_turn_audio()` (`raw`, `hpf`, `hpf_gated_norm`, `voxr_enhance`, `streaming_denoise`, `dual_path`), re-exported `voxr::enhance::{EnhanceReport, HighpassFilter, StreamingDenoiser, StreamingDenoiserOptions}`, and added the `voice_eval` multi-voice evaluation example in `axp-cu-plugin-voice`.
+- **Cursor-drift disarm for LLM waits.** Added `UserTakeoverMonitor::disarm_cursor_drift()` in `axp-cu-core` so callers can clear expected-cursor drift checks during multi-second LLM round-trips without stopping the monitor or disarming `DoubleEscape`.
+
+### Fixed
+- **Windows and macOS active-window identity metadata.** `active_window()` in `axp-cu-windows` and `axp-cu-macos` now populates `window_id`, `app_name`, and `pid` from the active OS window (matching `list_windows()`), letting callers distinguish real window switches from browser tab title updates.
+- **Dynamic VAD chunk size reporting.** `StreamingVadGate::chunk_samples()` now reports the active gate's configured chunk size instead of hardcoding `512`.
+
 ## [0.14.0] - 2026-12-17
 
 ### Added
