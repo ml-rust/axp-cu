@@ -910,6 +910,309 @@ mod linux_dbus {
         let ref_map = super::build_node_ref_map(&tracked_refs);
         Ok((snapshot, ref_map))
     }
+
+    fn bounds_overlap_score(candidate: (i32, i32, i32, i32), target: axp_cu_core::Rect) -> i64 {
+        let (cx, cy, cw, ch) = candidate;
+        if cw <= 0 || ch <= 0 || target.width == 0 || target.height == 0 {
+            return 0;
+        }
+        let x0 = i64::from(cx).max(i64::from(target.x));
+        let y0 = i64::from(cy).max(i64::from(target.y));
+        let x1 = (i64::from(cx) + i64::from(cw)).min(i64::from(target.x) + i64::from(target.width));
+        let y1 =
+            (i64::from(cy) + i64::from(ch)).min(i64::from(target.y) + i64::from(target.height));
+        if x1 > x0 && y1 > y0 {
+            (x1 - x0) * (y1 - y0)
+        } else {
+            0
+        }
+    }
+
+    fn score_window_candidate(
+        candidate_title: &str,
+        candidate_bounds: Option<(i32, i32, i32, i32)>,
+        target: &axp_cu_core::WindowInfo,
+    ) -> (u8, i64) {
+        let title_rank = if !target.title.is_empty() && candidate_title == target.title {
+            2
+        } else if !target.title.is_empty() && candidate_title.eq_ignore_ascii_case(&target.title) {
+            1
+        } else {
+            0
+        };
+        let overlap = match (candidate_bounds, target.bounds) {
+            (Some(cb), Some(tb)) => bounds_overlap_score(cb, tb),
+            _ => 0,
+        };
+        (title_rank, overlap)
+    }
+
+    pub async fn read_a11y_dbus_for_window_with_refs(
+        target: &axp_cu_core::WindowInfo,
+        max_nodes: usize,
+        max_bytes: usize,
+    ) -> CuResult<(A11ySnapshot, HashMap<String, (String, String)>)> {
+        let deadline = tokio::time::Instant::now() + DBUS_TOTAL_TIMEOUT;
+        let conn = connect_atspi_bus(deadline).await?;
+
+        let root_children_msg = tokio::time::timeout_at(
+            deadline,
+            conn.call_method(
+                Some(ATSPI_REGISTRY_BUS),
+                ATSPI_ROOT_PATH,
+                Some("org.a11y.atspi.Accessible"),
+                "GetChildren",
+                &(),
+            ),
+        )
+        .await
+        .map_err(|_| CuError::Backend("AT-SPI2 registry GetChildren timed out".to_string()))?
+        .map_err(|e| CuError::Backend(format!("AT-SPI2 registry GetChildren failed: {e}")))?;
+
+        let root_children: Vec<(String, OwnedObjectPath)> = root_children_msg
+            .body()
+            .deserialize()
+            .map_err(|e| CuError::Protocol(format!("invalid AT-SPI2 root children: {e}")))?;
+
+        let mut all_apps: Vec<(String, String)> = Vec::new();
+        let mut pid_apps: Vec<(String, String)> = Vec::new();
+        let mut seen_apps: HashSet<(String, String)> = HashSet::new();
+
+        for (bus, path) in root_children {
+            let path_str = path.as_str().to_string();
+            if !is_valid_atspi_ref(&bus, &path_str)
+                || !seen_apps.insert((bus.clone(), path_str.clone()))
+            {
+                continue;
+            }
+            if let Some(target_pid) = target.pid
+                && let Some(app_pid) = dbus_call::<_, u32>(
+                    &conn,
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetConnectionUnixProcessID",
+                    &(&bus,),
+                    deadline,
+                )
+                .await
+                && app_pid == target_pid
+            {
+                pid_apps.push((bus.clone(), path_str.clone()));
+            }
+            all_apps.push((bus, path_str));
+        }
+
+        // Fall back to scanning all apps if none matches PID (e.g., Flatpak PID namespace).
+        let candidate_apps = if !pid_apps.is_empty() {
+            pid_apps
+        } else {
+            all_apps
+        };
+
+        let mut best_window: Option<((u8, i64), String, String)> = None;
+        for (app_bus, app_path) in candidate_apps {
+            let Some(children) = dbus_call::<_, Vec<(String, OwnedObjectPath)>>(
+                &conn,
+                &app_bus,
+                &app_path,
+                "org.a11y.atspi.Accessible",
+                "GetChildren",
+                &(),
+                deadline,
+            )
+            .await
+            else {
+                continue;
+            };
+            for (child_bus, child_path) in children.into_iter().take(MAX_CHILDREN_PER_NODE) {
+                let child_path_str = child_path.as_str().to_string();
+                if !is_valid_atspi_ref(&child_bus, &child_path_str) {
+                    continue;
+                }
+                let role = fetch_role_name(&conn, &child_bus, &child_path_str, deadline)
+                    .await
+                    .unwrap_or_default();
+                if !matches!(role.as_str(), "frame" | "dialog" | "window") {
+                    continue;
+                }
+                let name = fetch_string_prop(
+                    &conn,
+                    &child_bus,
+                    &child_path_str,
+                    "org.a11y.atspi.Accessible",
+                    "Name",
+                    deadline,
+                )
+                .await;
+                let bounds = dbus_call::<_, (i32, i32, i32, i32)>(
+                    &conn,
+                    &child_bus,
+                    &child_path_str,
+                    "org.a11y.atspi.Component",
+                    "GetExtents",
+                    &0u32,
+                    deadline,
+                )
+                .await;
+                let score = score_window_candidate(&name, bounds, target);
+                if score == (0, 0) {
+                    continue;
+                }
+                let replace = match &best_window {
+                    None => true,
+                    Some((prev_score, _, _)) => score > *prev_score,
+                };
+                if replace {
+                    best_window = Some((score, child_bus, child_path_str));
+                }
+            }
+        }
+
+        let Some((_, root_bus, root_path)) = best_window else {
+            return Err(CuError::Backend(format!(
+                "no accessibility tree found for window {:?}",
+                target.window_id.as_deref().unwrap_or(&target.title)
+            )));
+        };
+
+        let mut queue: VecDeque<(String, String, usize)> = VecDeque::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        seen.insert((root_bus.clone(), root_path.clone()));
+        queue.push_back((root_bus, root_path, 0));
+
+        let mut builder = SnapshotBuilder::new(max_nodes, max_bytes);
+        let mut tracked_refs: Vec<(axp_cu_core::A11yNode, String, String)> = Vec::new();
+        let mut visited: usize = 0;
+        let mut app_visited: HashMap<String, usize> = HashMap::new();
+
+        while let Some((dest, path, depth)) = queue.pop_front() {
+            if visited >= MAX_DBUS_VISITED_NODES || tokio::time::Instant::now() >= deadline {
+                builder.mark_truncated();
+                break;
+            }
+            if depth > MAX_DBUS_DEPTH {
+                continue;
+            }
+            let app_count = app_visited.entry(dest.clone()).or_insert(0);
+            if *app_count >= MAX_DBUS_VISITED_PER_APP {
+                builder.mark_truncated();
+                continue;
+            }
+            *app_count += 1;
+            visited += 1;
+
+            let role = fetch_role_name(&conn, &dest, &path, deadline)
+                .await
+                .unwrap_or_default();
+            if is_password_role(&role) {
+                continue;
+            }
+
+            let state_words = dbus_call::<_, Vec<u32>>(
+                &conn,
+                &dest,
+                &path,
+                "org.a11y.atspi.Accessible",
+                "GetState",
+                &(),
+                deadline,
+            )
+            .await
+            .unwrap_or_default();
+            if !state_words.is_empty() && should_skip_atspi_state(&state_words) {
+                continue;
+            }
+
+            if !role.is_empty() && super::is_interesting_atspi_role(&role) {
+                let name = fetch_string_prop(
+                    &conn,
+                    &dest,
+                    &path,
+                    "org.a11y.atspi.Accessible",
+                    "Name",
+                    deadline,
+                )
+                .await;
+
+                if let Some(bounds) = dbus_call::<_, (i32, i32, i32, i32)>(
+                    &conn,
+                    &dest,
+                    &path,
+                    "org.a11y.atspi.Component",
+                    "GetExtents",
+                    &0u32,
+                    deadline,
+                )
+                .await
+                    && is_valid_bounds(bounds.0, bounds.1, bounds.2, bounds.3)
+                {
+                    let mut text = if role != "frame" && role != "dialog" {
+                        dbus_call::<_, String>(
+                            &conn,
+                            &dest,
+                            &path,
+                            "org.a11y.atspi.Text",
+                            "GetText",
+                            &(0i32, 256i32),
+                            deadline,
+                        )
+                        .await
+                        .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+
+                    if text.trim().is_empty() && matches!(role.as_str(), "slider" | "spin-button") {
+                        text = fetch_value_text(&conn, &dest, &path, deadline).await;
+                    }
+
+                    if let Some(node) =
+                        build_atspi_node_with_states(&role, &name, &text, bounds, &state_words)
+                    {
+                        if !builder.push(node.clone()) {
+                            break;
+                        }
+                        tracked_refs.push((node, dest.clone(), path.clone()));
+                    }
+                }
+            }
+
+            if depth < MAX_DBUS_DEPTH
+                && visited + queue.len() < MAX_DBUS_VISITED_NODES
+                && let Some(children) = dbus_call::<_, Vec<(String, OwnedObjectPath)>>(
+                    &conn,
+                    &dest,
+                    &path,
+                    "org.a11y.atspi.Accessible",
+                    "GetChildren",
+                    &(),
+                    deadline,
+                )
+                .await
+            {
+                if children.len() > MAX_CHILDREN_PER_NODE {
+                    builder.mark_truncated();
+                }
+                for (child_bus, child_path) in children.into_iter().take(MAX_CHILDREN_PER_NODE) {
+                    if visited + queue.len() >= MAX_DBUS_VISITED_NODES {
+                        builder.mark_truncated();
+                        break;
+                    }
+                    let child_path_str = child_path.as_str().to_string();
+                    if is_valid_atspi_ref(&child_bus, &child_path_str)
+                        && seen.insert((child_bus.clone(), child_path_str.clone()))
+                    {
+                        queue.push_back((child_bus, child_path_str, depth + 1));
+                    }
+                }
+            }
+        }
+
+        let snapshot = builder.finish();
+        let ref_map = super::build_node_ref_map(&tracked_refs);
+        Ok((snapshot, ref_map))
+    }
 }
 
 /// Reads the live AT-SPI2 accessibility tree directly over D-Bus without Python/GI dependencies.
@@ -922,6 +1225,18 @@ pub async fn read_a11y_dbus() -> axp_cu_core::CuResult<A11ySnapshot> {
 pub(crate) async fn read_a11y_dbus_with_node_refs()
 -> axp_cu_core::CuResult<(A11ySnapshot, HashMap<String, (String, String)>)> {
     linux_dbus::read_a11y_dbus_with_refs(DEFAULT_MAX_A11Y_NODES, DEFAULT_MAX_A11Y_BYTES).await
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn read_a11y_dbus_for_window_with_node_refs(
+    target: &axp_cu_core::WindowInfo,
+) -> axp_cu_core::CuResult<(A11ySnapshot, HashMap<String, (String, String)>)> {
+    linux_dbus::read_a11y_dbus_for_window_with_refs(
+        target,
+        DEFAULT_MAX_A11Y_NODES,
+        DEFAULT_MAX_A11Y_BYTES,
+    )
+    .await
 }
 
 #[cfg(target_os = "linux")]

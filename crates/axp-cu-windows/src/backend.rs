@@ -408,6 +408,57 @@ impl ScreenCapture for WindowsBackend {
         })
     }
 
+    fn capture_window<'a>(&'a self, window_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        Box::pin(async move {
+            #[cfg(target_os = "windows")]
+            {
+                let id = window_id.to_string();
+                let raw =
+                    tokio::task::spawn_blocking(move || crate::native::capture_window_raw(&id))
+                        .await
+                        .map_err(|err| {
+                            CuError::Backend(format!("capture_window task panicked: {err}"))
+                        })??;
+                tokio::task::spawn_blocking(move || capture::encode_raw_frame_png(&raw))
+                    .await
+                    .map_err(|err| {
+                        CuError::Backend(format!("encode_raw_frame_png task panicked: {err}"))
+                    })?
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = window_id;
+                Err(CuError::Unsupported(
+                    "capture_window is only supported on Windows".to_string(),
+                ))
+            }
+        })
+    }
+
+    fn capture_window_raw<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "windows")]
+            {
+                let id = window_id.to_string();
+                let raw =
+                    tokio::task::spawn_blocking(move || crate::native::capture_window_raw(&id))
+                        .await
+                        .map_err(|err| {
+                            CuError::Backend(format!("capture_window_raw task panicked: {err}"))
+                        })??;
+                Ok(Some(raw))
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = window_id;
+                Ok(None)
+            }
+        })
+    }
+
     fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
         Box::pin(async move {
             #[cfg(target_os = "windows")]
@@ -877,6 +928,25 @@ impl A11yReader for WindowsBackend {
         })
     }
 
+    fn read_a11y_for_window<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<A11ySnapshot>> {
+        let uia = Arc::clone(&self.uia);
+        let window_id = window_id.to_string();
+        Box::pin(async move {
+            let raw_id = axp_cu_core::parse_window_id_u64(&window_id)
+                .filter(|&id| id != 0)
+                .ok_or_else(|| {
+                    CuError::InvalidInput(format!("invalid window id: {window_id:?}"))
+                })?;
+            let hwnd = isize::try_from(raw_id).map_err(|_| {
+                CuError::InvalidInput(format!("window id {window_id:?} exceeds isize::MAX"))
+            })?;
+            uia.read_tree_for_window(hwnd).await
+        })
+    }
+
     fn focused_node(&self) -> BoxFuture<'_, CuResult<Option<axp_cu_core::A11yNode>>> {
         let uia = Arc::clone(&self.uia);
         Box::pin(async move {
@@ -1022,9 +1092,15 @@ impl WindowManager for WindowsBackend {
                             coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
                             window_id: w.id().ok().map(|id| id.to_string()),
                             app_name: w.app_name().ok(),
-                            pid: w.pid().ok(),
+                            pid: w.pid().ok().filter(|&p| p > 0),
                             process_start_time_ms: None,
                         });
+                    }
+                    let pids: Vec<u32> = out.iter().filter_map(|w| w.pid).collect();
+                    let start_times = crate::native::process_start_times_ms(&pids);
+                    for w in &mut out {
+                        w.process_start_time_ms =
+                            w.pid.and_then(|pid| start_times.get(&pid).copied());
                     }
                     Ok::<_, CuError>(out)
                 })

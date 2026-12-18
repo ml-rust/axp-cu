@@ -1,6 +1,204 @@
-use axp_cu_core::{A11yNode, A11ySnapshot};
+use axp_cu_core::{A11yNode, A11ySnapshot, CuError, CuResult, Rect, WindowInfo};
 
 const MAX_A11Y_NODES: usize = 120;
+const DEFAULT_MAX_WINDOW_A11Y_BYTES: usize = 3800;
+
+fn unescape_xml(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(tail) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_frame_or_dialog(role: &str, tag_body: &str) -> bool {
+    role.eq_ignore_ascii_case("frame")
+        || role.eq_ignore_ascii_case("dialog")
+        || extract_attr(tag_body, "role").is_some_and(|r| {
+            let trimmed = r.trim();
+            trimmed.eq_ignore_ascii_case("frame") || trimmed.eq_ignore_ascii_case("dialog")
+        })
+}
+
+fn intersection_area(a: Rect, b: Rect) -> i64 {
+    let ax1 = i64::from(a.x);
+    let ay1 = i64::from(a.y);
+    let ax2 = ax1.saturating_add(i64::from(a.width));
+    let ay2 = ay1.saturating_add(i64::from(a.height));
+
+    let bx1 = i64::from(b.x);
+    let by1 = i64::from(b.y);
+    let bx2 = bx1.saturating_add(i64::from(b.width));
+    let by2 = by1.saturating_add(i64::from(b.height));
+
+    let ix = (ax2.min(bx2) - ax1.max(bx1)).max(0);
+    let iy = (ay2.min(by2) - ay1.max(by1)).max(0);
+    ix.saturating_mul(iy)
+}
+
+/// Locates the AT-SPI `<frame>` or `<dialog>` subtree matching `target` by title
+/// or bounds and prunes only that window's subtree.
+pub fn prune_a11y_xml_for_window(xml: &str, target: &WindowInfo) -> CuResult<A11ySnapshot> {
+    struct Candidate<'a> {
+        slice: &'a str,
+        title: String,
+        bounds: Option<Rect>,
+    }
+
+    let mut candidates = Vec::new();
+    let mut pos = 0usize;
+    let mut active_start: Option<usize> = None;
+    let mut active_tag: Option<&str> = None;
+    let mut active_depth = 0usize;
+    let mut active_title = String::new();
+    let mut active_bounds: Option<Rect> = None;
+
+    while let Some(tag) = next_xml_tag(xml, &mut pos) {
+        let tag_start = tag.start;
+
+        if tag.raw.starts_with('/') {
+            let close_name = tag
+                .raw
+                .get(1..)
+                .unwrap_or("")
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if active_depth > 1 {
+                active_depth = active_depth.saturating_sub(1);
+            } else if active_depth == 1
+                && active_tag.is_some_and(|open| open.eq_ignore_ascii_case(close_name))
+            {
+                if let Some(start) = active_start.take() {
+                    candidates.push(Candidate {
+                        slice: &xml[start..pos],
+                        title: std::mem::take(&mut active_title),
+                        bounds: active_bounds.take(),
+                    });
+                }
+                active_tag = None;
+                active_depth = 0;
+            }
+            continue;
+        }
+
+        let self_closing = tag.closed && tag.raw.ends_with('/');
+        if active_depth > 0 {
+            if !self_closing {
+                active_depth = active_depth.saturating_add(1);
+            }
+            continue;
+        }
+
+        let tag_body = if self_closing {
+            tag.raw.strip_suffix('/').unwrap_or(tag.raw).trim_end()
+        } else {
+            tag.raw
+        };
+        let role = tag_body.split_whitespace().next().unwrap_or("");
+        if !is_frame_or_dialog(role, tag_body) {
+            continue;
+        }
+
+        let title = extract_attr(tag_body, "name")
+            .map(|s| unescape_xml(s.trim()))
+            .unwrap_or_default();
+        let bounds = match (
+            extract_attr(tag_body, "screencoord").and_then(parse_pair),
+            extract_attr(tag_body, "size").and_then(parse_pair),
+        ) {
+            (Some((x, y)), Some((w, h))) if w > 0 && h > 0 => Some(Rect {
+                x,
+                y,
+                width: w as u32,
+                height: h as u32,
+            }),
+            _ => None,
+        };
+
+        if self_closing {
+            candidates.push(Candidate {
+                slice: &xml[tag_start..pos],
+                title,
+                bounds,
+            });
+        } else {
+            active_start = Some(tag_start);
+            active_tag = Some(role);
+            active_depth = 1;
+            active_title = title;
+            active_bounds = bounds;
+        }
+    }
+
+    if let Some(start) = active_start.take() {
+        candidates.push(Candidate {
+            slice: &xml[start..],
+            title: std::mem::take(&mut active_title),
+            bounds: active_bounds.take(),
+        });
+    }
+
+    let target_title = target.title.trim();
+    let best = candidates
+        .iter()
+        .filter_map(|c| {
+            let tier = if !target_title.is_empty() && c.title == target_title {
+                3u8
+            } else if !target_title.is_empty() && c.title.eq_ignore_ascii_case(target_title) {
+                2u8
+            } else if let (Some(tb), Some(cb)) = (target.bounds, c.bounds) {
+                let area = intersection_area(tb, cb);
+                if area > 0 {
+                    return Some(((1u8, area), c));
+                }
+                return None;
+            } else {
+                return None;
+            };
+            let area = match (target.bounds, c.bounds) {
+                (Some(tb), Some(cb)) => intersection_area(tb, cb),
+                _ => 0,
+            };
+            Some(((tier, area), c))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, c)| c);
+
+    let Some(matched) = best else {
+        return Err(CuError::Backend(format!(
+            "no matching accessibility frame found for window {:?}",
+            target.title
+        )));
+    };
+
+    Ok(prune_a11y_xml(matched.slice, DEFAULT_MAX_WINDOW_A11Y_BYTES))
+}
 
 fn parse_pair(raw: &str) -> Option<(i32, i32)> {
     let trimmed = raw.trim().trim_start_matches('(').trim_end_matches(')');
@@ -89,6 +287,7 @@ fn extract_attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
 }
 
 struct XmlTag<'a> {
+    start: usize,
     raw: &'a str,
     closed: bool,
 }
@@ -160,6 +359,7 @@ fn next_xml_tag<'a>(xml: &'a str, pos: &mut usize) -> Option<XmlTag<'a>> {
         }
 
         return Some(XmlTag {
+            start,
             raw: trimmed,
             closed,
         });
@@ -419,5 +619,67 @@ mod tests {
         assert!(!snap.truncated);
         let names: Vec<&str> = snap.nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, vec!["User", "Submit"]);
+    }
+
+    fn make_window(title: &str, bounds: Option<Rect>) -> WindowInfo {
+        WindowInfo {
+            title: title.to_string(),
+            bounds,
+            focused: true,
+            coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
+            window_id: Some("0x04000001".to_string()),
+            app_name: None,
+            pid: Some(1234),
+            process_start_time_ms: None,
+        }
+    }
+
+    #[test]
+    fn prune_for_window_filters_to_matching_frame_and_redacts_passwords() {
+        let xml = r#"
+<desktop>
+  <frame name="Other Window" screencoord="(0, 0)" size="(800, 600)">
+    <push-button name="WrongBtn" screencoord="(10, 10)" size="(80, 30)"/>
+  </frame>
+  <frame name="R&amp;D &lt;Notes&gt;" screencoord="(100, 100)" size="(640, 480)">
+    <entry name="Username" text="alice" screencoord="(120, 140)" size="(200, 28)"/>
+    <password-text name="Secret" text="hunter2" screencoord="(120, 180)" size="(200, 28)"/>
+    <push-button name="Save" screencoord="(120, 220)" size="(80, 30)"/>
+  </frame>
+</desktop>
+"#;
+        let target = make_window("R&D <Notes>", None);
+        let snap = prune_a11y_xml_for_window(xml, &target).expect("should match frame");
+        let names: Vec<&str> = snap.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["R&amp;D &lt;Notes&gt;", "Username", "Save"]);
+    }
+
+    #[test]
+    fn prune_for_window_returns_err_when_no_frame_matches() {
+        let xml = r#"
+<desktop>
+  <frame name="Terminal" screencoord="(0, 0)" size="(800, 600)">
+    <push-button name="Close" screencoord="(10, 10)" size="(40, 20)"/>
+  </frame>
+</desktop>
+"#;
+        let target = make_window("Browser", None);
+        let err = prune_a11y_xml_for_window(xml, &target).unwrap_err();
+        assert!(matches!(err, CuError::Backend(_)));
+    }
+
+    #[test]
+    fn prune_for_window_handles_literal_lt_in_attribute() {
+        let xml = r#"
+<desktop>
+  <frame name="a<b" screencoord="(100, 100)" size="(640, 480)">
+    <push-button name="Ok" screencoord="(120, 220)" size="(80, 30)"/>
+  </frame>
+</desktop>
+"#;
+        let target = make_window("a<b", None);
+        let snap = prune_a11y_xml_for_window(xml, &target).expect("should match frame");
+        let names: Vec<&str> = snap.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["a<b", "Ok"]);
     }
 }

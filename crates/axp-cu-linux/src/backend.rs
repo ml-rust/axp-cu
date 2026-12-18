@@ -934,6 +934,79 @@ impl ScreenCapture for LinuxBackend {
         })
     }
 
+    fn capture_window_raw<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if self.session == DisplayServer::X11 {
+                let id = window_id.to_string();
+                return self
+                    .run_x11(move |c| c.capture_window_raw_x11(&id))
+                    .await
+                    .map(Some);
+            }
+            let _ = window_id;
+            Ok(None)
+        })
+    }
+
+    /// Captures a screenshot of the window identified by `window_id`.
+    ///
+    /// On Wayland, captures via `grim -g` using compositor-reported window bounds;
+    /// XWayland windows may report coordinates offset by display scaling or compositor
+    /// decoration geometry.
+    fn capture_window<'a>(&'a self, window_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if self.session == DisplayServer::X11 {
+                let raw = self
+                    .capture_window_raw(window_id)
+                    .await?
+                    .ok_or_else(|| CuError::Backend("X11 raw window capture failed".to_string()))?;
+                return tokio::task::spawn_blocking(move || encode_raw_frame_png(&raw))
+                    .await
+                    .map_err(|e| CuError::Backend(format!("PNG encode task failed: {e}")))?;
+            }
+
+            let windows = self.list_windows().await?;
+            let target = windows
+                .into_iter()
+                .find(|w| {
+                    w.window_id
+                        .as_deref()
+                        .is_some_and(|wid| axp_cu_core::window_id_matches(wid, window_id))
+                })
+                .ok_or_else(|| CuError::InvalidInput(format!("unknown window_id: {window_id}")))?;
+            let bounds = target.bounds.ok_or_else(|| {
+                CuError::Backend(format!("window {window_id} has no reported bounds"))
+            })?;
+            let (x, y, w, h) = clamp_non_negative_rect(bounds)?;
+            let geometry = format!("{x},{y} {w}x{h}");
+            let output = tokio::process::Command::new("grim")
+                .args(["-g", &geometry, "-t", "png", "-"])
+                .kill_on_drop(true)
+                .output()
+                .await
+                .map_err(|e| CuError::Unsupported(format!("grim unavailable: {e}")))?;
+            if !output.status.success() {
+                return Err(CuError::Backend(format!(
+                    "grim failed for window {window_id}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            let (width, height) =
+                axp_cu_core::parse_image_dimensions(&output.stdout).unwrap_or((w, h));
+            Ok(Screenshot {
+                bytes: output.stdout,
+                mime_type: "image/png".to_string(),
+                width: Some(width),
+                height: Some(height),
+            })
+        })
+    }
+
     fn cursor_state(&self) -> BoxFuture<'_, CuResult<Option<CursorState>>> {
         Box::pin(async move {
             #[cfg(target_os = "linux")]
@@ -1536,6 +1609,52 @@ impl A11yReader for LinuxBackend {
         })
     }
 
+    fn read_a11y_for_window<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<A11ySnapshot>> {
+        Box::pin(async move {
+            let windows = self.list_windows().await?;
+            let target = windows
+                .into_iter()
+                .find(|w| {
+                    w.window_id
+                        .as_deref()
+                        .is_some_and(|wid| axp_cu_core::window_id_matches(wid, window_id))
+                })
+                .ok_or_else(|| CuError::InvalidInput(format!("unknown window_id: {window_id}")))?;
+
+            #[cfg(target_os = "linux")]
+            {
+                match crate::a11y_dbus::read_a11y_dbus_for_window_with_node_refs(&target).await {
+                    Ok((snapshot, refs)) => {
+                        if let Ok(mut guard) = self.a11y_refs.write() {
+                            *guard = refs;
+                        }
+                        Ok(snapshot)
+                    }
+                    Err(err) => {
+                        if let Ok(mut guard) = self.a11y_refs.write() {
+                            guard.clear();
+                        }
+                        Err(err)
+                    }
+                }
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = target;
+                if let Ok(mut guard) = self.a11y_refs.write() {
+                    guard.clear();
+                }
+                Err(CuError::Unsupported(
+                    "read_a11y_for_window is only available on Linux".to_string(),
+                ))
+            }
+        })
+    }
+
     fn a11y_invoke(&self, node_id: &str) -> BoxFuture<'_, CuResult<()>> {
         let normalized = normalize_a11y_node_id(node_id).to_string();
         Box::pin(async move {
@@ -1880,6 +1999,65 @@ pub fn parse_sway_tree_json(raw: &str) -> CuResult<Vec<WindowInfo>> {
     Ok(windows)
 }
 
+fn clamp_non_negative_rect(bounds: Rect) -> CuResult<(i32, i32, u32, u32)> {
+    let x0 = bounds.x.max(0);
+    let y0 = bounds.y.max(0);
+    let x1 = bounds
+        .x
+        .saturating_add(i32::try_from(bounds.width).unwrap_or(i32::MAX));
+    let y1 = bounds
+        .y
+        .saturating_add(i32::try_from(bounds.height).unwrap_or(i32::MAX));
+    if x1 <= x0 || y1 <= y0 {
+        return Err(CuError::Backend(
+            "window is off-screen or empty".to_string(),
+        ));
+    }
+    Ok((x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+/// Extracts the 1-based field 22 (`starttime`, in clock ticks since boot) from
+/// `/proc/<pid>/stat` content, handling process names containing spaces or nested `)`.
+pub(crate) fn parse_proc_stat_start_ticks(stat: &str) -> Option<u64> {
+    let close_paren = stat.rfind(')')?;
+    let after = stat.get(close_paren + 1..)?;
+    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_start_time_ms(pid: u32) -> Option<u64> {
+    static BOOT_TIME_SECS: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+        let content = std::fs::read_to_string("/proc/stat").ok()?;
+        content.lines().find_map(|line| {
+            line.strip_prefix("btime ")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        })
+    });
+    static CLK_TCK: std::sync::LazyLock<u64> =
+        std::sync::LazyLock::new(rustix::param::clock_ticks_per_second);
+
+    let clk_tck = *CLK_TCK;
+    if clk_tck == 0 {
+        return None;
+    }
+    let btime = (*BOOT_TIME_SECS)?;
+
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let starttime = parse_proc_stat_start_ticks(&stat)?;
+    let offset_ms = u64::try_from(u128::from(starttime) * 1000 / u128::from(clk_tck)).ok()?;
+    btime.checked_mul(1000)?.checked_add(offset_ms)
+}
+
+#[cfg(target_os = "linux")]
+fn populate_process_start_times(mut windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
+    for w in &mut windows {
+        if w.process_start_time_ms.is_none() {
+            w.process_start_time_ms = w.pid.and_then(process_start_time_ms);
+        }
+    }
+    windows
+}
+
 #[cfg(target_os = "linux")]
 fn is_pure_wayland(session: DisplayServer) -> bool {
     session == DisplayServer::Wayland && std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty())
@@ -1907,7 +2085,7 @@ impl WindowManager for LinuxBackend {
                         && let Ok(text) = std::str::from_utf8(&out.stdout)
                         && let Ok(windows) = parse_hyprland_clients_json(text)
                     {
-                        return Ok(windows);
+                        return Ok(populate_process_start_times(windows));
                     }
 
                     if let Ok(Ok(out)) = tokio::time::timeout(
@@ -1922,7 +2100,7 @@ impl WindowManager for LinuxBackend {
                         && let Ok(text) = std::str::from_utf8(&out.stdout)
                         && let Ok(windows) = parse_sway_tree_json(text)
                     {
-                        return Ok(windows);
+                        return Ok(populate_process_start_times(windows));
                     }
 
                     return Err(CuError::Unsupported(
@@ -1938,7 +2116,7 @@ impl WindowManager for LinuxBackend {
                     && out.status.success()
                 {
                     let stdout = String::from_utf8_lossy(&out.stdout);
-                    return Ok(parse_wmctrl_list(&stdout));
+                    return Ok(populate_process_start_times(parse_wmctrl_list(&stdout)));
                 }
 
                 if let Ok(Some(active)) = self.active_window().await {
@@ -2254,5 +2432,20 @@ mod tests {
             "expected version hint in detail: {}",
             check.detail
         );
+    }
+
+    #[test]
+    fn parse_proc_stat_start_ticks_handles_spaces_and_nested_parens() {
+        let line =
+            "42 (foo (bar) baz) S 1 42 42 0 -1 4194304 100 0 0 0 10 20 0 0 20 0 1 0 987654 12345";
+        assert_eq!(parse_proc_stat_start_ticks(line), Some(987654));
+        assert_eq!(parse_proc_stat_start_ticks("malformed"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_start_time_ms_returns_plausible_epoch_for_self() {
+        let ts = process_start_time_ms(std::process::id()).expect("self start time");
+        assert!(ts > 1_577_836_800_000, "unexpected start time ms: {ts}");
     }
 }

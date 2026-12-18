@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use axp_cu_core::{
     ClickButton, CuError, CuResult, CursorState, ExecResult, InputCoordSpace, InputState,
-    MonitorInfo, PixelFormat, RawFrame, Rect, WindowInfo,
+    MonitorInfo, PixelFormat, RawFrame, Rect, WindowInfo, parse_window_id_u64,
 };
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
@@ -118,6 +119,41 @@ pub(crate) fn cursor_state() -> CuResult<Option<CursorState>> {
     }))
 }
 
+/// Looks up Unix epoch start times (ms) for a batch of PIDs using `sysinfo`.
+pub(crate) fn process_start_times_ms(pids: &[u32]) -> HashMap<u32, u64> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    if pids.is_empty() {
+        return HashMap::new();
+    }
+    let sys_pids: Vec<Pid> = pids.iter().copied().map(Pid::from_u32).collect();
+    let Ok(mut sys) = System::new() else {
+        return HashMap::new();
+    };
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&sys_pids),
+        false,
+        ProcessRefreshKind::nothing(),
+    );
+    let mut out = HashMap::with_capacity(pids.len());
+    for &pid in pids {
+        if let Some(proc_info) = sys.process(Pid::from_u32(pid)) {
+            let secs = proc_info.start_time();
+            if secs != 0
+                && let Some(ms) = secs.checked_mul(1000)
+            {
+                out.insert(pid, ms);
+            }
+        }
+    }
+    out
+}
+
+/// Looks up the Unix epoch start time (ms) for a single PID using `sysinfo`.
+pub(crate) fn process_start_time_ms(pid: u32) -> Option<u64> {
+    process_start_times_ms(&[pid]).remove(&pid)
+}
+
 pub(crate) fn active_window() -> CuResult<Option<WindowInfo>> {
     if let Ok(guard) = window_cache().lock()
         && let Some((ts, cached)) = guard.as_ref()
@@ -153,6 +189,7 @@ pub(crate) fn active_window() -> CuResult<Option<WindowInfo>> {
             }),
             _ => None,
         };
+        let pid = w.pid().ok().filter(|&p| p > 0);
         WindowInfo {
             title,
             bounds,
@@ -160,8 +197,8 @@ pub(crate) fn active_window() -> CuResult<Option<WindowInfo>> {
             coord_space: axp_cu_core::InputCoordSpace::LogicalPoints,
             window_id: w.id().ok().map(|id| id.to_string()),
             app_name: w.app_name().ok().filter(|s| !s.trim().is_empty()),
-            pid: w.pid().ok().filter(|&p| p > 0),
-            process_start_time_ms: None,
+            pid,
+            process_start_time_ms: pid.and_then(process_start_time_ms),
         }
     });
 
@@ -303,6 +340,62 @@ pub(crate) fn capture_monitor_raw(monitor_id: &str) -> CuResult<RawFrame> {
         format: PixelFormat::Rgba8,
         bytes: img.into_raw(),
         display,
+    })
+}
+
+/// Captures a specific macOS window by ID into an uncompressed RGBA8 [`RawFrame`].
+pub(crate) fn capture_window_raw(window_id: &str) -> CuResult<RawFrame> {
+    let raw_id = parse_window_id_u64(window_id)
+        .filter(|&id| id != 0)
+        .ok_or_else(|| CuError::InvalidInput(format!("invalid window id: {window_id}")))?;
+    let target_id = u32::try_from(raw_id)
+        .map_err(|_| CuError::InvalidInput(format!("window id out of u32 range: {window_id}")))?;
+
+    let windows =
+        Window::all().map_err(|err| CuError::Backend(format!("xcap Window::all failed: {err}")))?;
+    let win = windows
+        .into_iter()
+        .find(|w| w.id().ok() == Some(target_id))
+        .ok_or_else(|| CuError::InvalidInput(format!("unknown window id: {window_id}")))?;
+
+    let img = win
+        .capture_image()
+        .map_err(|err| CuError::Backend(format!("xcap window capture_image failed: {err}")))?;
+    let physical_width = img.width();
+    let physical_height = img.height();
+
+    // Derive scale factor from the window's monitor rather than shadow-padded image dimensions.
+    let scale_factor = win
+        .current_monitor()
+        .ok()
+        .and_then(|m| m.scale_factor().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(1.0);
+    let scale_f64 = f64::from(scale_factor);
+    let origin_x = win.x().unwrap_or(0);
+    let origin_y = win.y().unwrap_or(0);
+    let width_pt = (f64::from(physical_width) / scale_f64).round().max(1.0) as u32;
+    let height_pt = (f64::from(physical_height) / scale_f64).round().max(1.0) as u32;
+    let physical_origin_x = (f64::from(origin_x) * scale_f64).round() as i32;
+    let physical_origin_y = (f64::from(origin_y) * scale_f64).round() as i32;
+
+    Ok(RawFrame {
+        width: physical_width,
+        height: physical_height,
+        format: PixelFormat::Rgba8,
+        bytes: img.into_raw(),
+        display: Some(axp_cu_core::DisplayGeometry {
+            origin_x,
+            origin_y,
+            width_pt,
+            height_pt,
+            physical_origin_x,
+            physical_origin_y,
+            physical_width,
+            physical_height,
+            scale_factor,
+            input_space: InputCoordSpace::LogicalPoints,
+        }),
     })
 }
 

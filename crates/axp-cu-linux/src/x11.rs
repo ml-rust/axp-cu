@@ -532,12 +532,11 @@ impl X11Client {
         )
     }
 
-    fn capture_rect_raw(
+    fn decode_x11_image(
         &self,
-        x: i16,
-        y: i16,
-        rect_width: u16,
-        rect_height: u16,
+        reply: x11rb::protocol::xproto::GetImageReply,
+        width: u32,
+        height: u32,
         display: DisplayGeometry,
     ) -> CuResult<RawFrame> {
         if self.conn.setup().image_byte_order != ImageOrder::LSB_FIRST {
@@ -545,29 +544,6 @@ impl X11Client {
                 "unsupported X11 image byte order (expected LSB_FIRST)".to_string(),
             ));
         }
-
-        let width = u32::from(rect_width);
-        let height = u32::from(rect_height);
-        if width == 0 || height == 0 {
-            return Err(CuError::Backend(format!(
-                "X11 capture rect has zero dimension ({width}x{height})"
-            )));
-        }
-
-        let reply = self
-            .conn
-            .get_image(
-                ImageFormat::Z_PIXMAP,
-                self.root,
-                x,
-                y,
-                rect_width,
-                rect_height,
-                !0u32,
-            )
-            .map_err(|err| CuError::Transport(format!("X11 GetImage request failed: {err}")))?
-            .reply()
-            .map_err(|err| CuError::Transport(format!("X11 GetImage reply failed: {err}")))?;
 
         if reply.depth != 24 && reply.depth != 32 {
             return Err(CuError::Backend(format!(
@@ -632,6 +608,152 @@ impl X11Client {
             bytes: reply.data,
             display: Some(display),
         })
+    }
+
+    fn capture_rect_raw(
+        &self,
+        x: i16,
+        y: i16,
+        rect_width: u16,
+        rect_height: u16,
+        display: DisplayGeometry,
+    ) -> CuResult<RawFrame> {
+        let width = u32::from(rect_width);
+        let height = u32::from(rect_height);
+        if width == 0 || height == 0 {
+            return Err(CuError::Backend(format!(
+                "X11 capture rect has zero dimension ({width}x{height})"
+            )));
+        }
+
+        let reply = self
+            .conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                self.root,
+                x,
+                y,
+                rect_width,
+                rect_height,
+                !0u32,
+            )
+            .map_err(|err| CuError::Transport(format!("X11 GetImage request failed: {err}")))?
+            .reply()
+            .map_err(|err| CuError::Transport(format!("X11 GetImage reply failed: {err}")))?;
+
+        self.decode_x11_image(reply, width, height, display)
+    }
+
+    /// Captures a specific X11 window as a raw BGRA frame.
+    ///
+    /// If `GetImage` on the window fails with `BadMatch` (for example, when a window
+    /// is partially off-screen on a non-composited X11 server), falls back to capturing
+    /// the clipped intersection from the root window, which may include overlapping windows.
+    pub(crate) fn capture_window_raw_x11(&self, window_id: &str) -> CuResult<RawFrame> {
+        let parsed = axp_cu_core::parse_window_id_u64(window_id)
+            .ok_or_else(|| CuError::InvalidInput(format!("invalid X11 window_id: {window_id}")))?;
+        let win = u32::try_from(parsed)
+            .ok()
+            .filter(|&w| w != 0)
+            .ok_or_else(|| CuError::InvalidInput(format!("invalid X11 window_id: {window_id}")))?;
+
+        let geom = self
+            .conn
+            .get_geometry(win)
+            .map_err(|err| CuError::Transport(format!("X11 get_geometry failed: {err}")))?
+            .reply()
+            .map_err(|err| CuError::Backend(format!("X11 get_geometry reply failed: {err}")))?;
+        if geom.width == 0 || geom.height == 0 {
+            return Err(CuError::Backend(format!(
+                "X11 window {window_id} has zero dimension ({}x{})",
+                geom.width, geom.height
+            )));
+        }
+
+        let (origin_x, origin_y) = self
+            .conn
+            .translate_coordinates(win, self.root, 0, 0)
+            .map_err(|err| CuError::Transport(format!("X11 translate_coordinates failed: {err}")))?
+            .reply()
+            .map_err(|err| {
+                CuError::Backend(format!("X11 translate_coordinates reply failed: {err}"))
+            })
+            .map(|t| (i32::from(t.dst_x), i32::from(t.dst_y)))?;
+
+        let width = u32::from(geom.width);
+        let height = u32::from(geom.height);
+        let display = DisplayGeometry {
+            origin_x,
+            origin_y,
+            width_pt: width,
+            height_pt: height,
+            scale_factor: 1.0,
+            physical_origin_x: origin_x,
+            physical_origin_y: origin_y,
+            physical_width: width,
+            physical_height: height,
+            input_space: InputCoordSpace::PhysicalPixels,
+        };
+
+        let cookie = self
+            .conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                win,
+                0,
+                0,
+                geom.width,
+                geom.height,
+                !0u32,
+            )
+            .map_err(|err| CuError::Transport(format!("X11 GetImage request failed: {err}")))?;
+
+        match cookie.reply() {
+            Ok(reply) => self.decode_x11_image(reply, width, height, display),
+            Err(x11rb::errors::ReplyError::X11Error(e))
+                if e.error_kind == x11rb::protocol::ErrorKind::Match =>
+            {
+                let root_geom = self
+                    .conn
+                    .get_geometry(self.root)
+                    .map_err(|err| {
+                        CuError::Transport(format!("X11 root get_geometry failed: {err}"))
+                    })?
+                    .reply()
+                    .map_err(|err| {
+                        CuError::Backend(format!("X11 root get_geometry reply failed: {err}"))
+                    })?;
+                let root_w = i32::from(root_geom.width);
+                let root_h = i32::from(root_geom.height);
+                let clip_x0 = origin_x.max(0);
+                let clip_y0 = origin_y.max(0);
+                let clip_x1 = origin_x.saturating_add(width as i32).min(root_w);
+                let clip_y1 = origin_y.saturating_add(height as i32).min(root_h);
+                if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+                    return Err(CuError::Backend(
+                        "window is off-screen or unmapped".to_string(),
+                    ));
+                }
+                let clip_w = (clip_x1 - clip_x0) as u16;
+                let clip_h = (clip_y1 - clip_y0) as u16;
+                let clip_display = DisplayGeometry {
+                    origin_x: clip_x0,
+                    origin_y: clip_y0,
+                    width_pt: u32::from(clip_w),
+                    height_pt: u32::from(clip_h),
+                    scale_factor: 1.0,
+                    physical_origin_x: clip_x0,
+                    physical_origin_y: clip_y0,
+                    physical_width: u32::from(clip_w),
+                    physical_height: u32::from(clip_h),
+                    input_space: InputCoordSpace::PhysicalPixels,
+                };
+                self.capture_rect_raw(clip_x0 as i16, clip_y0 as i16, clip_w, clip_h, clip_display)
+            }
+            Err(err) => Err(CuError::Transport(format!(
+                "X11 GetImage reply failed: {err}"
+            ))),
+        }
     }
 
     pub(crate) fn cursor_state(&self) -> CuResult<Option<CursorState>> {
@@ -758,15 +880,38 @@ impl X11Client {
                 }
             });
 
+        let pid = self
+            .conn
+            .intern_atom(false, b"_NET_WM_PID")
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom)
+            .and_then(|pid_atom| {
+                self.conn
+                    .get_property(
+                        false,
+                        win,
+                        pid_atom,
+                        x11rb::protocol::xproto::AtomEnum::CARDINAL,
+                        0,
+                        1,
+                    )
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+            })
+            .and_then(|prop| prop.value32().and_then(|mut it| it.next()))
+            .filter(|&p| p > 0);
+        let process_start_time_ms = pid.and_then(crate::backend::process_start_time_ms);
+
         Ok(Some(WindowInfo {
             title,
             bounds,
             focused: true,
             coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
-            window_id: None,
+            window_id: Some(format!("0x{win:08x}")),
             app_name: None,
-            pid: None,
-            process_start_time_ms: None,
+            pid,
+            process_start_time_ms,
         }))
     }
 

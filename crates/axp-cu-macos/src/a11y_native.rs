@@ -273,48 +273,22 @@ mod macos_native {
             .is_some_and(bool::from)
     }
 
-    fn read_a11y_blocking(cache: &NativeA11yCache) -> CuResult<A11ySnapshot> {
-        if !application_is_trusted() {
-            return Err(permission_denied_error());
-        }
+    fn rect_overlap_area(a: (i32, i32, i32, i32), b: axp_cu_core::Rect) -> u64 {
+        let ax2 = i64::from(a.0) + i64::from(a.2);
+        let ay2 = i64::from(a.1) + i64::from(a.3);
+        let bx2 = i64::from(b.x) + i64::from(b.width);
+        let by2 = i64::from(b.y) + i64::from(b.height);
+        let ix = (ax2.min(bx2) - i64::from(a.0).max(i64::from(b.x))).max(0);
+        let iy = (ay2.min(by2) - i64::from(a.1).max(i64::from(b.y))).max(0);
+        (ix as u64).saturating_mul(iy as u64)
+    }
 
-        let system = AXUIElement::system_wide();
-        let _ = system.set_messaging_timeout(AX_MESSAGING_TIMEOUT_SECS);
-        let focused_app_attr = AXAttribute::new(&CFString::new("AXFocusedApplication"));
-        let app_cf = system.attribute(&focused_app_attr).map_err(|err| {
-            CuError::Backend(format!("failed to query AXFocusedApplication: {err}"))
-        })?;
-        let app = app_cf.downcast_into::<AXUIElement>().ok_or_else(|| {
-            CuError::Backend("AXFocusedApplication attribute was not an AXUIElement".to_string())
-        })?;
-        let _ = app.set_messaging_timeout(AX_MESSAGING_TIMEOUT_SECS);
-
-        let mut queue: VecDeque<(AXUIElement, usize)> = VecDeque::new();
-        let mut seeded_windows: Vec<AXUIElement> = Vec::new();
-
-        if let Ok(focused_win) = app.focused_window() {
-            seeded_windows.push(focused_win.clone());
-            queue.push_back((focused_win, 0));
-        }
-        if let Ok(windows) = app.windows() {
-            for win_ref in &windows {
-                let win = (*win_ref).clone();
-                if !seeded_windows.iter().any(|existing| existing == &win) {
-                    seeded_windows.push(win.clone());
-                    queue.push_back((win, 0));
-                }
-            }
-        }
-        if queue.is_empty() {
-            if let Ok(children) = app.children() {
-                for child in children.iter().take(MAX_CHILDREN_PER_NODE) {
-                    queue.push_back(((*child).clone(), 0));
-                }
-            } else {
-                queue.push_back((app, 0));
-            }
-        }
-
+    fn read_a11y_from_seeds(
+        seeds: Vec<AXUIElement>,
+        cache: &NativeA11yCache,
+    ) -> CuResult<A11ySnapshot> {
+        let mut queue: VecDeque<(AXUIElement, usize)> =
+            seeds.into_iter().map(|el| (el, 0)).collect();
         let mut entries: Vec<(A11yNode, AXUIElement)> = Vec::new();
         let mut total_bytes = 0usize;
         let mut visited = 0usize;
@@ -440,6 +414,109 @@ mod macos_native {
         }
         let nodes = entries.into_iter().map(|(node, _)| node).collect();
         Ok(A11ySnapshot { nodes, truncated })
+    }
+
+    fn read_a11y_blocking(cache: &NativeA11yCache) -> CuResult<A11ySnapshot> {
+        if !application_is_trusted() {
+            return Err(permission_denied_error());
+        }
+
+        let system = AXUIElement::system_wide();
+        let _ = system.set_messaging_timeout(AX_MESSAGING_TIMEOUT_SECS);
+        let focused_app_attr = AXAttribute::new(&CFString::new("AXFocusedApplication"));
+        let app_cf = system.attribute(&focused_app_attr).map_err(|err| {
+            CuError::Backend(format!("failed to query AXFocusedApplication: {err}"))
+        })?;
+        let app = app_cf.downcast_into::<AXUIElement>().ok_or_else(|| {
+            CuError::Backend("AXFocusedApplication attribute was not an AXUIElement".to_string())
+        })?;
+        let _ = app.set_messaging_timeout(AX_MESSAGING_TIMEOUT_SECS);
+
+        let mut seeds: Vec<AXUIElement> = Vec::new();
+        if let Ok(focused_win) = app.focused_window() {
+            seeds.push(focused_win);
+        }
+        if let Ok(windows) = app.windows() {
+            for win_ref in &windows {
+                let win = (*win_ref).clone();
+                if !seeds.iter().any(|existing| existing == &win) {
+                    seeds.push(win);
+                }
+            }
+        }
+        if seeds.is_empty() {
+            if let Ok(children) = app.children() {
+                for child in children.iter().take(MAX_CHILDREN_PER_NODE) {
+                    seeds.push((*child).clone());
+                }
+            } else {
+                seeds.push(app);
+            }
+        }
+
+        read_a11y_from_seeds(seeds, cache)
+    }
+
+    /// Reads the accessibility tree scoped to a specific window belonging to `pid`.
+    pub fn read_a11y_for_window(
+        cache: &NativeA11yCache,
+        pid: i32,
+        title: &str,
+        bounds: Option<axp_cu_core::Rect>,
+    ) -> CuResult<A11ySnapshot> {
+        if !application_is_trusted() {
+            return Err(permission_denied_error());
+        }
+
+        let app = AXUIElement::application(pid);
+        let _ = app.set_messaging_timeout(AX_MESSAGING_TIMEOUT_SECS);
+        let windows = app.windows().map_err(|err| {
+            CuError::Backend(format!("failed to query AX windows for pid {pid}: {err}"))
+        })?;
+
+        let target_title_lower = title.to_ascii_lowercase();
+        let mut best: Option<((u8, u64), AXUIElement)> = None;
+        for win_ref in &windows {
+            let win = (*win_ref).clone();
+            let _ = win.set_messaging_timeout(AX_MESSAGING_TIMEOUT_SECS);
+            let win_title = read_element_name(&win);
+            let tier = if !title.is_empty() && win_title == title {
+                3u8
+            } else if !title.is_empty() && win_title.to_ascii_lowercase() == target_title_lower {
+                2u8
+            } else {
+                0u8
+            };
+            let overlap = match (bounds, read_element_bounds(&win)) {
+                (Some(target_b), Some(win_b)) => rect_overlap_area(win_b, target_b),
+                _ => 0,
+            };
+            let effective_tier = if tier > 0 {
+                tier
+            } else if overlap > 0 {
+                1u8
+            } else {
+                0u8
+            };
+            if effective_tier == 0 {
+                continue;
+            }
+            let score = (effective_tier, overlap);
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                best = Some((score, win));
+            }
+        }
+
+        let Some((_, best_win)) = best else {
+            return Err(CuError::Backend(format!(
+                "no matching AX window found for pid {pid} title {title:?}"
+            )));
+        };
+
+        read_a11y_from_seeds(vec![best_win], cache)
     }
 
     fn focused_node_blocking() -> CuResult<Option<A11yNode>> {
@@ -768,7 +845,7 @@ mod macos_native {
 #[cfg(target_os = "macos")]
 pub use macos_native::{
     NativeA11yCache, a11y_invoke_native, a11y_set_value_native, focused_node_native,
-    is_accessibility_trusted, new_native_a11y_cache, read_a11y_native,
+    is_accessibility_trusted, new_native_a11y_cache, read_a11y_for_window, read_a11y_native,
     subscribe_a11y_events_native,
 };
 

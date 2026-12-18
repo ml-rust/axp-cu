@@ -5,13 +5,14 @@ use axp_cu_core::{
     A11yReader, A11ySnapshot, BoxFuture, ClickButton, Clipboard, CuError, CuResult,
     DisplayGeometry, ExecResult, InputCoordSpace, InputInjector, InputState, MonitorInfo,
     PermissionCheck, PermissionReport, PermissionState, RawFrame, Rect, ScreenCapture, Screenshot,
-    ShellExecutor, TypeMode, WindowInfo, WindowManager, match_window,
+    ShellExecutor, TypeMode, WindowInfo, WindowManager, match_window, parse_image_dimensions,
+    parse_window_id_u64, window_id_matches,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-use crate::a11y::prune_a11y_xml;
+use crate::a11y::{prune_a11y_xml, prune_a11y_xml_for_window};
 use crate::http::{build_client, get_accessibility, get_screenshot, post_execute, probe_endpoint};
 
 const DEFAULT_MAX_A11Y_BYTES: usize = 3800;
@@ -496,16 +497,159 @@ impl ScreenCapture for OsWorldBackend {
         })
     }
 
+    fn capture_window<'a>(&'a self, window_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        Box::pin(async move {
+            let wid = parse_window_id_u64(window_id)
+                .filter(|&id| id != 0)
+                .ok_or_else(|| {
+                    CuError::InvalidInput(format!("invalid window_id: {window_id:?}"))
+                })?;
+
+            let code = format!(
+                concat!(
+                    "import base64, json, subprocess\n",
+                    "wid = {wid}\n",
+                    "try:\n",
+                    "    p = subprocess.run(['import', '-window', f'0x{{wid:x}}', 'png:-'], capture_output=True, timeout=5)\n",
+                    "    if p.returncode == 0 and p.stdout:\n",
+                    "        print(json.dumps({{'png_b64': base64.b64encode(p.stdout).decode('ascii')}}))\n",
+                    "        raise SystemExit(0)\n",
+                    "except Exception:\n",
+                    "    pass\n",
+                    "geom = subprocess.check_output(['xdotool', 'getwindowgeometry', '--shell', str(wid)], text=True, timeout=5)\n",
+                    "kv = dict(line.split('=', 1) for line in geom.splitlines() if '=' in line)\n",
+                    "print(json.dumps({{'x': int(kv['X']), 'y': int(kv['Y']), 'w': int(kv['WIDTH']), 'h': int(kv['HEIGHT'])}}))\n",
+                ),
+                wid = wid
+            );
+            let payload = Self::py_execute_payload(&code);
+            let res = check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)?;
+            let v: Value = serde_json::from_str(res.output.trim()).map_err(|e| {
+                CuError::Backend(format!("failed to parse capture_window response: {e}"))
+            })?;
+
+            if let Some(b64) = v.get("png_b64").and_then(Value::as_str) {
+                let bytes = STANDARD
+                    .decode(b64)
+                    .map_err(|e| CuError::Backend(format!("invalid window PNG base64: {e}")))?;
+                let (width, height) = parse_image_dimensions(&bytes)
+                    .map(|(w, h)| (Some(w), Some(h)))
+                    .unwrap_or((None, None));
+                return Ok(Screenshot {
+                    bytes,
+                    mime_type: "image/png".to_string(),
+                    width,
+                    height,
+                });
+            }
+
+            let x = v
+                .get("x")
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| CuError::Backend("missing window x geometry".to_string()))?;
+            let y = v
+                .get("y")
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| CuError::Backend("missing window y geometry".to_string()))?;
+            let w = v
+                .get("w")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| CuError::Backend("invalid window width geometry".to_string()))?;
+            let h = v
+                .get("h")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| CuError::Backend("invalid window height geometry".to_string()))?;
+
+            let full_bytes = get_screenshot(&self.client, &self.vm_url).await?;
+            let img = image::load_from_memory(&full_bytes)
+                .map_err(|e| CuError::Backend(format!("failed to decode VM screenshot: {e}")))?;
+            let img_w = img.width();
+            let img_h = img.height();
+
+            let x0 = x.max(0) as u32;
+            let y0 = y.max(0) as u32;
+            let x1 = (i64::from(x) + i64::from(w)).clamp(0, i64::from(img_w)) as u32;
+            let y1 = (i64::from(y) + i64::from(h)).clamp(0, i64::from(img_h)) as u32;
+            if x1 <= x0 || y1 <= y0 {
+                return Err(CuError::Backend(format!(
+                    "window {window_id} is outside screenshot bounds ({img_w}x{img_h})"
+                )));
+            }
+
+            let cropped = img.crop_imm(x0, y0, x1 - x0, y1 - y0);
+            let mut out = std::io::Cursor::new(Vec::new());
+            cropped
+                .write_to(&mut out, image::ImageFormat::Png)
+                .map_err(|e| CuError::Backend(format!("failed to encode cropped PNG: {e}")))?;
+            let bytes = out.into_inner();
+            let (width, height) = parse_image_dimensions(&bytes).unwrap_or((x1 - x0, y1 - y0));
+            Ok(Screenshot {
+                bytes,
+                mime_type: "image/png".to_string(),
+                width: Some(width),
+                height: Some(height),
+            })
+        })
+    }
+
+    fn capture_window_raw<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        let _ = window_id;
+        Box::pin(async { Ok(None) })
+    }
+
     fn active_window(&self) -> BoxFuture<'_, CuResult<Option<axp_cu_core::WindowInfo>>> {
         Box::pin(async move {
             let code = concat!(
-                "import json, subprocess\n",
+                "import json, os, subprocess\n",
+                "def _proc_start_ms(pid):\n",
+                "    try:\n",
+                "        clk = os.sysconf('SC_CLK_TCK')\n",
+                "        if not clk:\n",
+                "            return None\n",
+                "        btime = None\n",
+                "        with open('/proc/stat', 'r') as f:\n",
+                "            for line in f:\n",
+                "                if line.startswith('btime '):\n",
+                "                    btime = int(line.split()[1])\n",
+                "                    break\n",
+                "        if btime is None:\n",
+                "            return None\n",
+                "        with open(f'/proc/{pid}/stat', 'r') as f:\n",
+                "            stat = f.read()\n",
+                "        idx = stat.rfind(')')\n",
+                "        if idx < 0:\n",
+                "            return None\n",
+                "        after = stat[idx + 1:].split()\n",
+                "        starttime = int(after[19])\n",
+                "        return btime * 1000 + (starttime * 1000) // clk\n",
+                "    except Exception:\n",
+                "        return None\n",
                 "try:\n",
                 "    wid = subprocess.check_output(['xdotool', 'getactivewindow'], text=True, timeout=2).strip()\n",
+                "    wid_hex = f'0x{int(wid):08x}'\n",
                 "    title = subprocess.check_output(['xdotool', 'getwindowname', wid], text=True, timeout=2).rstrip('\\n')\n",
                 "    geom = subprocess.check_output(['xdotool', 'getwindowgeometry', '--shell', wid], text=True, timeout=2)\n",
                 "    kv = dict(line.split('=', 1) for line in geom.splitlines() if '=' in line)\n",
-                "    print(json.dumps({'title': title, 'x': int(kv['X']), 'y': int(kv['Y']), 'w': int(kv['WIDTH']), 'h': int(kv['HEIGHT'])}))\n",
+                "    pid = None\n",
+                "    start_ms = None\n",
+                "    try:\n",
+                "        pid_s = subprocess.check_output(['xdotool', 'getwindowpid', wid], text=True, timeout=2).strip()\n",
+                "        pid_v = int(pid_s)\n",
+                "        if pid_v > 0:\n",
+                "            pid = pid_v\n",
+                "            start_ms = _proc_start_ms(pid_v)\n",
+                "    except Exception:\n",
+                "        pass\n",
+                "    print(json.dumps({'window_id': wid_hex, 'title': title, 'pid': pid, 'process_start_time_ms': start_ms, 'x': int(kv['X']), 'y': int(kv['Y']), 'w': int(kv['WIDTH']), 'h': int(kv['HEIGHT'])}))\n",
                 "except Exception:\n",
                 "    print('')\n",
             );
@@ -524,6 +668,9 @@ impl ScreenCapture for OsWorldBackend {
                 return Ok(None);
             };
             let title = v["title"].as_str().unwrap_or_default().to_string();
+            let window_id = v["window_id"].as_str().map(ToString::to_string);
+            let pid = v["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+            let process_start_time_ms = v["process_start_time_ms"].as_u64();
             let bounds = match (
                 v["x"].as_i64(),
                 v["y"].as_i64(),
@@ -543,10 +690,10 @@ impl ScreenCapture for OsWorldBackend {
                 bounds,
                 focused: true,
                 coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
-                window_id: None,
+                window_id,
                 app_name: None,
-                pid: None,
-                process_start_time_ms: None,
+                pid,
+                process_start_time_ms,
             }))
         })
     }
@@ -857,6 +1004,27 @@ impl A11yReader for OsWorldBackend {
         })
     }
 
+    fn read_a11y_for_window<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<A11ySnapshot>> {
+        Box::pin(async move {
+            let windows = self.list_windows().await?;
+            let target = windows
+                .into_iter()
+                .find(|w| {
+                    w.window_id
+                        .as_deref()
+                        .is_some_and(|wid| window_id_matches(wid, window_id))
+                })
+                .ok_or_else(|| {
+                    CuError::InvalidInput(format!("unknown window_id: {window_id:?}"))
+                })?;
+            let xml = get_accessibility(&self.client, &self.vm_url).await?;
+            prune_a11y_xml_for_window(&xml, &target)
+        })
+    }
+
     fn focused_node(&self) -> BoxFuture<'_, CuResult<Option<axp_cu_core::A11yNode>>> {
         Box::pin(async move { Ok(self.read_a11y().await?.focused_node().cloned()) })
     }
@@ -986,7 +1154,32 @@ impl Clipboard for OsWorldBackend {
 /// Builds a Python script that lists windows via `wmctrl -lGp` and prints JSON to stdout.
 #[must_use]
 pub fn build_list_windows_script() -> String {
-    r#"import json, subprocess
+    r#"import json, os, subprocess
+_btime = None
+_clk = None
+try:
+    _clk = os.sysconf("SC_CLK_TCK")
+    with open("/proc/stat", "r") as _f:
+        for _line in _f:
+            if _line.startswith("btime "):
+                _btime = int(_line.split()[1])
+                break
+except Exception:
+    pass
+def _proc_start_ms(pid):
+    if not _clk or _btime is None or pid <= 0:
+        return None
+    try:
+        with open(f"/proc/{pid}/stat", "r") as _f:
+            stat = _f.read()
+        idx = stat.rfind(")")
+        if idx < 0:
+            return None
+        after = stat[idx + 1:].split()
+        starttime = int(after[19])
+        return _btime * 1000 + (starttime * 1000) // _clk
+    except Exception:
+        return None
 out = subprocess.check_output(["wmctrl", "-lGp"], text=True)
 wins = []
 for line in out.splitlines():
@@ -997,9 +1190,11 @@ for line in out.splitlines():
     x, y, w, h = int(x), int(y), int(w), int(h)
     if desktop == "-1" and (w <= 0 or h <= 0):
         continue
+    pid_v = int(pid)
     wins.append({
         "window_id": wid,
-        "pid": int(pid) if int(pid) > 0 else None,
+        "pid": pid_v if pid_v > 0 else None,
+        "process_start_time_ms": _proc_start_ms(pid_v) if pid_v > 0 else None,
         "bounds": {"x": x, "y": y, "width": w, "height": h} if (w > 0 and h > 0) else None,
         "title": title,
     })
@@ -1062,6 +1257,8 @@ impl WindowManager for OsWorldBackend {
                     .get("pid")
                     .and_then(Value::as_u64)
                     .and_then(|p| u32::try_from(p).ok());
+                let process_start_time_ms =
+                    item.get("process_start_time_ms").and_then(Value::as_u64);
                 let bounds = item.get("bounds").and_then(|b| {
                     let x = i32::try_from(b.get("x").and_then(Value::as_i64)?).ok()?;
                     let y = i32::try_from(b.get("y").and_then(Value::as_i64)?).ok()?;
@@ -1082,7 +1279,7 @@ impl WindowManager for OsWorldBackend {
                     window_id,
                     app_name: None,
                     pid,
-                    process_start_time_ms: None,
+                    process_start_time_ms,
                 });
             }
             Ok(windows)

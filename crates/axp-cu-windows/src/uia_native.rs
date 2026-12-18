@@ -190,6 +190,11 @@ mod imp {
             max_nodes: usize,
             reply: mpsc::SyncSender<CuResult<A11ySnapshot>>,
         },
+        ReadTreeForWindow {
+            hwnd: isize,
+            max_nodes: usize,
+            reply: mpsc::SyncSender<CuResult<A11ySnapshot>>,
+        },
         FocusedNode {
             reply: mpsc::SyncSender<CuResult<Option<axp_cu_core::A11yNode>>>,
         },
@@ -247,6 +252,35 @@ mod imp {
                     Ok(res) => res,
                     Err(RecvTimeoutError::Timeout) => Err(CuError::Backend(
                         "native UIA read_tree timed out".to_string(),
+                    )),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        Err(CuError::Backend("UIA worker disconnected".to_string()))
+                    }
+                }
+            })
+            .await
+            .map_err(|err| CuError::Backend(format!("UIA spawn_blocking failed: {err}")))?
+        }
+
+        pub async fn read_tree_for_window(&self, hwnd: isize) -> CuResult<A11ySnapshot> {
+            let Some(tx) = self.tx.clone() else {
+                return Err(CuError::Backend(
+                    "UIA worker thread unavailable".to_string(),
+                ));
+            };
+            tokio::task::spawn_blocking(move || {
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                tx.send(UiaRequest::ReadTreeForWindow {
+                    hwnd,
+                    max_nodes: MAX_NATIVE_NODES,
+                    reply: reply_tx,
+                })
+                .map_err(|_| CuError::Backend("UIA worker channel closed".to_string()))?;
+
+                match reply_rx.recv_timeout(WORKER_TIMEOUT) {
+                    Ok(res) => res,
+                    Err(RecvTimeoutError::Timeout) => Err(CuError::Backend(
+                        "native UIA read_tree_for_window timed out".to_string(),
                     )),
                     Err(RecvTimeoutError::Disconnected) => {
                         Err(CuError::Backend("UIA worker disconnected".to_string()))
@@ -380,7 +414,8 @@ mod imp {
             while let Ok(req) = rx.recv() {
                 let err = CuError::Backend("UIAutomation::new() failed".to_string());
                 match req {
-                    UiaRequest::ReadTree { reply, .. } => {
+                    UiaRequest::ReadTree { reply, .. }
+                    | UiaRequest::ReadTreeForWindow { reply, .. } => {
                         let _ = reply.send(Err(err));
                     }
                     UiaRequest::FocusedNode { reply } => {
@@ -407,6 +442,15 @@ mod imp {
             match req {
                 UiaRequest::ReadTree { max_nodes, reply } => {
                     let res = read_tree_native(&automation, max_nodes, &mut elements);
+                    let _ = reply.send(res);
+                }
+                UiaRequest::ReadTreeForWindow {
+                    hwnd,
+                    max_nodes,
+                    reply,
+                } => {
+                    let res =
+                        read_tree_for_window_native(&automation, hwnd, max_nodes, &mut elements);
                     let _ = reply.send(res);
                 }
                 UiaRequest::FocusedNode { reply } => {
@@ -519,7 +563,6 @@ mod imp {
         elements: &mut HashMap<String, UIElement>,
     ) -> CuResult<A11ySnapshot> {
         elements.clear();
-
         let desktop_root = automation
             .get_root_element()
             .map_err(|err| CuError::Backend(format!("UIA root element failed: {err}")))?;
@@ -547,6 +590,32 @@ mod imp {
             }
             _ => desktop_root,
         };
+
+        read_tree_from_root(automation, root, max_nodes, elements)
+    }
+
+    fn read_tree_for_window_native(
+        automation: &UIAutomation,
+        hwnd: isize,
+        max_nodes: usize,
+        elements: &mut HashMap<String, UIElement>,
+    ) -> CuResult<A11ySnapshot> {
+        elements.clear();
+        let root = automation
+            .element_from_handle(uiautomation::types::Handle::from(hwnd))
+            .map_err(|err| {
+                CuError::Backend(format!("UIA element_from_handle({hwnd}) failed: {err}"))
+            })?;
+        read_tree_from_root(automation, root, max_nodes, elements)
+    }
+
+    fn read_tree_from_root(
+        automation: &UIAutomation,
+        root: UIElement,
+        max_nodes: usize,
+        elements: &mut HashMap<String, UIElement>,
+    ) -> CuResult<A11ySnapshot> {
+        elements.clear();
 
         let cache_req = automation
             .create_cache_request()
@@ -723,6 +792,12 @@ mod imp {
         }
 
         pub async fn read_tree(&self) -> CuResult<A11ySnapshot> {
+            Err(CuError::Unsupported(
+                "native Windows UIA is only available on Windows".to_string(),
+            ))
+        }
+
+        pub async fn read_tree_for_window(&self, _hwnd: isize) -> CuResult<A11ySnapshot> {
             Err(CuError::Unsupported(
                 "native Windows UIA is only available on Windows".to_string(),
             ))

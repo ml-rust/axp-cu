@@ -25,6 +25,7 @@ core-graphics = { version = "0.24", features = ["highsierra"] }
 core-graphics-types-01 = { package = "core-graphics-types", version = "0.1" }
 device_query = "4"
 macos-accessibility-client = "0.0.2"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 xcap = "0.8"
 
 

@@ -1,13 +1,15 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use axp_cu_core::{
     ClickButton, CuError, CuResult, CursorState, DisplayGeometry, ExecResult, InputCoordSpace,
-    MonitorInfo, PixelFormat, RawFrame, Rect, WindowInfo,
+    MonitorInfo, PixelFormat, RawFrame, Rect, WindowInfo, parse_window_id_u64,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use xcap::{Monitor, Window};
 
 const DOUBLE_CLICK_DELAY: Duration = Duration::from_millis(30);
@@ -108,6 +110,39 @@ pub(crate) fn cursor_state(slot: &Mutex<Option<Enigo>>) -> CuResult<Option<Curso
     })
 }
 
+/// Returns Unix epoch start timestamps in milliseconds for the given PIDs using `sysinfo`.
+pub(crate) fn process_start_times_ms(pids: &[u32]) -> HashMap<u32, u64> {
+    if pids.is_empty() {
+        return HashMap::new();
+    }
+    let sys_pids: Vec<Pid> = pids.iter().map(|&pid| Pid::from_u32(pid)).collect();
+    let Ok(mut sys) = System::new() else {
+        return HashMap::new();
+    };
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&sys_pids),
+        false,
+        ProcessRefreshKind::nothing(),
+    );
+    let mut out = HashMap::with_capacity(pids.len());
+    for &pid in pids {
+        if let Some(proc_info) = sys.process(Pid::from_u32(pid)) {
+            let secs = proc_info.start_time();
+            if secs != 0
+                && let Some(ms) = secs.checked_mul(1000)
+            {
+                out.insert(pid, ms);
+            }
+        }
+    }
+    out
+}
+
+/// Returns the Unix epoch start timestamp in milliseconds for a single PID, if available.
+pub(crate) fn process_start_time_ms(pid: u32) -> Option<u64> {
+    process_start_times_ms(&[pid]).remove(&pid)
+}
+
 pub(crate) fn active_window() -> CuResult<Option<WindowInfo>> {
     if let Ok(guard) = WINDOW_CACHE.lock()
         && let Some((ts, cached)) = guard.as_ref()
@@ -143,6 +178,7 @@ pub(crate) fn active_window() -> CuResult<Option<WindowInfo>> {
             }),
             _ => None,
         };
+        let pid = w.pid().ok().filter(|&p| p > 0);
         WindowInfo {
             title,
             bounds,
@@ -150,8 +186,8 @@ pub(crate) fn active_window() -> CuResult<Option<WindowInfo>> {
             coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
             window_id: w.id().ok().map(|id| id.to_string()),
             app_name: w.app_name().ok().filter(|s| !s.trim().is_empty()),
-            pid: w.pid().ok().filter(|&p| p > 0),
-            process_start_time_ms: None,
+            pid,
+            process_start_time_ms: pid.and_then(process_start_time_ms),
         }
     });
 
@@ -289,6 +325,55 @@ pub(crate) fn capture_monitor_raw(monitor_id: &str) -> CuResult<RawFrame> {
         format: PixelFormat::Rgba8,
         bytes: img.into_raw(),
         display,
+    })
+}
+
+/// Captures a specific Windows window by HWND ID into [`RawFrame`].
+///
+/// Note: `xcap 0.8` represents window IDs as `u32`, truncating 64-bit HWNDs above `u32::MAX`.
+/// IDs that are `0` or exceed `u32::MAX` are rejected with [`CuError::InvalidInput`].
+pub(crate) fn capture_window_raw(window_id: &str) -> CuResult<RawFrame> {
+    let raw_id = parse_window_id_u64(window_id)
+        .filter(|&id| id != 0)
+        .ok_or_else(|| CuError::InvalidInput(format!("invalid window id: {window_id:?}")))?;
+    let target_id = u32::try_from(raw_id).map_err(|_| {
+        CuError::InvalidInput(format!(
+            "window id {window_id:?} exceeds u32::MAX (xcap 0.8 truncates HWNDs to u32)"
+        ))
+    })?;
+
+    let windows =
+        Window::all().map_err(|err| CuError::Backend(format!("xcap Window::all failed: {err}")))?;
+    let window = windows
+        .into_iter()
+        .find(|w| w.id().ok() == Some(target_id))
+        .ok_or_else(|| CuError::InvalidInput(format!("unknown window id: {window_id:?}")))?;
+
+    let img = window
+        .capture_image()
+        .map_err(|err| CuError::Backend(format!("xcap capture_image failed: {err}")))?;
+    let width = img.width();
+    let height = img.height();
+    let origin_x = window.x().unwrap_or(0);
+    let origin_y = window.y().unwrap_or(0);
+    let scale_factor = window
+        .current_monitor()
+        .ok()
+        .and_then(|m| m.scale_factor().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(1.0);
+    Ok(RawFrame {
+        width,
+        height,
+        format: PixelFormat::Rgba8,
+        bytes: img.into_raw(),
+        display: Some(crate::backend::monitor_geometry_windows(
+            origin_x,
+            origin_y,
+            width,
+            height,
+            scale_factor,
+        )),
     })
 }
 

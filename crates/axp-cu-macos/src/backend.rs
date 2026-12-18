@@ -615,6 +615,57 @@ impl ScreenCapture for MacOsBackend {
         })
     }
 
+    fn capture_window<'a>(&'a self, window_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                let id = window_id.to_string();
+                let raw =
+                    tokio::task::spawn_blocking(move || crate::native::capture_window_raw(&id))
+                        .await
+                        .map_err(|err| {
+                            CuError::Backend(format!("capture_window task panicked: {err}"))
+                        })??;
+                tokio::task::spawn_blocking(move || capture::encode_raw_frame_png(&raw))
+                    .await
+                    .map_err(|err| {
+                        CuError::Backend(format!("capture_window encode task panicked: {err}"))
+                    })?
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = window_id;
+                Err(CuError::Unsupported(
+                    "capture_window is only supported on macOS".to_string(),
+                ))
+            }
+        })
+    }
+
+    fn capture_window_raw<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        Box::pin(async move {
+            #[cfg(target_os = "macos")]
+            {
+                let id = window_id.to_string();
+                let raw =
+                    tokio::task::spawn_blocking(move || crate::native::capture_window_raw(&id))
+                        .await
+                        .map_err(|err| {
+                            CuError::Backend(format!("capture_window_raw task panicked: {err}"))
+                        })??;
+                Ok(Some(raw))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = window_id;
+                Ok(None)
+            }
+        })
+    }
+
     fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
         Box::pin(async move {
             #[cfg(target_os = "macos")]
@@ -1076,6 +1127,51 @@ impl A11yReader for MacOsBackend {
         })
     }
 
+    fn read_a11y_for_window<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<A11ySnapshot>> {
+        Box::pin(async move {
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = window_id;
+                Err(CuError::Unsupported(
+                    "read_a11y_for_window is only supported on macOS".to_string(),
+                ))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let windows = self.list_windows().await?;
+                let target = windows
+                    .into_iter()
+                    .find(|w| {
+                        w.window_id
+                            .as_deref()
+                            .is_some_and(|wid| axp_cu_core::window_id_matches(wid, window_id))
+                    })
+                    .ok_or_else(|| {
+                        CuError::InvalidInput(format!("unknown window id: {window_id}"))
+                    })?;
+                let pid = target
+                    .pid
+                    .and_then(|p| i32::try_from(p).ok())
+                    .ok_or_else(|| {
+                        CuError::Backend(format!("target window {window_id} has no valid PID"))
+                    })?;
+                let title = target.title;
+                let bounds = target.bounds;
+                let cache = Arc::clone(&self.a11y_cache);
+                tokio::task::spawn_blocking(move || {
+                    crate::a11y_native::read_a11y_for_window(&cache, pid, &title, bounds)
+                })
+                .await
+                .map_err(|err| {
+                    CuError::Backend(format!("read_a11y_for_window task panicked: {err}"))
+                })?
+            }
+        })
+    }
+
     fn a11y_invoke(&self, node_id: &str) -> BoxFuture<'_, CuResult<()>> {
         let normalized = normalize_a11y_node_id(node_id).to_string();
         Box::pin(async move {
@@ -1196,6 +1292,7 @@ impl WindowManager for MacOsBackend {
                     let list = xcap::Window::all()
                         .map_err(|e| CuError::Backend(format!("xcap::Window::all failed: {e}")))?;
                     let mut out = Vec::new();
+                    let mut pids = Vec::new();
                     for w in list {
                         if w.is_minimized().unwrap_or(false) {
                             continue;
@@ -1214,6 +1311,10 @@ impl WindowManager for MacOsBackend {
                             }),
                             _ => None,
                         };
+                        let pid = w.pid().ok().filter(|&p| p > 0);
+                        if let Some(p) = pid {
+                            pids.push(p);
+                        }
                         out.push(WindowInfo {
                             title: w.title().unwrap_or_default(),
                             bounds,
@@ -1221,9 +1322,13 @@ impl WindowManager for MacOsBackend {
                             coord_space: axp_cu_core::InputCoordSpace::LogicalPoints,
                             window_id: w.id().ok().map(|id| id.to_string()),
                             app_name: w.app_name().ok(),
-                            pid: w.pid().ok(),
+                            pid,
                             process_start_time_ms: None,
                         });
+                    }
+                    let start_times = crate::native::process_start_times_ms(&pids);
+                    for w in &mut out {
+                        w.process_start_time_ms = w.pid.and_then(|p| start_times.get(&p).copied());
                     }
                     Ok::<_, CuError>(out)
                 })
