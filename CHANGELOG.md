@@ -6,6 +6,20 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Added
+- **Multi-engine neural TTS (`axp-cu-plugin-voice`).** Added Kokoro-82M (`kokoro`), VITS/MMS-TTS (`tts`), and VoxCPM2 (`voxcpm`) synthesis backends with `tts-all` convenience feature, automatic checkpoint detection, `wgpu` GPU execution with panic-free CPU fallback, in-memory (`TtsSynthesizer`, `synthesize_pcm_f32`) and streaming (`synthesize_stream`) Rust APIs, `voice_tts_voices`, and `voice_smart_turn` plugin capabilities.
+- **Async voice wrappers and feature passthrough parity.** Added `spawn_blocking` async helpers (`transcribe_pcm_f32_async`, `TtsSynthesizer::{load_async, synthesize_async}`, `synthesize_pcm_f32_async`, `SmartTurnDetector::{load_async, predict_turn_end_async}`) and matching feature flags on `axp-cu` (`voice-*`, `voice-all`) and `axp-cu-server` (`plugin-voice`, `plugin-voice-{whisper,tts,kokoro,voxcpm,vad,smart-turn,wgpu,full}`).
+- **Per-backend `A11yReader::focused_node()`.** Implemented `focused_node()` across Linux, macOS, Windows, and OSWorld backends, including native password redaction on macOS and Windows.
+
+### Changed
+- **Zero-copy `PreprocessedAudio` buffers and fallback observability.** Changed `vad_pcm`, `turn_pcm`, and `asr_pcm` from `Vec<f32>` to `Arc<[f32]>` to eliminate redundant full-buffer clones (callers moving a `Vec<f32>` call `.to_vec()`) and added `enhance_fallback: bool`.
+- **Voice cache concurrency and client reuse.** Updated `SingleSlotCache` with a zero-syscall raw-key fast path, non-blocking model loads, and generation-fenced `clear()`, and cached `CpuClient` inside `CachedWhisperRuntime::Cpu` and `CachedVad`.
+
+### Fixed
+- **VITS default voice resolution.** Omitting `voice` or passing `"default"` in `voice_speak` now resolves the loaded checkpoint's canonical default voice instead of rejecting literal `"default"`.
+- **`voice_speak` voice-ID path-traversal hardening.** Restricted `voice_speak` to bare voice IDs, rejecting path separators, `..`, `:`, `\0`, and model file suffixes (`.safetensors`, `.pt`, `.pth`).
+- **Non-blocking Linux `ydotool` probing.** Bounded `ydotool --version` checks with a timeout and moved socket/metadata probing onto `spawn_blocking` in Linux `check_permissions()`.
+
 ## [0.15.0] - 2026-12-18
 
 ### Added

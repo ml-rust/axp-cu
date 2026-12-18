@@ -22,7 +22,18 @@ Official plugins live under `plugins/` and are decoupled from `crates/axp-cu-ser
     - `browser_eval` — evaluate JavaScript with bounded output size
     - `browser_screenshot` — capture a PNG or JPEG screenshot of a tab
     - `browser_wait` — wait for a CSS selector or JavaScript condition
-- `plugins/voice` (`axp-cu-plugin-voice`) provides `VoicePlugin`, an opt-in plugin (build with `--features plugin-voice`, enable via `--plugin voice`) for local speech-to-text (`voxr`) and voice-driven input, exposing `voice_*` capabilities.
+- `plugins/voice` (`axp-cu-plugin-voice`) provides `VoicePlugin`, an opt-in plugin (enable via `--plugin voice`) for local speech-to-text, multi-engine neural TTS, VAD, and semantic end-of-turn detection (`voxr`):
+  - **Server feature flags (`axp-cu-server`)**: `plugin-voice` (base plugin), `plugin-voice-whisper`, `plugin-voice-tts` (VITS/MMS-TTS), `plugin-voice-kokoro`, `plugin-voice-voxcpm`, `plugin-voice-vad`, `plugin-voice-smart-turn`, `plugin-voice-wgpu`, and `plugin-voice-full` (all voice backends except `wgpu`).
+  - **Facade feature flags (`axp-cu`)**: `voice`, `voice-whisper`, `voice-tts`, `voice-kokoro`, `voice-voxcpm`, `voice-tts-all`, `voice-vad`, `voice-smart-turn` (alias: `smart-turn`), `voice-wgpu`, and `voice-all`.
+  - **Capabilities (7)**:
+    - `voice_inspect_audio` — inspect audio file metadata (sample rate, channels, duration)
+    - `voice_resample` — resample audio files to a target sample rate
+    - `voice_transcribe` — transcribe speech audio using local Whisper models
+    - `voice_speak` — synthesize speech to `pcm16` or `f32` WAV (`format`), supporting `engine` (`auto`, `kokoro`, `vits`, `voxcpm`/`voxcpm2`), `voice`, and `speed` (`(0.0, 4.0]`, default `1.0`). For security, `voice_speak` accepts bare voice IDs only (rejects `/`, `\`, `\0`, `:`, `..`, and `.safetensors`/`.pt`/`.pth` suffixes) to prevent arbitrary filesystem probing.
+    - `voice_tts_voices` — list available voices and sample rate for a TTS model directory or file (read-only)
+    - `voice_vad` — run Silero voice activity detection on an audio file
+    - `voice_smart_turn` — predict semantic end-of-turn probability with configurable preprocessing and threshold (read-only)
+  - **Kokoro layout requirement**: Kokoro-82M model directories must include `g2p/tagger/{tagger.safetensors, tagger.json}` alongside `config.json`, weights, and `voices/`.
 
 ## Writing a custom plugin
 
