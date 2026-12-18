@@ -2833,13 +2833,15 @@ mod tests {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        assert_eq!(caps.len(), CORE_CAPABILITIES.len() + 5);
+        assert_eq!(caps.len(), CORE_CAPABILITIES.len() + 7);
         for expected in [
             "voice_inspect_audio",
             "voice_resample",
             "voice_transcribe",
             "voice_speak",
+            "voice_tts_voices",
             "voice_vad",
+            "voice_smart_turn",
         ] {
             assert!(
                 caps.iter().any(|c| c == expected),

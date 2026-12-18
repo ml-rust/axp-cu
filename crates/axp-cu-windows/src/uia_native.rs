@@ -383,6 +383,9 @@ mod imp {
                     UiaRequest::ReadTree { reply, .. } => {
                         let _ = reply.send(Err(err));
                     }
+                    UiaRequest::FocusedNode { reply } => {
+                        let _ = reply.send(Err(err));
+                    }
                     UiaRequest::Invoke { reply, .. } | UiaRequest::SetValue { reply, .. } => {
                         let _ = reply.send(Err(err));
                     }
