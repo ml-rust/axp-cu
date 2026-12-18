@@ -1,20 +1,4 @@
 use std::path::Path;
-#[cfg(any(
-    feature = "whisper",
-    feature = "tts",
-    feature = "vad",
-    feature = "smart-turn",
-    test
-))]
-use std::path::PathBuf;
-#[cfg(any(
-    feature = "whisper",
-    feature = "tts",
-    feature = "vad",
-    feature = "smart-turn",
-    test
-))]
-use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axp_cu_core::{
@@ -22,75 +6,8 @@ use axp_cu_core::{
 };
 use serde_json::{Value, json};
 
-/// Optional Voice plugin implementing [`CuPlugin`] for audio inspection,
-/// resampling, speech-to-text, text-to-speech, and voice activity detection.
-#[cfg(any(
-    feature = "whisper",
-    feature = "tts",
-    feature = "vad",
-    feature = "smart-turn",
-    test
-))]
-fn canonical_model_key(model_dir: impl AsRef<Path>) -> PathBuf {
-    let model_dir = model_dir.as_ref();
-    std::fs::canonicalize(model_dir).unwrap_or_else(|_| model_dir.to_path_buf())
-}
-
-#[cfg(any(
-    feature = "whisper",
-    feature = "tts",
-    feature = "vad",
-    feature = "smart-turn",
-    test
-))]
-pub(crate) struct SingleSlotCache<T> {
-    slot: Mutex<Option<(PathBuf, Arc<T>)>>,
-}
-
-#[cfg(any(
-    feature = "whisper",
-    feature = "tts",
-    feature = "vad",
-    feature = "smart-turn",
-    test
-))]
-impl<T> SingleSlotCache<T> {
-    pub(crate) const fn new() -> Self {
-        Self {
-            slot: Mutex::new(None),
-        }
-    }
-
-    pub(crate) fn get_or_load<F>(&self, model_dir: impl AsRef<Path>, load: F) -> CuResult<Arc<T>>
-    where
-        F: FnOnce(&Path) -> CuResult<T>,
-    {
-        let model_dir = model_dir.as_ref();
-        let key = canonical_model_key(model_dir);
-        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_key, cached_val)) = guard.as_ref()
-            && cached_key == &key
-        {
-            return Ok(Arc::clone(cached_val));
-        }
-
-        // Free any previously cached model before loading the replacement so
-        // switching models never peaks at two resident weight sets.
-        let prev = guard.take();
-        drop(prev);
-
-        let loaded = Arc::new(load(model_dir)?);
-        *guard = Some((key, Arc::clone(&loaded)));
-        Ok(loaded)
-    }
-
-    pub(crate) fn clear(&self) {
-        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = guard.take();
-        drop(guard);
-        drop(prev);
-    }
-}
+#[cfg(any(feature = "whisper", feature = "tts", feature = "vad"))]
+use crate::cache::SingleSlotCache;
 
 #[cfg(feature = "whisper")]
 enum CachedWhisperRuntime {
@@ -100,7 +17,7 @@ enum CachedWhisperRuntime {
         bundle: voxr::whisper::WhisperBundle<numr::runtime::wgpu::WgpuRuntime>,
     },
     Cpu {
-        device: numr::runtime::cpu::CpuDevice,
+        client: numr::runtime::cpu::CpuClient,
         bundle: voxr::whisper::WhisperBundle<numr::runtime::cpu::CpuRuntime>,
     },
 }
@@ -113,7 +30,7 @@ static TTS_CACHE: SingleSlotCache<voxr::tts::TtsBundle> = SingleSlotCache::new()
 
 #[cfg(feature = "vad")]
 struct CachedVad {
-    device: numr::runtime::cpu::CpuDevice,
+    client: numr::runtime::cpu::CpuClient,
     vad: boostr::model::audio::vad::SileroVad<numr::runtime::cpu::CpuRuntime>,
 }
 
@@ -365,41 +282,26 @@ fn resample_audio(input: &Value) -> CuResult<Value> {
 
 #[cfg(feature = "whisper")]
 fn load_cached_whisper(model_path: &Path) -> CuResult<CachedWhisperRuntime> {
+    use numr::runtime::Runtime as _;
+
     #[cfg(feature = "wgpu")]
-    if let Ok(backend) = voxr::whisper::WhisperBackend::wgpu_or_cpu(0) {
-        match backend {
-            voxr::whisper::WhisperBackend::Wgpu { device, client } => {
-                let bundle = if model_path.is_file() {
-                    voxr::whisper::WhisperBundle::<numr::runtime::wgpu::WgpuRuntime>::from_gguf(
-                        model_path, &device,
-                    )
-                    .map_err(|e| CuError::Backend(format!("whisper gguf load failed: {e}")))?
-                } else {
-                    voxr::whisper::WhisperBundle::<numr::runtime::wgpu::WgpuRuntime>::from_dir(
-                        model_path, &device,
-                    )
-                    .map_err(|e| CuError::Backend(format!("whisper dir load failed: {e}")))?
-                };
-                return Ok(CachedWhisperRuntime::Wgpu { client, bundle });
-            }
-            voxr::whisper::WhisperBackend::Cpu { device, .. } => {
-                let bundle = if model_path.is_file() {
-                    voxr::whisper::WhisperBundle::<numr::runtime::cpu::CpuRuntime>::from_gguf(
-                        model_path, &device,
-                    )
-                    .map_err(|e| CuError::Backend(format!("whisper gguf load failed: {e}")))?
-                } else {
-                    voxr::whisper::WhisperBundle::<numr::runtime::cpu::CpuRuntime>::from_dir(
-                        model_path, &device,
-                    )
-                    .map_err(|e| CuError::Backend(format!("whisper dir load failed: {e}")))?
-                };
-                return Ok(CachedWhisperRuntime::Cpu { device, bundle });
-            }
-        }
+    if let Some((device, client)) = crate::runtime::try_wgpu_device()? {
+        let bundle = if model_path.is_file() {
+            voxr::whisper::WhisperBundle::<numr::runtime::wgpu::WgpuRuntime>::from_gguf(
+                model_path, &device,
+            )
+            .map_err(|e| CuError::Backend(format!("whisper gguf load failed: {e}")))?
+        } else {
+            voxr::whisper::WhisperBundle::<numr::runtime::wgpu::WgpuRuntime>::from_dir(
+                model_path, &device,
+            )
+            .map_err(|e| CuError::Backend(format!("whisper dir load failed: {e}")))?
+        };
+        return Ok(CachedWhisperRuntime::Wgpu { client, bundle });
     }
 
     let device = numr::runtime::cpu::CpuDevice::new();
+    let client = numr::runtime::cpu::CpuRuntime::default_client(&device);
     let bundle = if model_path.is_file() {
         voxr::whisper::WhisperBundle::<numr::runtime::cpu::CpuRuntime>::from_gguf(
             model_path, &device,
@@ -411,7 +313,7 @@ fn load_cached_whisper(model_path: &Path) -> CuResult<CachedWhisperRuntime> {
         )
         .map_err(|e| CuError::Backend(format!("whisper dir load failed: {e}")))?
     };
-    Ok(CachedWhisperRuntime::Cpu { device, bundle })
+    Ok(CachedWhisperRuntime::Cpu { client, bundle })
 }
 
 /// Transcribes in-memory mono PCM `f32` samples using the cached Whisper runtime.
@@ -422,8 +324,6 @@ pub fn transcribe_pcm_f32(
     sample_rate: usize,
     language: Option<&str>,
 ) -> CuResult<String> {
-    use numr::runtime::Runtime as _;
-
     let cached = WHISPER_CACHE.get_or_load(model_path, load_cached_whisper)?;
     let opts = voxr::whisper::TranscribeOptions {
         language,
@@ -435,15 +335,27 @@ pub fn transcribe_pcm_f32(
         CachedWhisperRuntime::Wgpu { client, bundle } => bundle
             .transcribe(client, samples, sample_rate, &opts)
             .map_err(|e| CuError::Backend(format!("whisper transcribe failed: {e}")))?,
-        CachedWhisperRuntime::Cpu { device, bundle } => {
-            let client = numr::runtime::cpu::CpuRuntime::default_client(device);
-            bundle
-                .transcribe(&client, samples, sample_rate, &opts)
-                .map_err(|e| CuError::Backend(format!("whisper transcribe failed: {e}")))?
-        }
+        CachedWhisperRuntime::Cpu { client, bundle } => bundle
+            .transcribe(client, samples, sample_rate, &opts)
+            .map_err(|e| CuError::Backend(format!("whisper transcribe failed: {e}")))?,
     };
 
     Ok(transcription.text)
+}
+
+/// Async wrapper around [`transcribe_pcm_f32`] executed on a blocking worker thread.
+#[cfg(feature = "whisper")]
+pub async fn transcribe_pcm_f32_async(
+    model_path: std::path::PathBuf,
+    samples: Vec<f32>,
+    sample_rate: usize,
+    language: Option<String>,
+) -> CuResult<String> {
+    tokio::task::spawn_blocking(move || {
+        transcribe_pcm_f32(&model_path, &samples, sample_rate, language.as_deref())
+    })
+    .await
+    .map_err(|e| CuError::Backend(format!("whisper task failed: {e}")))?
 }
 
 fn transcribe_audio(input: &Value) -> CuResult<Value> {
@@ -528,19 +440,19 @@ fn detect_vad(input: &Value) -> CuResult<Value> {
                     dir.join("model.safetensors")
                 }
             };
+            let client = numr::runtime::cpu::CpuRuntime::default_client(&device);
             let vad = boostr::model::audio::vad::SileroVad::<numr::runtime::cpu::CpuRuntime>::from_safetensors(
                 model_file,
                 &device,
             )
             .map_err(|e| CuError::Backend(format!("vad load failed: {e}")))?;
-            Ok(CachedVad { device, vad })
+            Ok(CachedVad { client, vad })
         })?;
-        let client = numr::runtime::cpu::CpuRuntime::default_client(&cached.device);
         let samples = voxr::decode::decode_audio_file_mono_at(Path::new(_path), 16_000)
             .map_err(|e| CuError::Backend(format!("audio decode failed: {e}")))?;
         let segments = voxr::vad::speech_timestamps(
             &cached.vad,
-            &client,
+            &cached.client,
             &samples,
             &voxr::vad::VadSegmentOptions::default(),
         )
@@ -791,84 +703,6 @@ mod tests {
             .find(|c| c.name == "voice_speak")
             .expect("voice_speak capability");
         assert!(speak.input_schema["properties"]["voice"].is_object());
-    }
-
-    #[test]
-    fn canonical_model_key_normalizes_and_falls_back_without_panic() {
-        let base = std::env::temp_dir().join("axp_cu_voice_cache_key_norm_test");
-        let sub = base.join("sub");
-        std::fs::create_dir_all(&sub).expect("create temp dir");
-
-        let direct = base.to_string_lossy().into_owned();
-        let dotdot = sub.join("..").to_string_lossy().into_owned();
-        assert_eq!(canonical_model_key(&direct), canonical_model_key(&dotdot));
-
-        let missing = "/nonexistent/axp_cu_voice_model_dir_missing";
-        assert_eq!(canonical_model_key(missing), PathBuf::from(missing));
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn single_slot_cache_reuses_canonical_key_evicts_on_switch_and_recovers_poison() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let base = std::env::temp_dir().join("axp_cu_voice_single_slot_cache_test");
-        let dir_a = base.join("model_a");
-        let dir_a_sub = dir_a.join("sub");
-        let dir_b = base.join("model_b");
-        std::fs::create_dir_all(&dir_a_sub).expect("create dir_a/sub");
-        std::fs::create_dir_all(&dir_b).expect("create dir_b");
-
-        let cache = SingleSlotCache::<usize>::new();
-        let loads = AtomicUsize::new(0);
-
-        let a1 = cache
-            .get_or_load(&dir_a, |_| Ok(loads.fetch_add(1, Ordering::Relaxed) + 1))
-            .expect("load model_a");
-        assert_eq!(*a1, 1);
-        assert_eq!(loads.load(Ordering::Relaxed), 1);
-
-        let a1_via_dotdot = cache
-            .get_or_load(dir_a_sub.join(".."), |_| {
-                Ok(loads.fetch_add(1, Ordering::Relaxed) + 1)
-            })
-            .expect("hit cache via non-canonical path");
-        assert!(Arc::ptr_eq(&a1, &a1_via_dotdot));
-        assert_eq!(loads.load(Ordering::Relaxed), 1);
-
-        let weak_a = Arc::downgrade(&a1);
-        drop(a1);
-        drop(a1_via_dotdot);
-
-        let b1 = cache
-            .get_or_load(&dir_b, |_| Ok(loads.fetch_add(1, Ordering::Relaxed) + 1))
-            .expect("switch to model_b");
-        assert_eq!(*b1, 2);
-        assert_eq!(loads.load(Ordering::Relaxed), 2);
-        assert!(
-            weak_a.upgrade().is_none(),
-            "switching models must free old entry"
-        );
-
-        let weak_b = Arc::downgrade(&b1);
-        drop(b1);
-        cache.clear();
-        assert!(weak_b.upgrade().is_none(), "clear must free cached entry");
-
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = cache.get_or_load(&dir_a, |_| -> CuResult<usize> {
-                panic!("simulated loader panic");
-            });
-        }));
-
-        let recovered = cache
-            .get_or_load(&dir_a, |_| Ok(loads.fetch_add(1, Ordering::Relaxed) + 1))
-            .expect("recover from poisoned cache mutex");
-        assert_eq!(*recovered, 3);
-
-        clear_model_caches();
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

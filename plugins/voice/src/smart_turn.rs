@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axp_cu_core::{CuError, CuResult};
 use numr::dtype::DType;
 #[cfg(feature = "wgpu")]
-use numr::runtime::wgpu::{WgpuClient, WgpuDevice, WgpuError, WgpuRuntime};
+use numr::runtime::wgpu::{WgpuClient, WgpuRuntime};
 use numr::runtime::{
     Runtime,
     cpu::{CpuClient, CpuDevice, CpuRuntime},
@@ -14,7 +14,7 @@ use numr::runtime::{
 use serde::{Deserialize, Serialize};
 use voxr::turn::SmartTurnBundle;
 
-use crate::plugin::SingleSlotCache;
+use crate::cache::SingleSlotCache;
 
 /// Expected sample rate for Smart Turn v3 audio input (16 kHz mono).
 pub const SMART_TURN_SAMPLE_RATE: usize = 16_000;
@@ -122,6 +122,16 @@ impl SmartTurnDetector {
         Ok(Self { runtime, config })
     }
 
+    /// Async wrapper around [`Self::load`] executed on a blocking worker thread.
+    pub async fn load_async(
+        model_path: std::path::PathBuf,
+        config: SmartTurnConfig,
+    ) -> CuResult<Self> {
+        tokio::task::spawn_blocking(move || Self::load(&model_path, config))
+            .await
+            .map_err(|e| CuError::Backend(format!("smart-turn load task failed: {e}")))?
+    }
+
     /// Returns the detector configuration.
     #[must_use]
     pub fn config(&self) -> &SmartTurnConfig {
@@ -172,6 +182,17 @@ impl SmartTurnDetector {
             complete: probability >= self.config.threshold,
         })
     }
+
+    /// Async wrapper around [`Self::predict_turn_end`] executed on a blocking worker thread.
+    pub async fn predict_turn_end_async(&self, samples: Vec<f32>) -> CuResult<TurnEndPrediction> {
+        let detector = Self {
+            runtime: Arc::clone(&self.runtime),
+            config: self.config.clone(),
+        };
+        tokio::task::spawn_blocking(move || detector.predict_turn_end(&samples))
+            .await
+            .map_err(|e| CuError::Backend(format!("smart-turn predict task failed: {e}")))?
+    }
 }
 
 fn load_cpu_runtime(path: &Path) -> CuResult<CachedSmartTurnRuntime> {
@@ -198,43 +219,27 @@ fn load_cpu_runtime(path: &Path) -> CuResult<CachedSmartTurnRuntime> {
 
 fn load_smart_turn_runtime(path: &Path) -> CuResult<CachedSmartTurnRuntime> {
     #[cfg(feature = "wgpu")]
-    {
+    if let Some((_device, client)) = crate::runtime::try_wgpu_device()? {
         use numr::runtime::RuntimeClient as _;
 
-        let device = WgpuDevice::new(0);
-        match numr::runtime::wgpu::WgpuClient::new(device.clone()) {
-            Ok(client) => {
-                let device = client.device().clone();
-                let bundle = if path.is_file() {
-                    SmartTurnBundle::<WgpuRuntime>::from_safetensors_with_dtype(
-                        path,
-                        &device,
-                        &client,
-                        DType::F32,
-                    )
-                } else {
-                    SmartTurnBundle::<WgpuRuntime>::from_dir_with_dtype(
-                        path,
-                        &device,
-                        &client,
-                        DType::F32,
-                    )
-                }
-                .map_err(|e| {
-                    CuError::Backend(format!(
-                        "failed to load smart-turn model from {}: {e}",
-                        path.display()
-                    ))
-                })?;
-                return Ok(CachedSmartTurnRuntime::Wgpu { client, bundle });
-            }
-            Err(WgpuError::NoAdapter) => {}
-            Err(e) => {
-                return Err(CuError::Backend(format!(
-                    "wgpu smart-turn initialization failed: {e}"
-                )));
-            }
+        let device = client.device().clone();
+        let bundle = if path.is_file() {
+            SmartTurnBundle::<WgpuRuntime>::from_safetensors_with_dtype(
+                path,
+                &device,
+                &client,
+                DType::F32,
+            )
+        } else {
+            SmartTurnBundle::<WgpuRuntime>::from_dir_with_dtype(path, &device, &client, DType::F32)
         }
+        .map_err(|e| {
+            CuError::Backend(format!(
+                "failed to load smart-turn model from {}: {e}",
+                path.display()
+            ))
+        })?;
+        return Ok(CachedSmartTurnRuntime::Wgpu { client, bundle });
     }
     load_cpu_runtime(path)
 }

@@ -14,7 +14,7 @@ description = "Optional Voice (audio inspect, resample, STT, TTS, VAD, Smart Tur
 [features]
 default = []
 whisper = ["voxr/whisper", "dep:numr"]
-wgpu = ["voxr/wgpu"]
+wgpu = ["voxr/wgpu", "dep:numr"]
 tts = ["voxr/tts", "voxr/vits"]
 vad = ["voxr/vad", "dep:numr", "dep:boostr"]
 smart-turn = ["voxr/smart-turn", "dep:numr"]
