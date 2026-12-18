@@ -57,6 +57,14 @@ jobs:
           cargo check -p axp-cu --features osworld
           cargo check -p axp-cu --features reactive
           cargo check -p axp-cu --features all-backends
+      - name: Check isolated voice feature matrix
+        run: |
+          cargo clippy -p axp-cu-plugin-voice --no-default-features --all-targets -- -D warnings
+          for feat in tts kokoro voxcpm whisper vad smart-turn wgpu; do
+            cargo clippy -p axp-cu-plugin-voice --no-default-features --features "$feat" --all-targets -- -D warnings
+          done
+          cargo clippy -p axp-cu --features "voice-all,voice-wgpu" --all-targets -- -D warnings
+          cargo clippy -p axp-cu-server --features "plugin-voice-full,plugin-voice-wgpu" --all-targets -- -D warnings
 
   cross-os-check:
     name: Cross-OS Check (${{ matrix.os }})
