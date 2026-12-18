@@ -639,7 +639,7 @@ impl StreamingVadGate {
         self.gate.config().chunk_samples
     }
 
-    /// Processes one 512-sample mono 16 kHz PCM chunk.
+    /// Processes one [`Self::chunk_samples`] mono 16 kHz PCM chunk.
     pub fn process_chunk(&mut self, pcm_f32: &[f32]) -> CuResult<VadGateEvent> {
         self.gate
             .process_chunk(&self.client, pcm_f32)

@@ -199,9 +199,12 @@ fn load_cpu_runtime(path: &Path) -> CuResult<CachedSmartTurnRuntime> {
 fn load_smart_turn_runtime(path: &Path) -> CuResult<CachedSmartTurnRuntime> {
     #[cfg(feature = "wgpu")]
     {
+        use numr::runtime::RuntimeClient as _;
+
         let device = WgpuDevice::new(0);
-        match WgpuRuntime::try_default_client(&device) {
+        match numr::runtime::wgpu::WgpuClient::new(device.clone()) {
             Ok(client) => {
+                let device = client.device().clone();
                 let bundle = if path.is_file() {
                     SmartTurnBundle::<WgpuRuntime>::from_safetensors_with_dtype(
                         path,

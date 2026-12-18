@@ -9,7 +9,7 @@ readme.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Optional Voice (audio inspect, resample, STT, TTS, VAD) plugin for axp-cu"
+description = "Optional Voice (audio inspect, resample, STT, TTS, VAD, Smart Turn, preprocessing) plugin for axp-cu"
 
 [features]
 default = []

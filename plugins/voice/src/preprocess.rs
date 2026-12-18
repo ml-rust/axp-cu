@@ -82,20 +82,30 @@ impl FromStr for PreprocessMode {
 /// Preprocessed audio buffers routed to VAD, Smart Turn, and Whisper ASR.
 #[derive(Debug, Clone)]
 pub struct PreprocessedAudio {
+    /// Mono PCM buffer routed to VAD.
     pub vad_pcm: Vec<f32>,
+    /// Mono PCM buffer routed to Smart Turn end-of-turn detection.
     pub turn_pcm: Vec<f32>,
+    /// Mono PCM buffer routed to Whisper ASR.
     pub asr_pcm: Vec<f32>,
+    /// Optional enhancement report when `voxr::enhance` is used.
     pub enhance_report: Option<EnhanceReport>,
 }
 
 /// Preprocesses mono PCM samples according to `mode`.
 ///
-/// Empty slices return empty buffers cleanly; non-finite samples return [`CuError::InvalidInput`].
+/// Empty slices return empty buffers cleanly; zero `sample_rate` or non-finite samples return [`CuError::InvalidInput`].
 pub fn preprocess_turn_audio(
     pcm_16k_mono: &[f32],
     sample_rate: u32,
     mode: PreprocessMode,
 ) -> CuResult<PreprocessedAudio> {
+    if sample_rate == 0 {
+        return Err(CuError::InvalidInput(
+            "sample_rate must be non-zero".to_string(),
+        ));
+    }
+
     if pcm_16k_mono.iter().any(|s| !s.is_finite()) {
         return Err(CuError::InvalidInput(
             "audio contains non-finite samples".to_string(),
@@ -184,14 +194,14 @@ fn apply_streaming_denoise(pcm: &[f32], sample_rate: u32) -> CuResult<Vec<f32>> 
     }
     raw_out.extend(denoiser.flush());
 
-    let trimmed = if raw_out.len() > delay {
-        raw_out[delay..].to_vec()
-    } else {
-        Vec::new()
-    };
-    let mut out = trimmed;
-    out.resize(pcm.len(), 0.0);
-    Ok(out)
+    raw_out.drain(..delay.min(raw_out.len()));
+    raw_out.resize(pcm.len(), 0.0);
+    if raw_out.iter().any(|s| !s.is_finite()) {
+        return Err(CuError::Backend(
+            "streaming denoiser produced non-finite samples".to_string(),
+        ));
+    }
+    Ok(raw_out)
 }
 
 fn rms_dbfs(pcm: &[f32]) -> f64 {

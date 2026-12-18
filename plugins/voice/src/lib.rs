@@ -13,4 +13,6 @@ pub use plugin::{VoicePlugin, clear_model_caches};
 pub use preprocess::{PreprocessMode, PreprocessedAudio, preprocess_turn_audio};
 #[cfg(feature = "smart-turn")]
 pub use smart_turn::{SmartTurnConfig, SmartTurnDetector, TurnEndPrediction};
-pub use voxr::enhance::{HighpassFilter, StreamingDenoiser, StreamingDenoiserOptions};
+pub use voxr::enhance::{
+    EnhanceReport, HighpassFilter, StreamingDenoiser, StreamingDenoiserOptions,
+};
