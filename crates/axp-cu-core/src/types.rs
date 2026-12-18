@@ -368,23 +368,44 @@ pub struct WindowInfo {
     pub app_name: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
+    /// Unix epoch timestamp in milliseconds when the owning process started, if known.
+    /// Used together with `pid` to detect PID reuse across turns.
+    #[serde(default)]
+    pub process_start_time_ms: Option<u64>,
 }
 
-fn normalize_hex_id(s: &str) -> Option<&str> {
-    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
-    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+/// Parses a window identifier given as hexadecimal (`0x`/`0X` prefix) or decimal digits into `u64`.
+///
+/// Trims ASCII whitespace and rejects empty strings, signs (`+`/`-`), and non-digit characters.
+#[must_use]
+pub fn parse_window_id_u64(window_id: &str) -> Option<u64> {
+    let trimmed = window_id.trim_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.is_empty() {
         return None;
     }
-    let trimmed = hex.trim_start_matches('0');
-    Some(if trimmed.is_empty() { "0" } else { trimmed })
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
 }
 
-fn window_id_matches(wid: &str, query: &str) -> bool {
+/// Returns `true` when `wid` and `query` match case-insensitively or parse to the same `u64` window ID.
+#[must_use]
+pub fn window_id_matches(wid: &str, query: &str) -> bool {
     if wid.eq_ignore_ascii_case(query) {
         return true;
     }
-    if let (Some(a), Some(b)) = (normalize_hex_id(wid), normalize_hex_id(query)) {
-        return a.eq_ignore_ascii_case(b);
+    if let (Some(a), Some(b)) = (parse_window_id_u64(wid), parse_window_id_u64(query)) {
+        return a == b;
     }
     false
 }
@@ -1055,6 +1076,7 @@ mod tests {
                 window_id: Some("0x01a00003".to_string()),
                 app_name: Some("gnome-terminal".to_string()),
                 pid: Some(1234),
+                process_start_time_ms: None,
             },
             WindowInfo {
                 title: "Firefox".to_string(),
@@ -1064,6 +1086,7 @@ mod tests {
                 window_id: Some("0x02000001".to_string()),
                 app_name: Some("firefox".to_string()),
                 pid: Some(5678),
+                process_start_time_ms: None,
             },
         ];
 
@@ -1087,6 +1110,63 @@ mod tests {
         assert_eq!(m.pid, Some(1234));
 
         assert!(match_window(&windows, "nonexistent").is_none());
+    }
+
+    #[test]
+    fn window_info_serde_roundtrip_and_compat() {
+        let info = WindowInfo {
+            title: "Editor".to_string(),
+            bounds: Some(Rect {
+                x: 10,
+                y: 20,
+                width: 800,
+                height: 600,
+            }),
+            focused: true,
+            coord_space: InputCoordSpace::PhysicalPixels,
+            window_id: Some("0x04000003".to_string()),
+            app_name: Some("editor".to_string()),
+            pid: Some(42),
+            process_start_time_ms: Some(1_700_000_000_123),
+        };
+        let json = serde_json::to_string(&info).expect("serialize WindowInfo");
+        let decoded: WindowInfo = serde_json::from_str(&json).expect("deserialize WindowInfo");
+        assert_eq!(decoded, info);
+
+        let legacy = r#"{"title":"Old","bounds":null,"focused":false}"#;
+        let decoded_legacy: WindowInfo =
+            serde_json::from_str(legacy).expect("deserialize legacy WindowInfo");
+        assert_eq!(decoded_legacy.process_start_time_ms, None);
+    }
+
+    #[test]
+    fn parse_window_id_u64_valid_and_invalid() {
+        assert_eq!(parse_window_id_u64("0x04000003"), Some(67_108_867));
+        assert_eq!(parse_window_id_u64("0X1a"), Some(0x1a));
+        assert_eq!(parse_window_id_u64("12345"), Some(12_345));
+        assert_eq!(parse_window_id_u64(" 42 "), Some(42));
+        assert_eq!(parse_window_id_u64(""), None);
+        assert_eq!(parse_window_id_u64("0x"), None);
+        assert_eq!(parse_window_id_u64("+123"), None);
+        assert_eq!(parse_window_id_u64("+0x1"), None);
+        assert_eq!(parse_window_id_u64("-1"), None);
+        assert_eq!(parse_window_id_u64("123; rm -rf /"), None);
+    }
+
+    #[test]
+    fn match_window_cross_matches_hex_and_decimal_ids() {
+        let windows = vec![WindowInfo {
+            title: "App".to_string(),
+            bounds: None,
+            focused: true,
+            coord_space: InputCoordSpace::PhysicalPixels,
+            window_id: Some("0x04000003".to_string()),
+            app_name: None,
+            pid: None,
+            process_start_time_ms: None,
+        }];
+        assert!(match_window(&windows, "67108867").is_some());
+        assert!(match_window(&windows, "0x4000003").is_some());
     }
 
     #[test]

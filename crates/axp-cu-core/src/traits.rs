@@ -83,6 +83,25 @@ pub trait ScreenCapture: Send + Sync {
         let _ = monitor_id;
         Box::pin(async { Ok(None) })
     }
+
+    /// Captures a screenshot of the window identified by `window_id`.
+    fn capture_window<'a>(&'a self, window_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        let _ = window_id;
+        Box::pin(async {
+            Err(CuError::Unsupported(
+                "capture_window not supported by backend".to_string(),
+            ))
+        })
+    }
+
+    /// Optionally captures raw uncompressed pixels for the window identified by `window_id`.
+    fn capture_window_raw<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        let _ = window_id;
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Injects mouse and keyboard input into the target desktop.
@@ -239,6 +258,19 @@ pub trait InputInjector: Send + Sync {
 /// Reads the desktop accessibility tree.
 pub trait A11yReader: Send + Sync {
     fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>>;
+
+    /// Reads the accessibility tree scoped to the window identified by `window_id`.
+    fn read_a11y_for_window<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<A11ySnapshot>> {
+        let _ = window_id;
+        Box::pin(async {
+            Err(CuError::Unsupported(
+                "read_a11y_for_window not supported by backend".to_string(),
+            ))
+        })
+    }
 
     /// Invokes the default accessibility action on `node_id`.
     fn a11y_invoke(&self, _node_id: &str) -> BoxFuture<'_, CuResult<()>> {

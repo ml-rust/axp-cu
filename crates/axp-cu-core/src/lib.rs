@@ -76,6 +76,7 @@ pub use types::{
     A11yNode, A11ySnapshot, ClickButton, CoordSpace, CursorShape, CursorState, DisplayGeometry,
     ExecResult, HeldInput, InputCoordSpace, InputState, MonitorInfo, RawFrame, Rect, Screenshot,
     StaleMode, TypeMode, VisualDiff, WindowInfo, match_window, parse_image_dimensions,
+    parse_window_id_u64, window_id_matches,
 };
 pub use verify::{
     PostActionCheck, PreActionSnapshot, ProbeTarget, VerifyOutcome, capture_pre_action,

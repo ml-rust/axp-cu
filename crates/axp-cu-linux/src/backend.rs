@@ -1706,6 +1706,7 @@ pub fn parse_wmctrl_list(output: &str) -> Vec<WindowInfo> {
             window_id: Some(wid.to_string()),
             app_name: None,
             pid: pid_str.parse::<u32>().ok().filter(|&p| p > 0),
+            process_start_time_ms: None,
         });
     }
     windows
@@ -1788,6 +1789,7 @@ pub fn parse_hyprland_clients_json(raw: &str) -> CuResult<Vec<WindowInfo>> {
             title: title.unwrap_or_default(),
             app_name,
             pid,
+            process_start_time_ms: None,
             bounds,
             coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
             focused,
@@ -1853,6 +1855,7 @@ fn collect_sway_nodes(node: &serde_json::Value, out: &mut Vec<WindowInfo>) {
             title: title.unwrap_or_default(),
             app_name,
             pid,
+            process_start_time_ms: None,
             bounds,
             coord_space: axp_cu_core::InputCoordSpace::PhysicalPixels,
             focused,

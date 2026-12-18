@@ -546,6 +546,7 @@ impl ScreenCapture for OsWorldBackend {
                 window_id: None,
                 app_name: None,
                 pid: None,
+                process_start_time_ms: None,
             }))
         })
     }
@@ -1081,6 +1082,7 @@ impl WindowManager for OsWorldBackend {
                     window_id,
                     app_name: None,
                     pid,
+                    process_start_time_ms: None,
                 });
             }
             Ok(windows)

@@ -945,6 +945,7 @@ mod tests {
                     title: "Test App".to_string(),
                     app_name: Some("test".to_string()),
                     pid: None,
+                    process_start_time_ms: None,
                     bounds: Some(axp_cu_core::Rect {
                         x: 0,
                         y: 0,
@@ -1103,6 +1104,7 @@ mod tests {
                     title: "Counting App".to_string(),
                     app_name: Some("test".to_string()),
                     pid: None,
+                    process_start_time_ms: None,
                     bounds: Some(axp_cu_core::Rect {
                         x: 0,
                         y: 0,

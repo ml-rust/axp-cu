@@ -1527,6 +1527,7 @@ mod tests {
             window_id: None,
             app_name: None,
             pid: None,
+            process_start_time_ms: None,
         };
         let candidates = vec![
             make_ocr_candidate("inside", "Submit", 260.0, 180.0, 60.0, 20.0, 0.9),

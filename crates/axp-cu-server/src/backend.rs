@@ -149,6 +149,27 @@ impl ScreenCapture for CuBackend {
         }
     }
 
+    fn capture_window<'a>(&'a self, window_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        match self {
+            Self::OsWorld(b) => b.capture_window(window_id),
+            Self::Linux(b) => b.capture_window(window_id),
+            Self::MacOs(b) => b.capture_window(window_id),
+            Self::Windows(b) => b.capture_window(window_id),
+        }
+    }
+
+    fn capture_window_raw<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        match self {
+            Self::OsWorld(b) => b.capture_window_raw(window_id),
+            Self::Linux(b) => b.capture_window_raw(window_id),
+            Self::MacOs(b) => b.capture_window_raw(window_id),
+            Self::Windows(b) => b.capture_window_raw(window_id),
+        }
+    }
+
     fn subscribe_physical_input(
         &self,
         tx: tokio::sync::mpsc::Sender<PhysicalInputEvent>,
@@ -341,6 +362,18 @@ impl A11yReader for CuBackend {
             Self::Linux(b) => b.read_a11y(),
             Self::MacOs(b) => b.read_a11y(),
             Self::Windows(b) => b.read_a11y(),
+        }
+    }
+
+    fn read_a11y_for_window<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<A11ySnapshot>> {
+        match self {
+            Self::OsWorld(b) => b.read_a11y_for_window(window_id),
+            Self::Linux(b) => b.read_a11y_for_window(window_id),
+            Self::MacOs(b) => b.read_a11y_for_window(window_id),
+            Self::Windows(b) => b.read_a11y_for_window(window_id),
         }
     }
 

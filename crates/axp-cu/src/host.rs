@@ -105,6 +105,17 @@ impl ScreenCapture for HostBackend {
     ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
         self.inner.capture_monitor_raw(monitor_id)
     }
+
+    fn capture_window<'a>(&'a self, window_id: &'a str) -> BoxFuture<'a, CuResult<Screenshot>> {
+        self.inner.capture_window(window_id)
+    }
+
+    fn capture_window_raw<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<Option<RawFrame>>> {
+        self.inner.capture_window_raw(window_id)
+    }
 }
 
 impl InputInjector for HostBackend {
@@ -210,6 +221,13 @@ impl InputInjector for HostBackend {
 impl A11yReader for HostBackend {
     fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
         self.inner.read_a11y()
+    }
+
+    fn read_a11y_for_window<'a>(
+        &'a self,
+        window_id: &'a str,
+    ) -> BoxFuture<'a, CuResult<A11ySnapshot>> {
+        self.inner.read_a11y_for_window(window_id)
     }
 
     fn a11y_invoke(&self, node_id: &str) -> BoxFuture<'_, CuResult<()>> {

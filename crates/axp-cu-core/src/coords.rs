@@ -86,6 +86,7 @@ mod tests {
             window_id: None,
             app_name: None,
             pid: None,
+            process_start_time_ms: None,
         }
     }
 

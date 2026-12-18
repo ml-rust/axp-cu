@@ -1023,6 +1023,7 @@ impl WindowManager for WindowsBackend {
                             window_id: w.id().ok().map(|id| id.to_string()),
                             app_name: w.app_name().ok(),
                             pid: w.pid().ok(),
+                            process_start_time_ms: None,
                         });
                     }
                     Ok::<_, CuError>(out)
