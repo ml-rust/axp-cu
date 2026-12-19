@@ -785,15 +785,12 @@ pub async fn read_clipboard() -> CuResult<Option<String>> {
     #[cfg(target_os = "windows")]
     {
         let script = build_read_clipboard_ps();
-        let utf16: Vec<u8> = script
-            .encode_utf16()
-            .flat_map(|unit| unit.to_le_bytes())
-            .collect();
-        let encoded = STANDARD.encode(&utf16);
+        let encoded = crate::shell::encode_utf16le_base64(&script);
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(INPUT_TIMEOUT_SECS),
-            tokio::process::Command::new("powershell")
+            crate::shell::powershell_command()
                 .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+                .kill_on_drop(true)
                 .output(),
         )
         .await

@@ -1,7 +1,15 @@
 use axp_cu_core::{CuError, CuResult, ExecResult};
+use base64::Engine as _;
 
 /// PowerShell executable name on Windows.
 pub const POWERSHELL_BIN: &str = "powershell";
+
+/// Encodes a PowerShell script as UTF-16LE base64 for `-EncodedCommand`.
+#[must_use]
+pub(crate) fn encode_utf16le_base64(script: &str) -> String {
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(&bytes)
+}
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) const WINDOWS_ONLY_ERROR: &str = "axp-cu-windows requires Windows";
@@ -9,18 +17,30 @@ pub(crate) const WINDOWS_ONLY_ERROR: &str = "axp-cu-windows requires Windows";
 #[cfg(target_os = "windows")]
 const DEFAULT_POWERSHELL_TIMEOUT_SECS: u64 = 30;
 
+/// Win32 process creation flag that suppresses spawning a console window.
+#[cfg(target_os = "windows")]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Returns the standard non-interactive PowerShell invocation arguments.
 #[must_use]
 pub fn powershell_args(command: &str) -> [&str; 4] {
     ["-NoProfile", "-NonInteractive", "-Command", command]
 }
 
+/// Builds a PowerShell `Command` configured with `CREATE_NO_WINDOW` so spawning
+/// never flashes a console window.
+#[cfg(target_os = "windows")]
+pub(crate) fn powershell_command() -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(POWERSHELL_BIN);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) async fn run_powershell(script: &str, timeout_secs: u64) -> CuResult<ExecResult> {
     use std::time::Duration;
-    use tokio::process::Command;
 
-    let fut = Command::new(POWERSHELL_BIN)
+    let fut = powershell_command()
         .args(powershell_args(script))
         .kill_on_drop(true)
         .output();

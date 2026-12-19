@@ -59,11 +59,28 @@ pub fn validate_open_target(target: &str) -> CuResult<&str> {
     Ok(trimmed)
 }
 
+fn is_ps_single_quote(ch: char) -> bool {
+    matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+}
+
+fn escape_ps_single_quoted(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if is_ps_single_quote(ch) {
+            out.push(ch);
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Builds the Windows `powershell.exe` invocation for opening `target` via
 /// `Start-Process -FilePath '<ps_single_quoted>'` encoded as UTF-16LE base64.
 #[must_use]
 pub fn build_windows_open_command(target: &str) -> (String, Vec<String>) {
-    let escaped = target.replace('\'', "''");
+    let escaped = escape_ps_single_quoted(target);
     let script = format!("Start-Process -FilePath '{escaped}'");
     let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16le);
@@ -93,6 +110,12 @@ pub fn open_target(target: &str) -> CuResult<()> {
         let (program, args) = build_windows_open_command(validated);
         let mut c = Command::new(program);
         c.args(args);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+        }
         c
     } else {
         let mut c = Command::new("xdg-open");
@@ -100,11 +123,25 @@ pub fn open_target(target: &str) -> CuResult<()> {
         c
     };
 
-    cmd.stdin(Stdio::null())
+    let mut child = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|err| CuError::Backend(format!("failed to spawn open_target: {err}")))?;
+
+    #[cfg(unix)]
+    {
+        let _ = std::thread::Builder::new()
+            .name("axp-open-reaper".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = &mut child;
+    }
 
     Ok(())
 }
@@ -175,6 +212,10 @@ mod tests {
             (
                 r"C:\Users\o'connor\a&b|c^d\%TEMP%\file.txt",
                 r"Start-Process -FilePath 'C:\Users\o''connor\a&b|c^d\%TEMP%\file.txt'",
+            ),
+            (
+                "C:\\Users\\o\u{2019}connor\\doc\u{2018}.txt",
+                "Start-Process -FilePath 'C:\\Users\\o\u{2019}\u{2019}connor\\doc\u{2018}\u{2018}.txt'",
             ),
         ];
 

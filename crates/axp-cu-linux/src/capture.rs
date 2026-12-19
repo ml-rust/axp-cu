@@ -10,7 +10,7 @@ use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use tokio::process::Command;
 
-const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Active Linux display server session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

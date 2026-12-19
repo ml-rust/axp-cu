@@ -984,12 +984,16 @@ impl ScreenCapture for LinuxBackend {
             })?;
             let (x, y, w, h) = clamp_non_negative_rect(bounds)?;
             let geometry = format!("{x},{y} {w}x{h}");
-            let output = tokio::process::Command::new("grim")
-                .args(["-g", &geometry, "-t", "png", "-"])
-                .kill_on_drop(true)
-                .output()
-                .await
-                .map_err(|e| CuError::Unsupported(format!("grim unavailable: {e}")))?;
+            let output = tokio::time::timeout(
+                crate::capture::CAPTURE_TIMEOUT,
+                tokio::process::Command::new("grim")
+                    .args(["-g", &geometry, "-t", "png", "-"])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .map_err(|_| CuError::Backend(format!("grim timed out for window {window_id}")))?
+            .map_err(|e| CuError::Unsupported(format!("grim unavailable: {e}")))?;
             if !output.status.success() {
                 return Err(CuError::Backend(format!(
                     "grim failed for window {window_id}: {}",
@@ -2111,7 +2115,10 @@ impl WindowManager for LinuxBackend {
 
                 if let Ok(Ok(out)) = tokio::time::timeout(
                     Duration::from_secs(2),
-                    tokio::process::Command::new("wmctrl").arg("-lGp").output(),
+                    tokio::process::Command::new("wmctrl")
+                        .arg("-lGp")
+                        .kill_on_drop(true)
+                        .output(),
                 )
                 .await
                     && out.status.success()

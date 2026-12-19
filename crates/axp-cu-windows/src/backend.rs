@@ -527,7 +527,7 @@ impl ScreenCapture for WindowsBackend {
                     tokio::task::spawn_blocking(|| xcap::Monitor::all().map(|ms| ms.len()));
                 let a11y_fut = shell::run_powershell(
                     "Add-Type -AssemblyName UIAutomationClient; [void][System.Windows.Automation.AutomationElement]::RootElement",
-                    2,
+                    5,
                 );
                 let inp_fut = tokio::task::spawn_blocking(move || {
                     crate::native::with_enigo(&enigo_slot, |_| Ok(()))
@@ -1017,39 +1017,12 @@ impl Clipboard for WindowsBackend {
     }
 }
 
-fn encode_utf16le_base64(s: &str) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut bytes = Vec::with_capacity(s.len() * 2);
-    for unit in s.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as usize;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
-        out.push(TABLE[b0 >> 2] as char);
-        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[b2 & 0x3f] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 /// Builds a UTF-16LE base64-encoded PowerShell `-EncodedCommand` payload to focus `pid`.
 #[must_use]
 pub fn build_windows_focus_ps(pid: u32) -> String {
     let script =
         format!("if (-not (New-Object -ComObject WScript.Shell).AppActivate({pid})) {{ exit 1 }}");
-    encode_utf16le_base64(&script)
+    crate::shell::encode_utf16le_base64(&script)
 }
 
 impl WindowManager for WindowsBackend {
@@ -1143,8 +1116,8 @@ impl WindowManager for WindowsBackend {
                 let encoded = build_windows_focus_ps(pid);
 
                 let out = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    tokio::process::Command::new("powershell")
+                    Duration::from_secs(5),
+                    crate::shell::powershell_command()
                         .args([
                             "-NoProfile",
                             "-NonInteractive",
