@@ -6,6 +6,14 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-19
+
+### Fixed
+- **Silent Windows background commands.** Focusing windows, reading the clipboard, running shell commands, and opening files or links on Windows no longer flash an empty console window.
+- **Safer file and link launching.** Paths and URLs containing curly quotes are now escaped safely on Windows, and background launcher processes on Linux and macOS are cleaned up cleanly when they finish.
+- **Linux window capture and listing timeouts.** Wayland window captures and X11 window listing now enforce timeouts and terminate stalled helper processes instead of hanging.
+- **More reliable Windows startup timeouts.** Window focus and accessibility permission checks on Windows now allow more time for cold startup under system load.
+
 ## [0.17.0] - 2026-12-18
 
 ### Added
