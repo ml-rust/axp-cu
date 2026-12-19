@@ -136,7 +136,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             ext: ""
             archive: tar.gz
-          - os: blacksmith-6vcpu-macos-latest
+          - os: macos-latest
             target: aarch64-apple-darwin
             ext: ""
             archive: tar.gz
@@ -156,7 +156,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.os }}-${{ matrix.target }}
 
       - name: Set version from tag
         shell: bash

@@ -26,8 +26,6 @@ jobs:
     name: CI Gate
     needs: validate-version
     uses: ./.github/workflows/ci.yml
-    with:
-      macos_runner: blacksmith-6vcpu-macos-latest
 
   summary:
     name: Release instructions
