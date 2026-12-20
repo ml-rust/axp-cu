@@ -289,11 +289,19 @@ mod tests {
             tensors.push((name.to_string(), gguf_dims, GGML_F32, bytes));
         };
 
-        push_f32("encoder.conv1.weight", &[h, mel_bins, 3], &det_f32(h * mel_bins * 3, 1));
+        push_f32(
+            "encoder.conv1.weight",
+            &[h, mel_bins, 3],
+            &det_f32(h * mel_bins * 3, 1),
+        );
         push_f32("encoder.conv1.bias", &[h], &det_f32(h, 2));
         push_f32("encoder.conv2.weight", &[h, h, 3], &det_f32(h * h * 3, 3));
         push_f32("encoder.conv2.bias", &[h], &det_f32(h, 4));
-        push_f32("encoder.positional_embedding", &[max_src, h], &det_f32(max_src * h, 5));
+        push_f32(
+            "encoder.positional_embedding",
+            &[max_src, h],
+            &det_f32(max_src * h, 5),
+        );
 
         for (i, name) in ["attn.query", "attn.key", "attn.value", "attn.out"]
             .iter()
@@ -314,17 +322,33 @@ mod tests {
         }
         push_f32("encoder.blocks.0.attn_ln.weight", &[h], &vec![1.0; h]);
         push_f32("encoder.blocks.0.attn_ln.bias", &[h], &vec![0.0; h]);
-        push_f32("encoder.blocks.0.mlp.0.weight", &[4 * h, h], &det_f32(4 * h * h, 30));
+        push_f32(
+            "encoder.blocks.0.mlp.0.weight",
+            &[4 * h, h],
+            &det_f32(4 * h * h, 30),
+        );
         push_f32("encoder.blocks.0.mlp.0.bias", &[4 * h], &det_f32(4 * h, 31));
-        push_f32("encoder.blocks.0.mlp.2.weight", &[h, 4 * h], &det_f32(h * 4 * h, 32));
+        push_f32(
+            "encoder.blocks.0.mlp.2.weight",
+            &[h, 4 * h],
+            &det_f32(h * 4 * h, 32),
+        );
         push_f32("encoder.blocks.0.mlp.2.bias", &[h], &det_f32(h, 33));
         push_f32("encoder.blocks.0.mlp_ln.weight", &[h], &vec![1.0; h]);
         push_f32("encoder.blocks.0.mlp_ln.bias", &[h], &vec![0.0; h]);
         push_f32("encoder.ln_post.weight", &[h], &vec![1.0; h]);
         push_f32("encoder.ln_post.bias", &[h], &vec![0.0; h]);
 
-        push_f32("decoder.token_embedding.weight", &[vocab, h], &det_f32(vocab * h, 40));
-        push_f32("decoder.positional_embedding", &[max_tgt, h], &det_f32(max_tgt * h, 41));
+        push_f32(
+            "decoder.token_embedding.weight",
+            &[vocab, h],
+            &det_f32(vocab * h, 40),
+        );
+        push_f32(
+            "decoder.positional_embedding",
+            &[max_tgt, h],
+            &det_f32(max_tgt * h, 41),
+        );
 
         for (prefix, base_seed) in [("attn", 50u32), ("cross_attn", 70u32)] {
             for (i, name) in ["query", "key", "value", "out"].iter().enumerate() {
@@ -346,9 +370,17 @@ mod tests {
         push_f32("decoder.blocks.0.attn_ln.bias", &[h], &vec![0.0; h]);
         push_f32("decoder.blocks.0.cross_attn_ln.weight", &[h], &vec![1.0; h]);
         push_f32("decoder.blocks.0.cross_attn_ln.bias", &[h], &vec![0.0; h]);
-        push_f32("decoder.blocks.0.mlp.0.weight", &[4 * h, h], &det_f32(4 * h * h, 90));
+        push_f32(
+            "decoder.blocks.0.mlp.0.weight",
+            &[4 * h, h],
+            &det_f32(4 * h * h, 90),
+        );
         push_f32("decoder.blocks.0.mlp.0.bias", &[4 * h], &det_f32(4 * h, 91));
-        push_f32("decoder.blocks.0.mlp.2.weight", &[h, 4 * h], &det_f32(h * 4 * h, 92));
+        push_f32(
+            "decoder.blocks.0.mlp.2.weight",
+            &[h, 4 * h],
+            &det_f32(h * 4 * h, 92),
+        );
         push_f32("decoder.blocks.0.mlp.2.bias", &[h], &det_f32(h, 93));
         push_f32("decoder.blocks.0.mlp_ln.weight", &[h], &vec![1.0; h]);
         push_f32("decoder.blocks.0.mlp_ln.bias", &[h], &vec![0.0; h]);
@@ -361,17 +393,61 @@ mod tests {
                 write_gguf_str(&mut b, "whisper");
                 b
             }),
-            ("whisper.encoder.n_mels", GGUF_UINT32, (mel_bins as u32).to_le_bytes().to_vec()),
-            ("whisper.encoder.n_audio_ctx", GGUF_UINT32, (max_src as u32).to_le_bytes().to_vec()),
-            ("whisper.encoder.n_audio_state", GGUF_UINT32, (h as u32).to_le_bytes().to_vec()),
-            ("whisper.attention.head_count", GGUF_UINT32, num_heads.to_le_bytes().to_vec()),
-            ("whisper.encoder.attention.head_count", GGUF_UINT32, num_heads.to_le_bytes().to_vec()),
-            ("whisper.encoder.n_audio_layer", GGUF_UINT32, 1u32.to_le_bytes().to_vec()),
-            ("whisper.decoder.n_text_ctx", GGUF_UINT32, (max_tgt as u32).to_le_bytes().to_vec()),
-            ("whisper.decoder.n_text_state", GGUF_UINT32, (h as u32).to_le_bytes().to_vec()),
-            ("whisper.decoder.attention.head_count", GGUF_UINT32, num_heads.to_le_bytes().to_vec()),
-            ("whisper.decoder.n_text_layer", GGUF_UINT32, 1u32.to_le_bytes().to_vec()),
-            ("whisper.vocab_size", GGUF_UINT32, (vocab as u32).to_le_bytes().to_vec()),
+            (
+                "whisper.encoder.n_mels",
+                GGUF_UINT32,
+                (mel_bins as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "whisper.encoder.n_audio_ctx",
+                GGUF_UINT32,
+                (max_src as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "whisper.encoder.n_audio_state",
+                GGUF_UINT32,
+                (h as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "whisper.attention.head_count",
+                GGUF_UINT32,
+                num_heads.to_le_bytes().to_vec(),
+            ),
+            (
+                "whisper.encoder.attention.head_count",
+                GGUF_UINT32,
+                num_heads.to_le_bytes().to_vec(),
+            ),
+            (
+                "whisper.encoder.n_audio_layer",
+                GGUF_UINT32,
+                1u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "whisper.decoder.n_text_ctx",
+                GGUF_UINT32,
+                (max_tgt as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "whisper.decoder.n_text_state",
+                GGUF_UINT32,
+                (h as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "whisper.decoder.attention.head_count",
+                GGUF_UINT32,
+                num_heads.to_le_bytes().to_vec(),
+            ),
+            (
+                "whisper.decoder.n_text_layer",
+                GGUF_UINT32,
+                1u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "whisper.vocab_size",
+                GGUF_UINT32,
+                (vocab as u32).to_le_bytes().to_vec(),
+            ),
         ];
 
         let mut buf = Vec::new();
@@ -423,7 +499,9 @@ mod tests {
         let client = CpuRuntime::default_client(&device);
         let bundle = WhisperBundle::<CpuRuntime>::from_gguf(&gguf, &device)
             .expect("load synthetic multilingual whisper gguf");
-        let samples: Vec<f32> = (0..1600).map(|i| ((i as f32) * 0.05).sin() * 0.25).collect();
+        let samples: Vec<f32> = (0..1600)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.25)
+            .collect();
 
         // 1. Upstream boostr detect_language_logits returns exact candidate count and matches
         //    detect_language argmax.
@@ -442,7 +520,12 @@ mod tests {
 
         let logits = bundle
             .model
-            .detect_language_logits(&client, &encoded, bundle.variant.sot_token_id(), &candidates)
+            .detect_language_logits(
+                &client,
+                &encoded,
+                bundle.variant.sot_token_id(),
+                &candidates,
+            )
             .expect("boostr detect_language_logits");
         assert_eq!(logits.len(), 2);
         assert_eq!(logits[0].0, en_id);
@@ -450,9 +533,18 @@ mod tests {
 
         let boostr_pick = bundle
             .model
-            .detect_language(&client, &encoded, bundle.variant.sot_token_id(), &candidates)
+            .detect_language(
+                &client,
+                &encoded,
+                bundle.variant.sot_token_id(),
+                &candidates,
+            )
             .expect("boostr detect_language");
-        let argmax_pick = if logits[1].1 > logits[0].1 { ms_id } else { en_id };
+        let argmax_pick = if logits[1].1 > logits[0].1 {
+            ms_id
+        } else {
+            en_id
+        };
         assert_eq!(argmax_pick, boostr_pick);
 
         // 2. Single (or duplicate-single) allowed language pins directly without detection.
@@ -560,7 +652,10 @@ mod tests {
             },
         )
         .expect_err("sample_rate == 0 must fail");
-        assert!(matches!(zero_sr, CuError::InvalidInput(_)), "got {zero_sr:?}");
+        assert!(
+            matches!(zero_sr, CuError::InvalidInput(_)),
+            "got {zero_sr:?}"
+        );
 
         let too_long = transcribe_bundle(
             &bundle,
@@ -574,7 +669,10 @@ mod tests {
             },
         )
         .expect_err(">30s audio must fail");
-        assert!(matches!(too_long, CuError::InvalidInput(_)), "got {too_long:?}");
+        assert!(
+            matches!(too_long, CuError::InvalidInput(_)),
+            "got {too_long:?}"
+        );
 
         // 7. Public `transcribe_pcm_f32_with_options` and `transcribe_pcm_f32` preserve parity.
         let via_options = transcribe_pcm_f32_with_options(

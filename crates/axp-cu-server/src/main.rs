@@ -202,30 +202,34 @@ fn build_server_policy(
     // unknown tool typos when `default_caps` is populated, so a misspelled
     // `--approve` or `--max-capability` fails loudly at startup instead of
     // silently gating nothing.
-    let validate_operator_tool_grants =
-        |flag: &str, raw_caps: &[String]| -> Result<Vec<axp_proto::Capability>, Box<dyn std::error::Error>> {
-            let mut wire = Vec::with_capacity(raw_caps.len());
-            for raw in raw_caps {
-                let cap = axp_core::RuntimeCapability::parse_str_strict(raw)
-                    .map_err(|e| format!("invalid {flag} `{raw}`: {e}"))?;
-                if let axp_core::RuntimeCapability::Tool(name) = cap {
-                    if name.contains('*') {
-                        return Err(format!(
+    let validate_operator_tool_grants = |flag: &str,
+                                         raw_caps: &[String]|
+     -> Result<
+        Vec<axp_proto::Capability>,
+        Box<dyn std::error::Error>,
+    > {
+        let mut wire = Vec::with_capacity(raw_caps.len());
+        for raw in raw_caps {
+            let cap = axp_core::RuntimeCapability::parse_str_strict(raw)
+                .map_err(|e| format!("invalid {flag} `{raw}`: {e}"))?;
+            if let axp_core::RuntimeCapability::Tool(name) = cap {
+                if name.contains('*') {
+                    return Err(format!(
                             "invalid {flag} `{raw}`: wildcard tool patterns are not supported; list explicit `tool:<name>` grants"
                         )
                         .into());
-                    }
-                    if !default_caps.is_empty() && !default_caps.iter().any(|c| c.0 == *raw) {
-                        return Err(format!(
-                            "unknown tool capability `{raw}` in {flag}: not registered by this server"
-                        )
-                        .into());
-                    }
                 }
-                wire.push(axp_proto::Capability(raw.clone()));
+                if !default_caps.is_empty() && !default_caps.iter().any(|c| c.0 == *raw) {
+                    return Err(format!(
+                        "unknown tool capability `{raw}` in {flag}: not registered by this server"
+                    )
+                    .into());
+                }
             }
-            Ok(wire)
-        };
+            wire.push(axp_proto::Capability(raw.clone()));
+        }
+        Ok(wire)
+    };
 
     let max_wire = if args.max_capabilities.is_empty() {
         None
@@ -713,9 +717,8 @@ mod tests {
             .expect("parse wildcard approve");
         assert!(build_server_policy(&wild_approve, "test", &default_caps, None).is_err());
 
-        let typo_approve =
-            Args::try_parse_from(["axp-cu-server", "--approve", "tool:shell_exc"])
-                .expect("parse typo approve");
+        let typo_approve = Args::try_parse_from(["axp-cu-server", "--approve", "tool:shell_exc"])
+            .expect("parse typo approve");
         assert!(build_server_policy(&typo_approve, "test", &default_caps, None).is_err());
 
         let typo_max =
@@ -930,7 +933,9 @@ mod tests {
             &mcp_list,
         )
         .await;
-        let tools = tools_resp["result"]["tools"].as_array().expect("tools array");
+        let tools = tools_resp["result"]["tools"]
+            .as_array()
+            .expect("tools array");
         let capture = tools
             .iter()
             .find(|t| t["name"] == "screen_capture")

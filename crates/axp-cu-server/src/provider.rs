@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axp_core::{Error as AxpError, InProcessOutput, InProcessProvider};
-use axp_proto::CapabilityAnnotations;
 use axp_cu_core::{
     A11yReader, ClickButton, CoordSpace, CuError, CursorState, DEFAULT_POSTCONDITION_POLL_MS,
     DEFAULT_POSTCONDITION_TIMEOUT_MS, DisplayGeometry, ExecResult, InputInjector,
@@ -12,6 +11,7 @@ use axp_cu_core::{
     PluginRegistry, PostconditionSpec, Rect, ScreenCapture, ShellExecutor, StaleMode, TypeMode,
     VisualDiff, WindowInfo,
 };
+use axp_proto::CapabilityAnnotations;
 use base64::Engine as _;
 use serde::Serialize;
 use serde_json::{Value, json};

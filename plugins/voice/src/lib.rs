@@ -33,11 +33,6 @@ mod whisper;
 #[cfg(feature = "vad")]
 pub use plugin::{StreamingVadGate, VadGateEvent};
 pub use plugin::{VoicePlugin, clear_model_caches};
-#[cfg(feature = "whisper")]
-pub use whisper::{
-    TranscribePcmOptions, TranscribePcmOutput, transcribe_pcm_f32, transcribe_pcm_f32_async,
-    transcribe_pcm_f32_with_options, transcribe_pcm_f32_with_options_async,
-};
 pub use preprocess::{PreprocessMode, PreprocessedAudio, preprocess_turn_audio};
 #[cfg(feature = "smart-turn")]
 pub use smart_turn::{
@@ -51,4 +46,9 @@ pub use tts::{
 };
 pub use voxr::enhance::{
     EnhanceReport, HighpassFilter, StreamingDenoiser, StreamingDenoiserOptions,
+};
+#[cfg(feature = "whisper")]
+pub use whisper::{
+    TranscribePcmOptions, TranscribePcmOutput, transcribe_pcm_f32, transcribe_pcm_f32_async,
+    transcribe_pcm_f32_with_options, transcribe_pcm_f32_with_options_async,
 };

@@ -6,6 +6,19 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-20
+
+### Added
+- **Constrained Whisper language detection & primary-language bias.** Multilingual speech transcription can now be restricted to a ranked list of allowed languages (for example, `["en", "ms"]`) with an optional primary-language bias so accented speech is not mis-detected as another language. Both `voice_transcribe` and the new `transcribe_pcm_f32_with_options` API also return the detected language alongside the transcript.
+- **Session capability limits and approval gates.** Added `--max-capability` to cap which tools any session (including automatic MCP sessions) can request, and `--approve` to pause sensitive actions until explicitly approved via `job.respond`. Unsupported wildcards and unknown tool names fail fast at startup.
+- **Read-only and destructive tool hints.** Every built-in desktop tool and plugin capability now publishes safety annotations (`read_only`, `idempotent`, `destructive`), surfacing accurate `readOnlyHint` and `destructiveHint` metadata over `/mcp` and `axp.describe`.
+
+### Changed
+- **Updated AXP and voice runtimes.** Upgraded to AXP `1.0.0-beta.4` (`axp-core` / `axp-transport` `0.11.0-beta.4`) and `voxr 0.13` / `boostr 0.15`, delegating constrained Whisper language detection directly to `voxr`.
+
+### Fixed
+- **Accurate safety classification for `browser_wait`.** Because `browser_wait` can evaluate arbitrary JavaScript expressions, it is no longer classified as read-only.
+
 ## [0.17.1] - 2026-12-19
 
 ### Fixed
