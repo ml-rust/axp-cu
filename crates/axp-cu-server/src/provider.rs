@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axp_core::{Error as AxpError, InProcessOutput, InProcessProvider};
+use axp_proto::CapabilityAnnotations;
 use axp_cu_core::{
     A11yReader, ClickButton, CoordSpace, CuError, CursorState, DEFAULT_POSTCONDITION_POLL_MS,
     DEFAULT_POSTCONDITION_TIMEOUT_MS, DisplayGeometry, ExecResult, InputInjector,
@@ -886,6 +887,26 @@ where
 
 /// Builds the app-agnostic AXP computer-use provider with optional Layer-3
 /// plugins, [`MediaCache`] and [`A11yCache`] integration, and `dry_run` mode.
+fn annotations_read_only() -> CapabilityAnnotations {
+    CapabilityAnnotations::new()
+        .with_read_only(true)
+        .with_idempotent(true)
+}
+
+fn annotations_destructive() -> CapabilityAnnotations {
+    CapabilityAnnotations::new().with_destructive(true)
+}
+
+fn annotations_destructive_idempotent() -> CapabilityAnnotations {
+    CapabilityAnnotations::new()
+        .with_destructive(true)
+        .with_idempotent(true)
+}
+
+fn annotations_idempotent_motion() -> CapabilityAnnotations {
+    CapabilityAnnotations::new().with_idempotent(true)
+}
+
 pub fn build_cu_provider_with_options<B>(
     backend: Arc<B>,
     plugins: &PluginRegistry,
@@ -902,7 +923,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_click",
             "Click at screen coordinates (x, y) on the desktop",
             "ui_click(x: number, y: number, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, double?: boolean, frame_seq?: integer, stale_mode?: string, hover_ms?: integer, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer, echo_crop?: boolean, diff_crop?: boolean) -> object",
@@ -927,6 +948,8 @@ where
                 },
                 "required": ["x", "y"]
             }),
+            None,
+            Some(annotations_destructive()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -1008,7 +1031,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_type",
             "Type text into the currently focused element",
             "ui_type(text: string, press_enter?: boolean, mode?: string, restore_clipboard?: boolean, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer) -> object",
@@ -1025,6 +1048,8 @@ where
                 },
                 "required": ["text"]
             }),
+            None,
+            Some(annotations_destructive()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -1087,7 +1112,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_hotkey",
             "Press a keyboard shortcut combination",
             "ui_hotkey(keys: string[], verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer) -> object",
@@ -1105,6 +1130,8 @@ where
                 },
                 "required": ["keys"]
             }),
+            None,
+            Some(annotations_destructive()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -1155,7 +1182,7 @@ where
     {
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_mouse_move",
             "Move the mouse cursor to absolute screen coordinates (x, y)",
             "ui_mouse_move(x: number, y: number, coord_space?: string, image_width?: integer, image_height?: integer, frame_seq?: integer, stale_mode?: string) -> object",
@@ -1172,6 +1199,8 @@ where
                 },
                 "required": ["x", "y"]
             }),
+            None,
+            Some(annotations_idempotent_motion()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -1214,7 +1243,7 @@ where
 
     {
         let b = Arc::clone(&backend);
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_mouse_move_rel",
             "Move the mouse cursor by relative offsets (dx, dy)",
             "ui_mouse_move_rel(dx: integer, dy: integer) -> object",
@@ -1226,6 +1255,8 @@ where
                 },
                 "required": ["dx", "dy"]
             }),
+            None,
+            Some(CapabilityAnnotations::new()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let is_dry_run = dry_run || ctx.dry_run;
@@ -1246,7 +1277,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_mouse_down",
             "Press and hold a mouse button at screen coordinates (x, y)",
             "ui_mouse_down(x: number, y: number, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, frame_seq?: integer, stale_mode?: string) -> object",
@@ -1264,6 +1295,8 @@ where
                 },
                 "required": ["x", "y"]
             }),
+            None,
+            Some(annotations_destructive()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -1312,7 +1345,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_mouse_up",
             "Release a held mouse button at screen coordinates (x, y)",
             "ui_mouse_up(x: number, y: number, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, frame_seq?: integer, stale_mode?: string) -> object",
@@ -1330,6 +1363,8 @@ where
                 },
                 "required": ["x", "y"]
             }),
+            None,
+            Some(annotations_destructive()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -1378,7 +1413,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_mouse_drag",
             "Drag the mouse from (from_x, from_y) to (to_x, to_y)",
             "ui_mouse_drag(from_x: number, from_y: number, to_x: number, to_y: number, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, duration_ms?: integer, steps?: integer, frame_seq?: integer, stale_mode?: string, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer, echo_crop?: boolean, diff_crop?: boolean) -> object",
@@ -1405,6 +1440,8 @@ where
                 },
                 "required": ["from_x", "from_y", "to_x", "to_y"]
             }),
+            None,
+            Some(annotations_destructive()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -1510,7 +1547,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_drag_path",
             "Drag the mouse along 2..=256 waypoints with button held",
             "ui_drag_path(points: array, coord_space?: string, image_width?: integer, image_height?: integer, button?: string, duration_ms?: integer, frame_seq?: integer, stale_mode?: string, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer, diff_crop?: boolean) -> object",
@@ -1544,6 +1581,8 @@ where
                 },
                 "required": ["points"]
             }),
+            None,
+            Some(annotations_destructive()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -1734,7 +1773,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_key_press",
             "Press and release a single key with optional hold duration",
             "ui_key_press(key: string, hold_ms?: integer, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer) -> object",
@@ -1749,6 +1788,8 @@ where
                 },
                 "required": ["key"]
             }),
+            None,
+            Some(annotations_destructive()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -1804,7 +1845,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_key_down",
             "Press and hold a keyboard key without releasing it",
             "ui_key_down(key: string) -> object",
@@ -1815,6 +1856,8 @@ where
                 },
                 "required": ["key"]
             }),
+            None,
+            Some(annotations_destructive()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -1837,7 +1880,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_key_up",
             "Release a previously held keyboard key",
             "ui_key_up(key: string) -> object",
@@ -1848,6 +1891,8 @@ where
                 },
                 "required": ["key"]
             }),
+            None,
+            Some(annotations_destructive()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -1870,7 +1915,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_release_all",
             "Release all currently held mouse buttons and keyboard keys",
             "ui_release_all() -> object",
@@ -1878,6 +1923,8 @@ where
                 "type": "object",
                 "properties": {}
             }),
+            None,
+            Some(annotations_idempotent_motion()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -1898,7 +1945,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_scroll",
             "Scroll at screen coordinates (x, y)",
             "ui_scroll(x: number, y: number, clicks: integer, coord_space?: string, image_width?: integer, image_height?: integer, frame_seq?: integer, stale_mode?: string, verify_visual?: boolean, settle_ms?: integer, max_wait_ms?: integer, echo_crop?: boolean, diff_crop?: boolean) -> object",
@@ -1921,6 +1968,8 @@ where
                 },
                 "required": ["x", "y", "clicks"]
             }),
+            None,
+            Some(CapabilityAnnotations::new()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -1992,7 +2041,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_a11y_invoke",
             "Invoke a background UI element by accessibility node ID without stealing focus",
             "ui_a11y_invoke(node_id: string) -> object",
@@ -2003,6 +2052,8 @@ where
                 },
                 "required": ["node_id"]
             }),
+            None,
+            Some(annotations_destructive()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -2028,7 +2079,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "ui_a11y_set_value",
             "Set text value on a background UI element by accessibility node ID without stealing focus",
             "ui_a11y_set_value(node_id: string, text: string) -> object",
@@ -2040,6 +2091,8 @@ where
                 },
                 "required": ["node_id", "text"]
             }),
+            None,
+            Some(annotations_destructive_idempotent()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -2066,7 +2119,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "shell_exec",
             "Execute a bash shell command directly inside the Ubuntu guest VM",
             "shell_exec(command: string) -> object",
@@ -2077,6 +2130,8 @@ where
                 },
                 "required": ["command"]
             }),
+            None,
+            Some(annotations_destructive()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -2097,7 +2152,7 @@ where
 
     {
         let b = Arc::clone(&backend);
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "screen_capture",
             "Capture a PNG screenshot of the Ubuntu desktop",
             "screen_capture() -> { mime_type: string, base64: string }",
@@ -2105,6 +2160,8 @@ where
                 "type": "object",
                 "properties": {}
             }),
+            None,
+            Some(annotations_read_only()),
             move |_args, _ctx| {
                 let b = Arc::clone(&b);
                 Box::pin(async move {
@@ -2121,7 +2178,7 @@ where
 
     {
         let b = Arc::clone(&backend);
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "screen_monitors",
             "Lists connected monitors with IDs, names, primary flag, and physical/logical DisplayGeometry.",
             "screen_monitors() -> { monitors: MonitorInfo[] }",
@@ -2129,6 +2186,8 @@ where
                 "type": "object",
                 "properties": {}
             }),
+            None,
+            Some(annotations_read_only()),
             move |_args, _ctx| {
                 let b = Arc::clone(&b);
                 Box::pin(async move {
@@ -2142,7 +2201,7 @@ where
     {
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "screen_observe",
             "Capture current screen image, sequence number, display geometry, cursor state, and active window",
             "screen_observe(q?: integer, max_w?: integer, include_image?: boolean) -> object",
@@ -2154,6 +2213,8 @@ where
                     "include_image": { "type": "boolean" }
                 }
             }),
+            None,
+            Some(annotations_read_only()),
             move |args, _ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -2207,7 +2268,7 @@ where
     {
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "screen_crop",
             "Capture lossless high-resolution crop of a screen region with optional coordinate ruler grid",
             "screen_crop(x: number, y: number, w: number, h: number, coord_space?: string, image_width?: integer, image_height?: integer, frame_seq?: integer, allow_recapture?: boolean, grid?: boolean, format?: string, q?: integer) -> object",
@@ -2229,6 +2290,8 @@ where
                 },
                 "required": ["x", "y", "w", "h"]
             }),
+            None,
+            Some(annotations_read_only()),
             move |args, _ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -2316,7 +2379,7 @@ where
 
     {
         let b = Arc::clone(&backend);
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "resource_inspect_state",
             "Inspect file existence, size, mtime, lock files, open process handles, and recommended coherence sync strategy",
             "resource_inspect_state(path: string) -> object",
@@ -2327,6 +2390,8 @@ where
                 },
                 "required": ["path"]
             }),
+            None,
+            Some(annotations_read_only()),
             move |args, _ctx| {
                 let b = Arc::clone(&b);
                 Box::pin(async move {
@@ -2344,7 +2409,7 @@ where
         let b = Arc::clone(&backend);
         let mc = media_cache.clone();
         let ac = a11y_cache.clone();
-        builder = builder.capability(
+        builder = builder.capability_with_meta(
             "resource_coherent_exec",
             "Mutate resource coherently: close owner, run command, reopen, and optionally verify postconditions",
             "resource_coherent_exec(path?: string, command: string, reopen?: boolean, verify_command?: string, readiness_command?: string, verify_timeout_ms?: integer, verify_poll_interval_ms?: integer) -> object",
@@ -2369,6 +2434,8 @@ where
                 },
                 "required": ["command"]
             }),
+            None,
+            Some(annotations_destructive()),
             move |args, ctx| {
                 let b = Arc::clone(&b);
                 let mc = mc.clone();
@@ -2442,11 +2509,18 @@ where
             let ac = a11y_cache.clone();
             let cap_name = cap.name.clone();
             let signature = format!("{}(...) -> object", cap.name);
-            builder = builder.capability(
+            let annotations = if plugin.is_read_only(&cap.name) {
+                annotations_read_only()
+            } else {
+                annotations_destructive()
+            };
+            builder = builder.capability_with_meta(
                 &cap.name,
                 &cap.description,
                 &signature,
                 cap.input_schema,
+                None,
+                Some(annotations),
                 move |args, ctx| {
                     let b = Arc::clone(&b);
                     let p = Arc::clone(&p);
@@ -4028,5 +4102,93 @@ mod tests {
         );
         assert!(!media_cache.is_frame_fresh(&f2));
         assert!(a11y_cache.try_get_fresh().is_none());
+    }
+
+    #[test]
+    fn every_builtin_and_plugin_capability_has_accurate_annotations() {
+        struct MixedPlugin;
+
+        #[async_trait]
+        impl CuPlugin for MixedPlugin {
+            fn metadata(&self) -> PluginMetadata {
+                PluginMetadata {
+                    name: "mixed".to_string(),
+                    version: "0.1.0".to_string(),
+                    description: "test mixed plugin".to_string(),
+                }
+            }
+
+            fn is_read_only(&self, capability: &str) -> bool {
+                capability == "mixed_read"
+            }
+
+            fn capabilities(&self) -> Vec<PluginCapabilitySpec> {
+                vec![
+                    PluginCapabilitySpec {
+                        name: "mixed_read".to_string(),
+                        description: "read only".to_string(),
+                        input_schema: json!({ "type": "object", "properties": {} }),
+                    },
+                    PluginCapabilitySpec {
+                        name: "mixed_write".to_string(),
+                        description: "mutating".to_string(),
+                        input_schema: json!({ "type": "object", "properties": {} }),
+                    },
+                ]
+            }
+
+            async fn invoke(
+                &self,
+                _capability: &str,
+                _params: Value,
+                _exec: &dyn ShellExecutor,
+            ) -> CuResult<Value> {
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let mut plugins = PluginRegistry::new();
+        plugins.register(Arc::new(MixedPlugin)).expect("register");
+        let provider =
+            build_cu_provider_with_plugins(Arc::new(Dummy), &plugins).expect("build provider");
+
+        for entry in provider.index().expect("index") {
+            let detail = provider.describe(&entry.name).expect("describe");
+            let ann = detail
+                .annotations
+                .unwrap_or_else(|| panic!("capability `{}` missing annotations", entry.name));
+
+            match entry.name.as_str() {
+                "screen_capture"
+                | "screen_monitors"
+                | "screen_observe"
+                | "screen_crop"
+                | "resource_inspect_state"
+                | "mixed_read" => {
+                    assert!(ann.read_only, "{} should be read_only", entry.name);
+                    assert!(ann.idempotent, "{} should be idempotent", entry.name);
+                    assert!(!ann.destructive, "{} should not be destructive", entry.name);
+                }
+                "ui_mouse_move" | "ui_release_all" => {
+                    assert!(!ann.read_only, "{} should not be read_only", entry.name);
+                    assert!(ann.idempotent, "{} should be idempotent", entry.name);
+                    assert!(!ann.destructive, "{} should not be destructive", entry.name);
+                }
+                "ui_mouse_move_rel" | "ui_scroll" => {
+                    assert!(!ann.read_only);
+                    assert!(!ann.idempotent);
+                    assert!(!ann.destructive);
+                }
+                "ui_a11y_set_value" => {
+                    assert!(!ann.read_only);
+                    assert!(ann.idempotent);
+                    assert!(ann.destructive);
+                }
+                _ => {
+                    assert!(!ann.read_only, "{} should not be read_only", entry.name);
+                    assert!(ann.destructive, "{} should be destructive", entry.name);
+                }
+            }
+        }
     }
 }

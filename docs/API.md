@@ -22,6 +22,8 @@
 | `--session-idle-timeout-secs <SECS>` | AXP default | Sliding session inactivity timeout (`0` disables idle expiry) |
 | `--allowed-host <HOST>` | loopback only (repeatable) | Additional allowed HTTP `Host` header values (applies across control, media, and WS planes) |
 | `--channel-allowed-origin <ORIGIN>` | loopback only (repeatable) | Additional allowed browser `Origin` values for `/ws/session`, `/channel/desktop`, and `/media/stream` |
+| `--max-capability <CAP>` | None (repeatable) | Cap the capabilities any session can request (strict `1.x` syntax, e.g. `tool:screen_capture`); also caps default session capabilities |
+| `--approve <CAP>` | None (repeatable) | Require pre-spawn approval (`job.respond`) before executing matching capabilities (e.g. `tool:shell_exec`, `tool:ui_click`; exact `tool:<name>` only, no wildcards; `/mcp` rejects approval-gated tools with `isError: true`, while `/ws/session` and `/channel/desktop` return `status: "awaiting_approval"` for out-of-band `job.respond`) |
 | `--no-local-discovery` | `false` | Disable local endpoint manifest publishing (`LocalEndpointGuard`) on loopback |
 
 ### Diagnostics (`axp-cu-server doctor`)

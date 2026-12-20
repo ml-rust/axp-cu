@@ -119,6 +119,14 @@ struct Args {
     #[arg(long = "channel-allowed-origin", value_name = "ORIGIN")]
     channel_allowed_origins: Vec<String>,
 
+    /// Cap the capabilities any session can request (repeatable, e.g. `tool:screen_capture`)
+    #[arg(long = "max-capability", value_name = "CAP")]
+    max_capabilities: Vec<String>,
+
+    /// Require pre-spawn approval before executing matching capabilities (repeatable, e.g. `tool:shell_exec`)
+    #[arg(long = "approve", value_name = "CAP")]
+    approve_capabilities: Vec<String>,
+
     /// Disable publishing a local discovery manifest on loopback
     #[arg(long, default_value_t = false)]
     no_local_discovery: bool,
@@ -190,12 +198,78 @@ fn build_server_policy(
     let mut enabled_profiles = ServerPolicy::default().enabled_profiles;
     enabled_profiles.push(VENDOR_PROFILE_DESKTOP.to_owned());
 
+    // Validate operator tool grants against unsupported wildcards (`tool:*`) and
+    // unknown tool typos when `default_caps` is populated, so a misspelled
+    // `--approve` or `--max-capability` fails loudly at startup instead of
+    // silently gating nothing.
+    let validate_operator_tool_grants =
+        |flag: &str, raw_caps: &[String]| -> Result<Vec<axp_proto::Capability>, Box<dyn std::error::Error>> {
+            let mut wire = Vec::with_capacity(raw_caps.len());
+            for raw in raw_caps {
+                let cap = axp_core::RuntimeCapability::parse_str_strict(raw)
+                    .map_err(|e| format!("invalid {flag} `{raw}`: {e}"))?;
+                if let axp_core::RuntimeCapability::Tool(name) = cap {
+                    if name.contains('*') {
+                        return Err(format!(
+                            "invalid {flag} `{raw}`: wildcard tool patterns are not supported; list explicit `tool:<name>` grants"
+                        )
+                        .into());
+                    }
+                    if !default_caps.is_empty() && !default_caps.iter().any(|c| c.0 == *raw) {
+                        return Err(format!(
+                            "unknown tool capability `{raw}` in {flag}: not registered by this server"
+                        )
+                        .into());
+                    }
+                }
+                wire.push(axp_proto::Capability(raw.clone()));
+            }
+            Ok(wire)
+        };
+
+    let max_wire = if args.max_capabilities.is_empty() {
+        None
+    } else {
+        Some(validate_operator_tool_grants(
+            "--max-capability",
+            &args.max_capabilities,
+        )?)
+    };
+
+    let approve_wire = if args.approve_capabilities.is_empty() {
+        None
+    } else {
+        Some(validate_operator_tool_grants(
+            "--approve",
+            &args.approve_capabilities,
+        )?)
+    };
+
+    // When --max-capability is set, cap default_caps to the permitted subset so
+    // sessions opening with default capabilities (including --mcp auto-sessions)
+    // succeed within the operator's ceiling instead of failing session.open.
+    let effective_default_caps: Vec<axp_proto::Capability> = match max_wire.as_deref() {
+        None => default_caps.to_vec(),
+        Some(wire) => {
+            let max_set =
+                axp_core::CapabilitySet::from_wire_strict_indexed(wire, "--max-capability")?;
+            let mut filtered = Vec::with_capacity(default_caps.len());
+            for cap in default_caps {
+                let parsed = axp_core::RuntimeCapability::parse_str_strict(&cap.0)?;
+                if max_set.permits(&parsed) {
+                    filtered.push(cap.clone());
+                }
+            }
+            filtered
+        }
+    };
+
     let mut policy = ServerPolicy::default()
         .with_allow_dev_none(true)
         .with_allow_in_process_providers(true)
         .with_default_workspace_empty()
         .with_default_sandbox_tier(axp_proto::EnforcementTier::DevNone)
-        .with_default_capabilities_wire(default_caps)?
+        .with_default_capabilities_wire(&effective_default_caps)?
         .with_title("AXP Computer-Use Server")?
         .with_summary(format!("Desktop computer-use bridge ({backend_label})"))?
         .with_min_protocol_version(&args.min_protocol_version)
@@ -225,6 +299,14 @@ fn build_server_policy(
         } else {
             policy = policy.with_session_idle_timeout(Some(std::time::Duration::from_secs(secs)));
         }
+    }
+
+    if let Some(wire) = max_wire {
+        policy = policy.with_max_capabilities_wire(wire)?;
+    }
+
+    if let Some(wire) = approve_wire {
+        policy = policy.with_approve_capabilities_wire(wire)?;
     }
 
     if let Some(token) = bootstrap_token {
@@ -589,6 +671,281 @@ mod tests {
         assert!(policy.allow_dev_none);
         assert!(policy.allow_in_process_providers);
         assert_eq!(policy.title, "AXP Computer-Use Server");
+    }
+
+    #[test]
+    fn cli_parses_max_capability_and_approve_flags_and_validates_strictly() {
+        let default_caps = vec![
+            axp_proto::Capability("tool:screen_capture".to_owned()),
+            axp_proto::Capability("tool:ui_click".to_owned()),
+            axp_proto::Capability("tool:shell_exec".to_owned()),
+        ];
+        let args = Args::try_parse_from([
+            "axp-cu-server",
+            "--max-capability",
+            "tool:screen_capture",
+            "--max-capability",
+            "tool:ui_click",
+            "--approve",
+            "tool:ui_click",
+        ])
+        .expect("parse --max-capability and --approve");
+
+        let policy = build_server_policy(&args, "test", &default_caps, None)
+            .expect("build capped policy with approval gate");
+        let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
+        let app_state = AppState::with_runtime(runtime)
+            .try_with_policy(policy)
+            .expect("apply policy to AppState");
+        assert!(app_state.policy.title == "AXP Computer-Use Server");
+
+        // Bare tool names without `tool:` prefix must be rejected at startup.
+        let bad_max = Args::try_parse_from(["axp-cu-server", "--max-capability", "ui_click"])
+            .expect("parse bare max-capability");
+        assert!(build_server_policy(&bad_max, "test", &default_caps, None).is_err());
+
+        let bad_approve = Args::try_parse_from(["axp-cu-server", "--approve", "ui_click"])
+            .expect("parse bare approve");
+        assert!(build_server_policy(&bad_approve, "test", &default_caps, None).is_err());
+
+        // Unsupported wildcards and unknown tool typos must fail loudly at startup.
+        let wild_approve = Args::try_parse_from(["axp-cu-server", "--approve", "tool:*"])
+            .expect("parse wildcard approve");
+        assert!(build_server_policy(&wild_approve, "test", &default_caps, None).is_err());
+
+        let typo_approve =
+            Args::try_parse_from(["axp-cu-server", "--approve", "tool:shell_exc"])
+                .expect("parse typo approve");
+        assert!(build_server_policy(&typo_approve, "test", &default_caps, None).is_err());
+
+        let typo_max =
+            Args::try_parse_from(["axp-cu-server", "--max-capability", "tool:nonexistent"])
+                .expect("parse typo max-capability");
+        assert!(build_server_policy(&typo_max, "test", &default_caps, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn max_capability_approval_gate_and_mcp_annotations_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let backend = Arc::new(
+            CuBackend::resolve(BackendArg::Auto, None, std::env::consts::OS).expect("backend"),
+        );
+        let plugins = axp_cu_core::PluginRegistry::new();
+        let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
+        let cu_provider = Arc::new(
+            build_cu_provider_with_options(Arc::clone(&backend), &plugins, None, None, true)
+                .expect("provider"),
+        );
+        let default_caps = default_cu_capabilities(&cu_provider).expect("default caps");
+        runtime.register_provider(cu_provider).expect("register");
+
+        let args = Args::try_parse_from([
+            "axp-cu-server",
+            "--min-protocol-version",
+            "1.0.0",
+            "--mcp",
+            "--max-capability",
+            "tool:screen_capture",
+            "--max-capability",
+            "tool:ui_click",
+            "--approve",
+            "tool:ui_click",
+        ])
+        .expect("parse args");
+        let policy = build_server_policy(&args, "stub", &default_caps, None).expect("policy");
+        let app_state = AppState::with_runtime(runtime)
+            .try_with_policy(policy)
+            .expect("app state");
+        let router = axp_transport::build_router(app_state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        async fn post_rpc(
+            addr: SocketAddr,
+            path: &str,
+            extra_headers: &str,
+            body: &str,
+        ) -> (u16, Option<String>, serde_json::Value) {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let req = format!(
+                "POST {path} HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{}\r\n\
+                 Content-Type: application/json\r\n\
+                 Accept: application/json\r\n\
+                 {extra_headers}\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                addr.port(),
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.expect("read");
+            let raw = String::from_utf8(buf).expect("utf8");
+            let (head, body_str) = raw.split_once("\r\n\r\n").expect("http separator");
+            let status = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .expect("status");
+            let mcp_session = head.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("mcp-session-id") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            });
+            let json = serde_json::from_str(body_str).expect("json body");
+            (status, mcp_session, json)
+        }
+
+        // 1. session.open requesting out-of-ceiling tool:shell_exec is denied.
+        let denied_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "1.0.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": ["tool:shell_exec"]
+            }
+        })
+        .to_string();
+        let (_, _, denied) = post_rpc(addr, "/", "", &denied_body).await;
+        assert!(
+            denied.get("error").is_some(),
+            "out-of-ceiling session.open must fail: {denied}"
+        );
+
+        // 2. session.open with omitted capabilities succeeds with capped default subset.
+        let open_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "1.0.0",
+                "sandbox_tier": "dev-none"
+            }
+        })
+        .to_string();
+        let (_, _, opened) = post_rpc(addr, "/", "", &open_body).await;
+        let session_id = opened["result"]["session_id"]
+            .as_str()
+            .expect("session_id")
+            .to_string();
+        let cap_token = opened["result"]["cap_token"]
+            .as_str()
+            .expect("cap_token")
+            .to_string();
+
+        // 3. job.start for --approve-gated tool:ui_click pauses in awaiting_approval,
+        //    then completes after job.respond with decision=approve.
+        let start_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "job.start",
+            "params": {
+                "session_id": session_id,
+                "cap_token": cap_token,
+                "kind": "capability",
+                "name": "ui_click",
+                "params": { "x": 10, "y": 20 },
+                "wait_ms": 5000
+            }
+        })
+        .to_string();
+        let (_, _, started) = post_rpc(addr, "/", "", &start_body).await;
+        assert_eq!(
+            started["result"]["status"]["status"], "awaiting_approval",
+            "expected awaiting_approval: {started}"
+        );
+        let job_id = started["result"]["job_id"].as_str().expect("job_id");
+        let approval_id = started["result"]["status"]["approval_id"]
+            .as_str()
+            .expect("approval_id");
+
+        let respond_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "job.respond",
+            "params": {
+                "session_id": session_id,
+                "cap_token": cap_token,
+                "job_id": job_id,
+                "approval_id": approval_id,
+                "decision": "approve"
+            }
+        })
+        .to_string();
+        let (_, _, responded) = post_rpc(addr, "/", "", &respond_body).await;
+        assert!(
+            responded.get("error").is_none(),
+            "job.respond should succeed: {responded}"
+        );
+
+        // 4. /mcp tools/list reflects CapabilityAnnotations (readOnlyHint / destructiveHint).
+        let mcp_init = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0.1.0" }
+            }
+        })
+        .to_string();
+        let (st, mcp_sid, _) = post_rpc(
+            addr,
+            "/mcp",
+            "MCP-Protocol-Version: 2025-06-18\r\n",
+            &mcp_init,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let mcp_sid = mcp_sid.expect("Mcp-Session-Id");
+
+        let mcp_list = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/list",
+            "params": {}
+        })
+        .to_string();
+        let (_, _, tools_resp) = post_rpc(
+            addr,
+            "/mcp",
+            &format!("MCP-Protocol-Version: 2025-06-18\r\nMcp-Session-Id: {mcp_sid}\r\n"),
+            &mcp_list,
+        )
+        .await;
+        let tools = tools_resp["result"]["tools"].as_array().expect("tools array");
+        let capture = tools
+            .iter()
+            .find(|t| t["name"] == "screen_capture")
+            .expect("screen_capture tool");
+        assert_eq!(capture["annotations"]["readOnlyHint"], true);
+        assert_eq!(capture["annotations"]["destructiveHint"], false);
+
+        let click = tools
+            .iter()
+            .find(|t| t["name"] == "ui_click")
+            .expect("ui_click tool");
+        assert_eq!(click["annotations"]["readOnlyHint"], false);
+        assert_eq!(click["annotations"]["destructiveHint"], true);
+
+        server.abort();
     }
 
     #[tokio::test]

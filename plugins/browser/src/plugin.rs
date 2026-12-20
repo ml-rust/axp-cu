@@ -93,10 +93,7 @@ impl CuPlugin for BrowserPlugin {
     }
 
     fn is_read_only(&self, capability: &str) -> bool {
-        matches!(
-            capability,
-            "browser_dom_snapshot" | "browser_screenshot" | "browser_wait"
-        )
+        matches!(capability, "browser_dom_snapshot" | "browser_screenshot")
     }
 
     fn capabilities(&self) -> Vec<PluginCapabilitySpec> {
