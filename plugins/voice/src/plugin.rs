@@ -6,24 +6,8 @@ use axp_cu_core::{
 };
 use serde_json::{Value, json};
 
-#[cfg(any(feature = "whisper", feature = "vad"))]
+#[cfg(feature = "vad")]
 use crate::cache::SingleSlotCache;
-
-#[cfg(feature = "whisper")]
-enum CachedWhisperRuntime {
-    #[cfg(feature = "wgpu")]
-    Wgpu {
-        client: numr::runtime::wgpu::WgpuClient,
-        bundle: voxr::whisper::WhisperBundle<numr::runtime::wgpu::WgpuRuntime>,
-    },
-    Cpu {
-        client: numr::runtime::cpu::CpuClient,
-        bundle: voxr::whisper::WhisperBundle<numr::runtime::cpu::CpuRuntime>,
-    },
-}
-
-#[cfg(feature = "whisper")]
-static WHISPER_CACHE: SingleSlotCache<CachedWhisperRuntime> = SingleSlotCache::new();
 
 #[cfg(feature = "vad")]
 struct CachedVad {
@@ -41,7 +25,7 @@ static VAD_CACHE: SingleSlotCache<CachedVad> = SingleSlotCache::new();
 /// VoxCPM2 may be loaded.
 pub fn clear_model_caches() {
     #[cfg(feature = "whisper")]
-    WHISPER_CACHE.clear();
+    crate::whisper::clear_whisper_cache();
     #[cfg(any(feature = "tts", feature = "kokoro", feature = "voxcpm"))]
     crate::tts::clear_tts_cache();
     #[cfg(feature = "vad")]
@@ -123,7 +107,12 @@ impl CuPlugin for VoicePlugin {
                     "properties": {
                         "path": { "type": "string", "minLength": 1 },
                         "model_dir": { "type": "string", "minLength": 1 },
-                        "language": { "type": "string", "minLength": 2 }
+                        "language": { "type": "string", "minLength": 2 },
+                        "allowed_languages": {
+                            "type": "array",
+                            "items": { "type": "string", "minLength": 2 }
+                        },
+                        "primary_language_bias": { "type": "number" }
                     },
                     "required": ["path"]
                 }),
@@ -320,102 +309,95 @@ fn resample_audio(input: &Value) -> CuResult<Value> {
     }))
 }
 
-#[cfg(feature = "whisper")]
-fn load_cached_whisper(model_path: &Path) -> CuResult<CachedWhisperRuntime> {
-    use numr::runtime::Runtime as _;
-
-    #[cfg(feature = "wgpu")]
-    if let Some((device, client)) = crate::runtime::try_wgpu_device()? {
-        let bundle = if model_path.is_file() {
-            voxr::whisper::WhisperBundle::<numr::runtime::wgpu::WgpuRuntime>::from_gguf(
-                model_path, &device,
-            )
-            .map_err(|e| CuError::Backend(format!("whisper gguf load failed: {e}")))?
-        } else {
-            voxr::whisper::WhisperBundle::<numr::runtime::wgpu::WgpuRuntime>::from_dir_with_dtype(
-                model_path,
-                &device,
-                &client,
-                numr::dtype::DType::F32,
-            )
-            .map_err(|e| CuError::Backend(format!("whisper dir load failed: {e}")))?
-        };
-        return Ok(CachedWhisperRuntime::Wgpu { client, bundle });
-    }
-
-    let device = numr::runtime::cpu::CpuDevice::new();
-    let client = numr::runtime::cpu::CpuRuntime::default_client(&device);
-    let bundle = if model_path.is_file() {
-        voxr::whisper::WhisperBundle::<numr::runtime::cpu::CpuRuntime>::from_gguf(
-            model_path, &device,
-        )
-        .map_err(|e| CuError::Backend(format!("whisper gguf load failed: {e}")))?
-    } else {
-        voxr::whisper::WhisperBundle::<numr::runtime::cpu::CpuRuntime>::from_dir(
-            model_path, &device,
-        )
-        .map_err(|e| CuError::Backend(format!("whisper dir load failed: {e}")))?
+fn parse_transcribe_options(input: &Value) -> CuResult<(Option<String>, Vec<String>, f32)> {
+    let language = match input.get("language") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                CuError::InvalidInput("invalid 'language': expected string".to_string())
+            })?;
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(CuError::InvalidInput(
+                    "invalid 'language': must not be empty".to_string(),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
     };
-    Ok(CachedWhisperRuntime::Cpu { client, bundle })
+
+    let allowed_languages = match input.get("allowed_languages") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str().map(str::trim).ok_or_else(|| {
+                    CuError::InvalidInput(
+                        "invalid 'allowed_languages': expected array of strings".to_string(),
+                    )
+                })?;
+                if s.is_empty() {
+                    return Err(CuError::InvalidInput(
+                        "invalid 'allowed_languages': language codes must not be empty".to_string(),
+                    ));
+                }
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => {
+            return Err(CuError::InvalidInput(
+                "invalid 'allowed_languages': expected array of strings".to_string(),
+            ));
+        }
+    };
+
+    let primary_language_bias = match input.get("primary_language_bias") {
+        None | Some(Value::Null) => 0.0_f32,
+        Some(v) => v
+            .as_f64()
+            .map(|n| n as f32)
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| {
+                CuError::InvalidInput(
+                    "invalid 'primary_language_bias': expected finite number".to_string(),
+                )
+            })?,
+    };
+
+    Ok((language, allowed_languages, primary_language_bias))
 }
 
-/// Transcribes in-memory mono PCM `f32` samples using the cached Whisper runtime.
-#[cfg(feature = "whisper")]
-pub fn transcribe_pcm_f32(
-    model_path: &Path,
-    samples: &[f32],
-    sample_rate: usize,
-    language: Option<&str>,
-) -> CuResult<String> {
-    let cached = WHISPER_CACHE.get_or_load(model_path, load_cached_whisper)?;
-    let opts = voxr::whisper::TranscribeOptions {
-        language,
-        ..Default::default()
-    };
-
-    let transcription = match cached.as_ref() {
-        #[cfg(feature = "wgpu")]
-        CachedWhisperRuntime::Wgpu { client, bundle } => bundle
-            .transcribe(client, samples, sample_rate, &opts)
-            .map_err(|e| CuError::Backend(format!("whisper transcribe failed: {e}")))?,
-        CachedWhisperRuntime::Cpu { client, bundle } => bundle
-            .transcribe(client, samples, sample_rate, &opts)
-            .map_err(|e| CuError::Backend(format!("whisper transcribe failed: {e}")))?,
-    };
-
-    Ok(transcription.text)
-}
-
-/// Async wrapper around [`transcribe_pcm_f32`] executed on a blocking worker thread.
-#[cfg(feature = "whisper")]
-pub async fn transcribe_pcm_f32_async(
-    model_path: std::path::PathBuf,
-    samples: Vec<f32>,
-    sample_rate: usize,
-    language: Option<String>,
-) -> CuResult<String> {
-    tokio::task::spawn_blocking(move || {
-        transcribe_pcm_f32(&model_path, &samples, sample_rate, language.as_deref())
-    })
-    .await
-    .map_err(|e| CuError::Backend(format!("whisper task failed: {e}")))?
+#[cfg(all(test, feature = "whisper"))]
+pub(crate) fn transcribe_audio_for_test(input: &Value) -> CuResult<Value> {
+    transcribe_audio(input)
 }
 
 fn transcribe_audio(input: &Value) -> CuResult<Value> {
     let _path = require_non_empty_str(input, "path")?;
     let _model_dir = resolve_model_dir(input, "AXP_CU_VOICE_WHISPER_DIR")?;
+    let (_language, _allowed_languages, _primary_language_bias) = parse_transcribe_options(input)?;
 
     #[cfg(feature = "whisper")]
     {
         let samples = voxr::decode::decode_audio_file_mono_at(Path::new(_path), 16_000)
             .map_err(|e| CuError::Backend(format!("audio decode failed: {e}")))?;
-        let language = input
-            .get("language")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let text = transcribe_pcm_f32(Path::new(&_model_dir), &samples, 16_000, language)?;
-        Ok(json!({ "text": text }))
+        let allowed_refs: Vec<&str> = _allowed_languages.iter().map(String::as_str).collect();
+        let options = crate::whisper::TranscribePcmOptions {
+            language: _language.as_deref(),
+            allowed_languages: &allowed_refs,
+            primary_language_bias: _primary_language_bias,
+        };
+        let out = crate::whisper::transcribe_pcm_f32_with_options(
+            Path::new(&_model_dir),
+            &samples,
+            16_000,
+            &options,
+        )?;
+        Ok(json!({
+            "text": out.text,
+            "detected_language": out.detected_language,
+        }))
     }
 
     #[cfg(not(feature = "whisper"))]
@@ -1002,6 +984,40 @@ mod tests {
             .find(|c| c.name == "voice_speak")
             .expect("voice_speak capability");
         assert!(speak.input_schema["properties"]["voice"].is_object());
+    }
+
+    #[test]
+    fn voice_transcribe_schema_and_option_parsing() {
+        let plugin = VoicePlugin::new();
+        let transcribe = plugin
+            .capabilities()
+            .into_iter()
+            .find(|c| c.name == "voice_transcribe")
+            .expect("voice_transcribe capability");
+        assert!(transcribe.input_schema["properties"]["allowed_languages"].is_object());
+        assert!(transcribe.input_schema["properties"]["primary_language_bias"].is_object());
+
+        let (lang, allowed, bias) = parse_transcribe_options(&json!({
+            "allowed_languages": [" en ", "ms"],
+            "primary_language_bias": 1.0
+        }))
+        .expect("valid transcribe options");
+        assert_eq!(lang, None);
+        assert_eq!(allowed, vec!["en".to_string(), "ms".to_string()]);
+        assert_eq!(bias, 1.0);
+
+        let (lang, allowed, bias) = parse_transcribe_options(&json!({})).expect("defaults");
+        assert_eq!(lang, None);
+        assert!(allowed.is_empty());
+        assert_eq!(bias, 0.0);
+
+        assert!(parse_transcribe_options(&json!({ "language": 123 })).is_err());
+        assert!(parse_transcribe_options(&json!({ "language": "   " })).is_err());
+        assert!(parse_transcribe_options(&json!({ "allowed_languages": "en" })).is_err());
+        assert!(parse_transcribe_options(&json!({ "allowed_languages": ["en", ""] })).is_err());
+        assert!(parse_transcribe_options(&json!({ "allowed_languages": [42] })).is_err());
+        assert!(parse_transcribe_options(&json!({ "primary_language_bias": "1.0" })).is_err());
+        assert!(parse_transcribe_options(&json!({ "primary_language_bias": 1e39 })).is_err());
     }
 
     #[test]
