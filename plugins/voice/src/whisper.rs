@@ -3,18 +3,12 @@
 use std::path::{Path, PathBuf};
 
 use axp_cu_core::{CuError, CuResult};
-use boostr::model::audio::mel::{MelOptions, compute_mel_spectrogram_with};
-use boostr::model::audio::whisper_model::WhisperModel;
 use numr::dtype::DType;
 use numr::runtime::Runtime;
-use numr::tensor::Tensor;
 use serde::{Deserialize, Serialize};
 use voxr::whisper::{TranscribeOptions, WhisperBundle, WhisperClient};
 
 use crate::cache::SingleSlotCache;
-
-/// Whisper's fixed encoder window in seconds.
-const WHISPER_WINDOW_SECS: usize = 30;
 
 /// Options controlling in-memory Whisper PCM transcription.
 #[derive(Debug, Clone, Default)]
@@ -101,211 +95,8 @@ fn map_voxr_error(context: &str, err: voxr::Error) -> CuError {
     }
 }
 
-/// Resolves and deduplicates `allowed_languages` while preserving rank order.
-///
-/// Rejects empty or unknown codes with [`CuError::InvalidInput`].
-fn resolve_allowed_languages<R: Runtime<DType = DType>>(
-    bundle: &WhisperBundle<R>,
-    allowed: &[&str],
-) -> CuResult<Vec<(u32, &'static str)>> {
-    let mut resolved: Vec<(u32, &'static str)> = Vec::with_capacity(allowed.len());
-
-    for raw in allowed {
-        let code = raw.trim();
-        if code.is_empty() {
-            return Err(CuError::InvalidInput(
-                "allowed_languages entries must be non-empty Whisper language codes".to_string(),
-            ));
-        }
-        let token_id = bundle.variant.language_token_id(code).ok_or_else(|| {
-            CuError::InvalidInput(format!(
-                "unknown language code {code:?} in allowed_languages for {:?}",
-                bundle.variant
-            ))
-        })?;
-        let canonical = bundle.language_code(token_id).ok_or_else(|| {
-            CuError::Backend(format!(
-                "language token {token_id} for {code:?} is outside the language block"
-            ))
-        })?;
-        if !resolved.iter().any(|&(id, _)| id == token_id) {
-            resolved.push((token_id, canonical));
-        }
-    }
-
-    Ok(resolved)
-}
-
-/// Runs a single `<|startoftranscript|>` decoder step and returns `(token_id, logit)`
-/// pairs in the exact order of `candidates`.
-pub(crate) fn detect_language_logits<R, C>(
-    model: &WhisperModel<R>,
-    client: &C,
-    encoder_out: &Tensor<R>,
-    sot_token: u32,
-    candidates: &[u32],
-) -> CuResult<Vec<(u32, f32)>>
-where
-    R: Runtime<DType = DType>,
-    C: WhisperClient<R>,
-    R::Client: WhisperClient<R>,
-{
-    let batch = encoder_out.shape().first().copied().unwrap_or(0);
-    if batch != 1 {
-        return Err(CuError::Backend(format!(
-            "detect_language_logits supports batch=1, got batch={batch}"
-        )));
-    }
-    if candidates.is_empty() {
-        return Err(CuError::InvalidInput(
-            "detect_language_logits requires at least one candidate token".to_string(),
-        ));
-    }
-
-    let vocab_size = model.decoder.vocab_size();
-    if (sot_token as usize) >= vocab_size {
-        return Err(CuError::InvalidInput(format!(
-            "sot_token {sot_token} is outside vocabulary size {vocab_size}"
-        )));
-    }
-    for &id in candidates {
-        if (id as usize) >= vocab_size {
-            return Err(CuError::InvalidInput(format!(
-                "candidate language token {id} is outside vocabulary size {vocab_size}"
-            )));
-        }
-    }
-
-    let mut cache = model.new_cache();
-    let prefix = Tensor::<R>::from_slice(&[sot_token as i64], &[1, 1], encoder_out.device())
-        .map_err(|e| CuError::Backend(format!("whisper sot prefix tensor failed: {e}")))?;
-    let logits = model
-        .decoder
-        .forward_with_cache(client, &prefix, encoder_out, 0, &mut cache)
-        .map_err(|e| CuError::Backend(format!("whisper language logit pass failed: {e}")))?;
-
-    if logits.shape() != [1, 1, vocab_size] {
-        return Err(CuError::Backend(format!(
-            "whisper language logits shape {:?} != expected [1, 1, {vocab_size}]",
-            logits.shape()
-        )));
-    }
-
-    let mut out = Vec::with_capacity(candidates.len());
-    if logits.dtype() == DType::F32 {
-        let host_logits = logits
-            .try_to_vec::<f32>()
-            .map_err(|e| CuError::Backend(format!("whisper language logit readback failed: {e}")))?;
-        for &id in candidates {
-            let logit = host_logits[id as usize];
-            if !logit.is_finite() {
-                return Err(CuError::Backend(format!(
-                    "non-finite language logit {logit} for token {id}"
-                )));
-            }
-            out.push((id, logit));
-        }
-    } else {
-        // Gather only the K candidate tokens before casting to F32 so non-F32
-        // checkpoints (e.g. F16/BF16) never cast or round-trip the full vocab.
-        let idx_i32: Vec<i32> = candidates
-            .iter()
-            .map(|&id| {
-                i32::try_from(id).map_err(|_| {
-                    CuError::InvalidInput(format!("candidate token {id} exceeds i32::MAX"))
-                })
-            })
-            .collect::<CuResult<_>>()?;
-        let idx_tensor = Tensor::<R>::from_slice(&idx_i32, &[idx_i32.len()], encoder_out.device())
-            .map_err(|e| CuError::Backend(format!("whisper candidate index tensor failed: {e}")))?;
-        let gathered = client
-            .index_select(&logits, 2, &idx_tensor)
-            .map_err(|e| CuError::Backend(format!("whisper candidate logit gather failed: {e}")))?;
-        let gathered_f32 = client
-            .cast(&gathered, DType::F32)
-            .map_err(|e| CuError::Backend(format!("whisper language logit cast failed: {e}")))?;
-        let host_logits = gathered_f32
-            .try_to_vec::<f32>()
-            .map_err(|e| CuError::Backend(format!("whisper language logit readback failed: {e}")))?;
-        if host_logits.len() != candidates.len() {
-            return Err(CuError::Backend(format!(
-                "whisper gathered logits length {} != candidate count {}",
-                host_logits.len(),
-                candidates.len()
-            )));
-        }
-        for (&id, logit) in candidates.iter().zip(host_logits) {
-            if !logit.is_finite() {
-                return Err(CuError::Backend(format!(
-                    "non-finite language logit {logit} for token {id}"
-                )));
-            }
-            out.push((id, logit));
-        }
-    }
-    Ok(out)
-}
-
-/// Applies `primary_language_bias` to `candidate_logits[0]` and returns the winning token ID.
-///
-/// Scoring runs in `f64` to avoid `f32` overflow on extreme finite values, and
-/// exact ties preserve rank order (earlier candidate wins).
-pub(crate) fn pick_biased_language_candidate(
-    candidate_logits: &[(u32, f32)],
-    primary_language_bias: f32,
-) -> CuResult<u32> {
-    if !primary_language_bias.is_finite() {
-        return Err(CuError::InvalidInput(
-            "primary_language_bias must be finite".to_string(),
-        ));
-    }
-    let Some(&(first_id, first_logit)) = candidate_logits.first() else {
-        return Err(CuError::InvalidInput(
-            "candidate_logits must be non-empty".to_string(),
-        ));
-    };
-    if !first_logit.is_finite() {
-        return Err(CuError::Backend(format!(
-            "non-finite language logit {first_logit} for token {first_id}"
-        )));
-    }
-
-    let mut best_id = first_id;
-    let mut best_score = f64::from(first_logit) + f64::from(primary_language_bias);
-    for &(token_id, logit) in &candidate_logits[1..] {
-        if !logit.is_finite() {
-            return Err(CuError::Backend(format!(
-                "non-finite language logit {logit} for token {token_id}"
-            )));
-        }
-        let score = f64::from(logit);
-        if score > best_score {
-            best_score = score;
-            best_id = token_id;
-        }
-    }
-    Ok(best_id)
-}
-
-fn compute_mel_for_bundle<R: Runtime<DType = DType>>(
-    bundle: &WhisperBundle<R>,
-    samples: &[f32],
-    sample_rate: usize,
-) -> CuResult<Vec<f32>> {
-    let mel_frontend = bundle.mel_frontend();
-    if sample_rate == mel_frontend.sample_rate() {
-        mel_frontend
-            .compute(samples)
-            .map_err(|e| CuError::Backend(format!("whisper mel spectrogram failed: {e}")))
-    } else {
-        let mel_opts = MelOptions::whisper(bundle.num_mel_bins, sample_rate);
-        compute_mel_spectrogram_with(samples, sample_rate, &mel_opts)
-            .map_err(|e| CuError::Backend(format!("whisper mel spectrogram failed: {e}")))
-    }
-}
-
-/// Runs transcription on a loaded [`WhisperBundle`] with optional constrained language
-/// detection and primary-language prior bias in a single encoder pass.
+/// Runs transcription on a loaded [`WhisperBundle`] by delegating constrained language
+/// detection and primary-language bias directly to `voxr::whisper::WhisperBundle::transcribe`.
 pub(crate) fn transcribe_bundle<R, C>(
     bundle: &WhisperBundle<R>,
     client: &C,
@@ -337,130 +128,31 @@ where
         None => None,
     };
 
-    // English-only checkpoints carry no language block; ignore language options.
-    if bundle.language_token_ids().is_empty() {
-        let transcription = bundle
-            .transcribe(client, samples, sample_rate, &TranscribeOptions::default())
-            .map_err(|e| map_voxr_error("whisper transcribe failed", e))?;
-        return Ok(TranscribePcmOutput {
-            text: transcription.text,
-            detected_language: transcription.language.map(str::to_string),
-        });
+    let mut trimmed_allowed: Vec<&str> = Vec::with_capacity(options.allowed_languages.len());
+    for raw in options.allowed_languages {
+        let code = raw.trim();
+        if code.is_empty() {
+            return Err(CuError::InvalidInput(
+                "allowed_languages entries must be non-empty Whisper language codes".to_string(),
+            ));
+        }
+        trimmed_allowed.push(code);
     }
 
-    // Explicit `language` takes precedence over `allowed_languages`.
-    if let Some(code) = forced_language {
-        let opts = TranscribeOptions {
-            language: Some(code),
-            ..Default::default()
-        };
-        let transcription = bundle
-            .transcribe(client, samples, sample_rate, &opts)
-            .map_err(|e| map_voxr_error("whisper transcribe failed", e))?;
-        return Ok(TranscribePcmOutput {
-            text: transcription.text,
-            detected_language: transcription.language.map(str::to_string),
-        });
-    }
+    let voxr_opts = TranscribeOptions {
+        language: forced_language,
+        allowed_languages: (!trimmed_allowed.is_empty()).then_some(trimmed_allowed.as_slice()),
+        primary_language_bias: options.primary_language_bias,
+        ..Default::default()
+    };
 
-    // Empty `allowed_languages` -> unconstrained automatic detection over all languages.
-    if options.allowed_languages.is_empty() {
-        let transcription = bundle
-            .transcribe(client, samples, sample_rate, &TranscribeOptions::default())
-            .map_err(|e| map_voxr_error("whisper transcribe failed", e))?;
-        return Ok(TranscribePcmOutput {
-            text: transcription.text,
-            detected_language: transcription.language.map(str::to_string),
-        });
-    }
-
-    let resolved = resolve_allowed_languages(bundle, options.allowed_languages)?;
-
-    // Single allowed language -> pin directly without running detection.
-    if let [(_, single_code)] = resolved.as_slice() {
-        let opts = TranscribeOptions {
-            language: Some(single_code),
-            ..Default::default()
-        };
-        let transcription = bundle
-            .transcribe(client, samples, sample_rate, &opts)
-            .map_err(|e| map_voxr_error("whisper transcribe failed", e))?;
-        return Ok(TranscribePcmOutput {
-            text: transcription.text,
-            detected_language: transcription.language.map(str::to_string),
-        });
-    }
-
-    // Constrained detection over >= 2 allowed languages in a single encoder pass.
-    if sample_rate == 0 {
-        return Err(CuError::InvalidInput(
-            "sample_rate must be non-zero".to_string(),
-        ));
-    }
-    let max_samples = WHISPER_WINDOW_SECS
-        .checked_mul(sample_rate)
-        .ok_or_else(|| CuError::InvalidInput(format!("sample_rate {sample_rate} is too large")))?;
-    if samples.len() > max_samples {
-        let secs = samples.len() as f64 / sample_rate as f64;
-        return Err(CuError::InvalidInput(format!(
-            "audio is {secs:.3} s ({} samples at {sample_rate} Hz), over Whisper's fixed \
-             {WHISPER_WINDOW_SECS} s window ({max_samples} samples)",
-            samples.len()
-        )));
-    }
-
-    let mel = compute_mel_for_bundle(bundle, samples, sample_rate)?;
-    if bundle.num_mel_bins == 0 || !mel.len().is_multiple_of(bundle.num_mel_bins) {
-        return Err(CuError::InvalidInput(format!(
-            "mel of {} values is not a whole number of {}-bin frames",
-            mel.len(),
-            bundle.num_mel_bins
-        )));
-    }
-    let num_frames = mel.len() / bundle.num_mel_bins;
-    let mel_t = Tensor::<R>::from_slice(&mel, &[1, bundle.num_mel_bins, num_frames], client.device())
-        .map_err(|e| CuError::Backend(format!("whisper mel tensor failed: {e}")))?;
-
-    let encoded = bundle
-        .model
-        .encode(client, &mel_t)
-        .map_err(|e| CuError::Backend(format!("whisper encode failed: {e}")))?;
-
-    let candidate_ids: Vec<u32> = resolved.iter().map(|&(id, _)| id).collect();
-    let candidate_logits = detect_language_logits(
-        &bundle.model,
-        client,
-        &encoded,
-        bundle.variant.sot_token_id(),
-        &candidate_ids,
-    )?;
-    let picked_id = pick_biased_language_candidate(&candidate_logits, options.primary_language_bias)?;
-    let picked_code = resolved
-        .iter()
-        .find_map(|&(id, code)| (id == picked_id).then_some(code))
-        .ok_or_else(|| {
-            CuError::Backend(format!(
-                "language detection picked token {picked_id} outside the candidate set"
-            ))
-        })?;
-
-    let prompt = bundle.sot_prompt(Some(picked_code), false);
-    let gen_opts = bundle.generate_options();
-    let tokens = bundle
-        .model
-        .generate(client, &encoded, &prompt, &gen_opts)
-        .map_err(|e| CuError::Backend(format!("whisper generate failed: {e}")))?;
-
-    let (text_tokens, _) =
-        voxr::whisper::words::text_tokens(&tokens, bundle.variant.first_timestamp_token_id());
-    let text = bundle
-        .tokenizer
-        .decode(&text_tokens)
-        .map_err(|e| CuError::Backend(format!("whisper token decode failed: {e}")))?;
+    let transcription = bundle
+        .transcribe(client, samples, sample_rate, &voxr_opts)
+        .map_err(|e| map_voxr_error("whisper transcribe failed", e))?;
 
     Ok(TranscribePcmOutput {
-        text,
-        detected_language: Some(picked_code.to_string()),
+        text: transcription.text,
+        detected_language: transcription.language.map(str::to_string),
     })
 }
 
@@ -542,36 +234,6 @@ pub async fn transcribe_pcm_f32_async(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pick_biased_language_candidate_applies_primary_bias_and_rank_tiebreak() {
-        // Without bias, candidate 1 (50282) wins over candidate 0 (50259).
-        let logits = [(50259, 4.0), (50282, 4.5)];
-        assert_eq!(pick_biased_language_candidate(&logits, 0.0).unwrap(), 50282);
-
-        // Positive bias on primary breaks close tie in favor of index 0.
-        assert_eq!(pick_biased_language_candidate(&logits, 0.75).unwrap(), 50259);
-
-        // Exact tie after bias preserves rank order (index 0 wins).
-        assert_eq!(pick_biased_language_candidate(&logits, 0.5).unwrap(), 50259);
-
-        // Strong secondary logit still wins when exceeding primary + bias.
-        assert_eq!(
-            pick_biased_language_candidate(&[(50259, 2.0), (50282, 5.0)], 1.0).unwrap(),
-            50282
-        );
-
-        // Extreme finite f32 bias does not overflow in f64 scoring.
-        assert_eq!(
-            pick_biased_language_candidate(&[(50259, f32::MAX), (50282, 0.0)], f32::MAX).unwrap(),
-            50259
-        );
-
-        // Non-finite bias or empty candidates are rejected.
-        assert!(pick_biased_language_candidate(&logits, f32::NAN).is_err());
-        assert!(pick_biased_language_candidate(&logits, f32::INFINITY).is_err());
-        assert!(pick_biased_language_candidate(&[], 0.0).is_err());
-    }
 
     struct TempDirGuard(PathBuf);
 
@@ -763,10 +425,11 @@ mod tests {
             .expect("load synthetic multilingual whisper gguf");
         let samples: Vec<f32> = (0..1600).map(|i| ((i as f32) * 0.05).sin() * 0.25).collect();
 
-        // 1. detect_language_logits matches boostr's detect_language argmax when bias == 0.0.
-        let mel = compute_mel_for_bundle(&bundle, &samples, 16_000).expect("mel");
+        // 1. Upstream boostr detect_language_logits returns exact candidate count and matches
+        //    detect_language argmax.
+        let mel = bundle.mel_frontend().compute(&samples).expect("mel");
         let num_frames = mel.len() / bundle.num_mel_bins;
-        let mel_t = Tensor::<CpuRuntime>::from_slice(
+        let mel_t = numr::tensor::Tensor::<CpuRuntime>::from_slice(
             &mel,
             &[1, bundle.num_mel_bins, num_frames],
             &device,
@@ -777,14 +440,10 @@ mod tests {
         let ms_id = bundle.variant.language_token_id("ms").unwrap();
         let candidates = [en_id, ms_id];
 
-        let logits = detect_language_logits(
-            &bundle.model,
-            &client,
-            &encoded,
-            bundle.variant.sot_token_id(),
-            &candidates,
-        )
-        .expect("detect_language_logits");
+        let logits = bundle
+            .model
+            .detect_language_logits(&client, &encoded, bundle.variant.sot_token_id(), &candidates)
+            .expect("boostr detect_language_logits");
         assert_eq!(logits.len(), 2);
         assert_eq!(logits[0].0, en_id);
         assert_eq!(logits[1].0, ms_id);
@@ -793,8 +452,8 @@ mod tests {
             .model
             .detect_language(&client, &encoded, bundle.variant.sot_token_id(), &candidates)
             .expect("boostr detect_language");
-        let our_pick = pick_biased_language_candidate(&logits, 0.0).expect("pick");
-        assert_eq!(our_pick, boostr_pick);
+        let argmax_pick = if logits[1].1 > logits[0].1 { ms_id } else { en_id };
+        assert_eq!(argmax_pick, boostr_pick);
 
         // 2. Single (or duplicate-single) allowed language pins directly without detection.
         let pinned = transcribe_bundle(
