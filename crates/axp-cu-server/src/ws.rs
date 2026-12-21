@@ -145,18 +145,28 @@ pub(crate) fn validate_origin(
     Err(StatusCode::FORBIDDEN)
 }
 
-fn extract_host_without_port(raw_host: &str) -> Option<&str> {
+fn parse_ipv6_literal(s: &str) -> Option<std::net::Ipv6Addr> {
+    let inner = s
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(s);
+    inner.parse().ok()
+}
+
+fn normalize_host_header(raw_host: &str) -> Option<&str> {
     if raw_host.is_empty()
         || !raw_host.is_ascii()
-        || raw_host
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+        || raw_host.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#')
+        })
     {
         return None;
     }
     if let Some(rest) = raw_host.strip_prefix('[') {
         let (addr, after_bracket) = rest.split_once(']')?;
-        if addr.is_empty() {
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
             return None;
         }
         if !after_bracket.is_empty()
@@ -166,44 +176,73 @@ fn extract_host_without_port(raw_host: &str) -> Option<&str> {
         {
             return None;
         }
-        Some(addr)
-    } else if let Some((host, port)) = raw_host.split_once(':') {
-        if host.is_empty() || !parse_valid_port(port) {
-            return None;
-        }
-        Some(host)
-    } else {
-        Some(raw_host)
+        return Some(&raw_host[..addr.len() + 2]);
     }
+    if raw_host.contains('[') || raw_host.contains(']') {
+        return None;
+    }
+    let host = match raw_host.split_once(':') {
+        Some((host, port)) => {
+            if host.is_empty() || !parse_valid_port(port) {
+                return None;
+            }
+            host
+        }
+        None => raw_host,
+    };
+    let host = match host.strip_suffix('.') {
+        Some(stripped) => {
+            if stripped.parse::<std::net::Ipv4Addr>().is_ok() {
+                return None;
+            }
+            stripped
+        }
+        None => host,
+    };
+    if host.is_empty() || host.ends_with('.') {
+        return None;
+    }
+    Some(host)
 }
 
 pub(crate) fn validate_host_header(
     headers: &HeaderMap,
     allowed_hosts: &[String],
-) -> Result<(), StatusCode> {
+) -> Result<(), (StatusCode, &'static str)> {
     let mut hosts = headers.get_all(header::HOST).iter();
     let Some(host_val) = hosts.next() else {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err((StatusCode::BAD_REQUEST, "missing Host header"));
     };
     if hosts.next().is_some() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err((StatusCode::BAD_REQUEST, "multiple Host headers"));
     }
-    let raw = host_val.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
-    let trimmed = raw.trim();
-    let host_only = extract_host_without_port(trimmed).ok_or(StatusCode::BAD_REQUEST)?;
-    if host_only.eq_ignore_ascii_case("localhost")
-        || host_only == "127.0.0.1"
-        || host_only.eq_ignore_ascii_case("::1")
+    let raw = host_val
+        .to_str()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid Host header"))?;
+    let host =
+        normalize_host_header(raw).ok_or((StatusCode::BAD_REQUEST, "invalid Host header"))?;
+    if host.starts_with('[') {
+        let ip =
+            parse_ipv6_literal(host).ok_or((StatusCode::BAD_REQUEST, "invalid Host header"))?;
+        if ip == std::net::Ipv6Addr::LOCALHOST
+            || allowed_hosts
+                .iter()
+                .any(|allowed| parse_ipv6_literal(allowed) == Some(ip))
+        {
+            return Ok(());
+        }
+        return Err((StatusCode::FORBIDDEN, "host not allowed"));
+    }
+    if host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || allowed_hosts.iter().any(|allowed| {
+            let trimmed = allowed.strip_suffix('.').unwrap_or(allowed);
+            trimmed.eq_ignore_ascii_case(host)
+        })
     {
         return Ok(());
     }
-    if allowed_hosts.iter().any(|allowed| {
-        let a = allowed.trim();
-        a.eq_ignore_ascii_case(trimmed) || a.eq_ignore_ascii_case(host_only)
-    }) {
-        return Ok(());
-    }
-    Err(StatusCode::FORBIDDEN)
+    Err((StatusCode::FORBIDDEN, "host not allowed"))
 }
 
 pub(crate) async fn host_guard_middleware(
@@ -211,8 +250,8 @@ pub(crate) async fn host_guard_middleware(
     req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Response {
-    if let Err(status) = validate_host_header(req.headers(), &allowed_hosts) {
-        return (status, "disallowed Host header").into_response();
+    if let Err((status, reason)) = validate_host_header(req.headers(), &allowed_hosts) {
+        return (status, reason).into_response();
     }
     next.run(req).await
 }
@@ -767,7 +806,7 @@ mod tests {
         let empty = HeaderMap::new();
         assert_eq!(
             validate_host_header(&empty, &[]),
-            Err(StatusCode::BAD_REQUEST)
+            Err((StatusCode::BAD_REQUEST, "missing Host header"))
         );
 
         let mut h = HeaderMap::new();
@@ -777,15 +816,53 @@ mod tests {
         h.insert(header::HOST, "[::1]:7878".parse().unwrap());
         assert_eq!(validate_host_header(&h, &[]), Ok(()));
 
+        h.insert(header::HOST, "[0:0:0:0:0:0:0:1]:7878".parse().unwrap());
+        assert_eq!(validate_host_header(&h, &[]), Ok(()));
+
         h.insert(header::HOST, "evil.example:7878".parse().unwrap());
-        assert_eq!(validate_host_header(&h, &[]), Err(StatusCode::FORBIDDEN));
+        assert_eq!(
+            validate_host_header(&h, &[]),
+            Err((StatusCode::FORBIDDEN, "host not allowed"))
+        );
         assert_eq!(
             validate_host_header(&h, &["evil.example".to_string()]),
             Ok(())
         );
 
+        // DNS trailing dot and IPv6 canonicalization match axp-transport beta.5.
+        h.insert(header::HOST, "STUDIO.INTERNAL.:7878".parse().unwrap());
+        assert_eq!(
+            validate_host_header(&h, &["studio.internal".to_string()]),
+            Ok(())
+        );
+
+        h.insert(header::HOST, "[2001:0db8::1]:7878".parse().unwrap());
+        assert_eq!(
+            validate_host_header(&h, &["[2001:db8::1]".to_string()]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_host_header(&h, &["2001:DB8::1".to_string()]),
+            Ok(())
+        );
+
+        h.insert(header::HOST, "127.0.0.1.:7878".parse().unwrap());
+        assert_eq!(
+            validate_host_header(&h, &[]),
+            Err((StatusCode::BAD_REQUEST, "invalid Host header"))
+        );
+
+        h.insert(header::HOST, " localhost:7878".parse().unwrap());
+        assert_eq!(
+            validate_host_header(&h, &[]),
+            Err((StatusCode::BAD_REQUEST, "invalid Host header"))
+        );
+
         h.append(header::HOST, "localhost:7878".parse().unwrap());
-        assert_eq!(validate_host_header(&h, &[]), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(
+            validate_host_header(&h, &[]),
+            Err((StatusCode::BAD_REQUEST, "multiple Host headers"))
+        );
 
         // Duplicate Authorization or whitespace inside token is rejected.
         let mut ah = HeaderMap::new();

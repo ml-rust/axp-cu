@@ -6,6 +6,20 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-21
+
+### Added
+- **Concurrent session limits.** Added `--max-sessions <N>` to cap how many sessions can stay open at once, including automatic MCP sessions, preventing runaway client connections from exhausting host resources.
+
+### Changed
+- **Upgraded to AXP 1.0.0-beta.5.** Updated the underlying AXP runtime and transport for improved host validation, session limits, and discovery behavior.
+- **Cleaner server discovery and MCP identity.** The server now advertises only the capabilities it actually provides (removing unused artifact and terminal-channel entries), includes a ready-to-run desktop quickstart guide on the discovery endpoint, and identifies itself cleanly as `axp-cu` to MCP clients.
+- **Strict desktop-only sessions.** Because `axp-cu-server` is a desktop bridge rather than a filesystem sandbox, sessions can no longer attach host workspace folders, and `--allowed-host` now validates and normalizes hostnames and IPv6 addresses at startup (rejecting entries that include port numbers).
+
+### Fixed
+- **Consistent host checking across live streams and media endpoints.** IPv6 addresses, uppercase hostnames, and trailing dots in `Host` headers are now handled consistently across the control plane, media routes, and WebSocket streams, with clearer rejection messages.
+- **Working session examples in discovery and API docs.** Updated the documented and advertised session-open examples so follow-up tool calls and desktop state reads work out of the box.
+
 ## [0.18.0] - 2026-12-20
 
 ### Added

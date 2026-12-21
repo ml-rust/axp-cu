@@ -20,7 +20,8 @@
 | `--state-dir <DIR>` | `None` | Directory for durable AXP 1.0 host state across restarts |
 | `--host-id <ID>` | auto | Stable host identifier for durable state (`--state-dir`) |
 | `--session-idle-timeout-secs <SECS>` | AXP default | Sliding session inactivity timeout (`0` disables idle expiry) |
-| `--allowed-host <HOST>` | loopback only (repeatable) | Additional allowed HTTP `Host` header values (applies across control, media, and WS planes) |
+| `--max-sessions <N>` | AXP default | Maximum number of concurrent open sessions, including automatic MCP sessions (must be at least `1`) |
+| `--allowed-host <HOST>` | loopback only (repeatable) | Additional allowed hostnames or IP addresses (without ports) for non-loopback or reverse-proxied deployments |
 | `--channel-allowed-origin <ORIGIN>` | loopback only (repeatable) | Additional allowed browser `Origin` values for `/ws/session`, `/channel/desktop`, and `/media/stream` |
 | `--max-capability <CAP>` | None (repeatable) | Cap the capabilities any session can request (strict `1.x` syntax, e.g. `tool:screen_capture`); also caps default session capabilities |
 | `--approve <CAP>` | None (repeatable) | Require pre-spawn approval (`job.respond`) before executing matching capabilities (e.g. `tool:shell_exec`, `tool:ui_click`; exact `tool:<name>` only, no wildcards; `/mcp` rejects approval-gated tools with `isError: true`, while `/ws/session` and `/channel/desktop` return `status: "awaiting_approval"` for out-of-band `job.respond`) |
@@ -55,6 +56,8 @@ curl -sS -X POST http://127.0.0.1:7878/ \
       "protocol_version": "1.0.0",
       "resources": [],
       "profiles": {
+        "axp.execution": ["1.0"],
+        "axp.state": ["1.0"],
         "x-axp-cu.desktop": ["0.1"]
       },
       "sandbox_tier": "dev-none",

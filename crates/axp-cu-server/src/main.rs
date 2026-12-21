@@ -111,6 +111,10 @@ struct Args {
     #[arg(long, value_name = "SECS")]
     session_idle_timeout_secs: Option<u64>,
 
+    /// Maximum number of concurrent open sessions
+    #[arg(long = "max-sessions", value_name = "N")]
+    max_sessions: Option<usize>,
+
     /// Allowed Host header values for non-loopback or proxied deployments (repeatable)
     #[arg(long = "allowed-host", value_name = "HOST")]
     allowed_hosts: Vec<String>,
@@ -195,8 +199,18 @@ fn build_server_policy(
         None => None,
     };
 
-    let mut enabled_profiles = ServerPolicy::default().enabled_profiles;
-    enabled_profiles.push(VENDOR_PROFILE_DESKTOP.to_owned());
+    // Advertise only the AXP profiles this server actually serves so L0
+    // discovery omits unused artifact/terminal endpoints and sessions cannot
+    // negotiate unsupported profiles.
+    let mut enabled_profiles = vec![
+        axp_proto::PROFILE_CORE.to_owned(),
+        axp_proto::PROFILE_EXECUTION.to_owned(),
+        axp_proto::PROFILE_STATE.to_owned(),
+        VENDOR_PROFILE_DESKTOP.to_owned(),
+    ];
+    if args.allow_code_jobs {
+        enabled_profiles.push(axp_proto::PROFILE_CODE.to_owned());
+    }
 
     // Validate operator tool grants against unsupported wildcards (`tool:*`) and
     // unknown tool typos when `default_caps` is populated, so a misspelled
@@ -271,11 +285,24 @@ fn build_server_policy(
     let mut policy = ServerPolicy::default()
         .with_allow_dev_none(true)
         .with_allow_in_process_providers(true)
+        .with_allow_workspace_resources(false)
         .with_default_workspace_empty()
         .with_default_sandbox_tier(axp_proto::EnforcementTier::DevNone)
         .with_default_capabilities_wire(&effective_default_caps)?
         .with_title("AXP Computer-Use Server")?
         .with_summary(format!("Desktop computer-use bridge ({backend_label})"))?
+        .with_mcp_server_name("axp-cu")?
+        .with_quickstart([
+            format!(
+                "POST / {{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.open\",\"params\":{{\"protocol_version\":\"1.0.0\",\"resources\":[],\"profiles\":{{\"{}\":[\"1.0\"],\"{}\":[\"1.0\"],\"{VENDOR_PROFILE_DESKTOP}\":[\"{VENDOR_PROFILE_DESKTOP_VERSION}\"]}}}}}} (omit sandbox_tier/capabilities to use server defaults)",
+                axp_proto::PROFILE_EXECUTION,
+                axp_proto::PROFILE_STATE,
+            ),
+            "POST / {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"axp.index\",\"params\":{}} (headers: Authorization: Bearer <cap_token>, x-axp-session-id: <session_id>)".to_owned(),
+            "POST / {\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"axp.describe\",\"params\":{\"name\":\"<capability>\"}}".to_owned(),
+            "POST / {\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"job.start\",\"params\":{\"kind\":\"capability\",\"name\":\"<capability>\",\"params\":{},\"wait_ms\":10000}} (stream SSE via GET /job/attach)".to_owned(),
+            "POST / {\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"state.read\",\"params\":{\"uri\":\"desktop://scene\"}} (subscribe via GET /state/subscribe; live frames via GET /channel/desktop or GET /media/screen.jpg)".to_owned(),
+        ])?
         .with_min_protocol_version(&args.min_protocol_version)
         .with_allow_code_jobs(args.allow_code_jobs)
         .with_mcp_edge(args.mcp)
@@ -283,7 +310,7 @@ fn build_server_policy(
         .with_allow_unauthenticated_mcp_auto_session(
             args.mcp && bootstrap_token.is_none() && args.listen.ip().is_loopback(),
         )
-        .with_allowed_hosts(&args.allowed_hosts)
+        .try_with_allowed_hosts(&args.allowed_hosts)?
         .with_channel_allowed_origins(&args.channel_allowed_origins)
         .with_enabled_profiles(enabled_profiles)
         .with_vendor_profile_versions(VENDOR_PROFILE_DESKTOP, [VENDOR_PROFILE_DESKTOP_VERSION])
@@ -303,6 +330,16 @@ fn build_server_policy(
         } else {
             policy = policy.with_session_idle_timeout(Some(std::time::Duration::from_secs(secs)));
         }
+    }
+
+    if let Some(max_sessions) = args.max_sessions {
+        if max_sessions == 0 {
+            return Err("--max-sessions must be greater than 0".into());
+        }
+        let capped_mcp = max_sessions.min(policy.max_mcp_sessions);
+        policy = policy
+            .with_max_sessions(max_sessions)
+            .with_max_mcp_sessions(capped_mcp);
     }
 
     if let Some(wire) = max_wire {
@@ -1155,8 +1192,9 @@ mod tests {
             }
         })
         .to_string();
-        let (init_status, mcp_sid, _init_json) = post_mcp(addr, None, &init_body).await;
+        let (init_status, mcp_sid, init_json) = post_mcp(addr, None, &init_body).await;
         assert_eq!(init_status, 200);
+        assert_eq!(init_json["result"]["serverInfo"]["name"], "axp-cu");
         let mcp_sid = mcp_sid.expect("Mcp-Session-Id header");
 
         let tools_body = serde_json::json!({
@@ -1495,6 +1533,313 @@ mod tests {
                 .get("x-axp-cu.desktop")
                 .is_none(),
             "vendor profile should not be negotiated when omitted: {resp_without}"
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn cli_parses_max_sessions_and_validates_allowed_hosts() {
+        let zero = Args::try_parse_from(["axp-cu-server", "--max-sessions", "0"])
+            .expect("parse max-sessions 0");
+        assert!(build_server_policy(&zero, "test", &[], None).is_err());
+
+        for bad_host in ["example.com:8080", "[::1]:8080", "127.0.0.1.", ""] {
+            let bad = Args::try_parse_from(["axp-cu-server", "--allowed-host", bad_host])
+                .expect("parse bad allowed-host");
+            assert!(
+                build_server_policy(&bad, "test", &[], None).is_err(),
+                "expected --allowed-host {bad_host:?} to be rejected"
+            );
+        }
+
+        let valid = Args::try_parse_from([
+            "axp-cu-server",
+            "--max-sessions",
+            "8",
+            "--allowed-host",
+            "STUDIO.INTERNAL.",
+            "--allowed-host",
+            "2001:0db8::1",
+        ])
+        .expect("parse valid flags");
+        let policy = build_server_policy(&valid, "test", &[], None).expect("build policy");
+        assert_eq!(policy.max_sessions, Some(8));
+        assert_eq!(policy.max_mcp_sessions, 8);
+        assert!(!policy.allow_workspace_resources);
+        assert_eq!(policy.mcp_server_name.as_deref(), Some("axp-cu"));
+        assert_eq!(
+            policy.allowed_hosts,
+            vec!["studio.internal".to_owned(), "[2001:db8::1]".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn beta5_discovery_workspace_rejection_and_max_sessions_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let args = Args::try_parse_from([
+            "axp-cu-server",
+            "--min-protocol-version",
+            "1.0.0",
+            "--max-sessions",
+            "1",
+        ])
+        .expect("parse args");
+        let policy = build_server_policy(&args, "test", &[], None).expect("policy");
+        let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
+        let app_state = AppState::with_runtime(runtime)
+            .try_with_policy(policy)
+            .expect("app state");
+        let router = axp_transport::build_router(app_state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        async fn http_json(
+            addr: SocketAddr,
+            method: &str,
+            path: &str,
+            body: Option<&str>,
+        ) -> serde_json::Value {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let payload = body.unwrap_or("");
+            let req = if body.is_some() {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            } else {
+                format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            };
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.expect("read");
+            let raw = String::from_utf8(buf).expect("utf8");
+            let (_, body_str) = raw.split_once("\r\n\r\n").expect("http separator");
+            serde_json::from_str(body_str).expect("json body")
+        }
+
+        // 1. L0 discovery omits artifact and terminal-channel endpoints and serves custom quickstart.
+        let disc = http_json(addr, "GET", "/", None).await;
+        assert!(
+            disc["endpoints"].get("artifacts").is_none(),
+            "artifacts endpoint must be omitted when axp.artifact is disabled: {disc}"
+        );
+        assert!(
+            disc["endpoints"].get("artifact").is_none(),
+            "artifact endpoint must be omitted when axp.artifact is disabled: {disc}"
+        );
+        assert!(
+            disc["endpoints"].get("channel_attach").is_none(),
+            "channel_attach endpoint must be omitted when axp.channel is disabled: {disc}"
+        );
+        let quickstart = disc["quickstart"].as_array().expect("quickstart array");
+        assert!(
+            quickstart
+                .iter()
+                .any(|s| s.as_str().is_some_and(|t| t.contains("x-axp-cu.desktop"))),
+            "expected x-axp-cu.desktop in quickstart: {disc}"
+        );
+        assert!(
+            quickstart
+                .iter()
+                .any(|s| s.as_str().is_some_and(|t| t.contains("desktop://scene"))),
+            "expected desktop://scene in quickstart: {disc}"
+        );
+
+        // 2. Workspace resources are rejected on session.open (allow_workspace_resources = false).
+        let ws_open = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "1.0.0",
+                "sandbox_tier": "dev-none",
+                "resources": [{ "kind": "workspace", "path": "/tmp" }],
+                "capabilities": []
+            }
+        })
+        .to_string();
+        let ws_resp = http_json(addr, "POST", "/", Some(&ws_open)).await;
+        assert!(
+            ws_resp.get("error").is_some(),
+            "workspace resource must be rejected: {ws_resp}"
+        );
+
+        // 3. First valid session succeeds; second hits max_sessions = 1.
+        let valid_open = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session.open",
+            "params": {
+                "protocol_version": "1.0.0",
+                "sandbox_tier": "dev-none",
+                "capabilities": []
+            }
+        })
+        .to_string();
+        let first = http_json(addr, "POST", "/", Some(&valid_open)).await;
+        assert!(
+            first["result"]["session_id"].is_string(),
+            "first session should succeed: {first}"
+        );
+
+        let second = http_json(addr, "POST", "/", Some(&valid_open)).await;
+        assert!(
+            second.get("error").is_some(),
+            "second session must fail at max_sessions=1: {second}"
+        );
+        assert_eq!(
+            second["error"]["data"]["details"]["reason"], "resource_limit",
+            "expected resource_limit error reason: {second}"
+        );
+        assert_eq!(
+            second["error"]["data"]["details"]["limit"], "max_sessions",
+            "expected max_sessions limit detail: {second}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn quickstart_session_open_executes_job_and_state_read_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let backend = Arc::new(
+            CuBackend::resolve(BackendArg::Auto, None, std::env::consts::OS).expect("backend"),
+        );
+        let plugins = axp_cu_core::PluginRegistry::new();
+        let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
+        let cu_provider = Arc::new(
+            build_cu_provider_with_options(
+                Arc::clone(&backend),
+                &plugins,
+                None,
+                Some(Arc::clone(&a11y_cache)),
+                true,
+            )
+            .expect("provider"),
+        );
+        let default_caps = default_cu_capabilities(&cu_provider).expect("default caps");
+        runtime.register_provider(cu_provider).expect("register");
+        let a11y_provider = Arc::new(
+            DesktopA11yProvider::new(Arc::clone(&a11y_cache))
+                .with_monitors(Arc::clone(&backend) as Arc<dyn ScreenCapture>),
+        );
+        runtime.state().register_provider("desktop", a11y_provider);
+
+        let args = Args::try_parse_from(["axp-cu-server", "--min-protocol-version", "1.0.0"])
+            .expect("parse args");
+        let policy = build_server_policy(&args, "test", &default_caps, None).expect("policy");
+        let app_state = AppState::with_runtime(runtime)
+            .try_with_policy(policy)
+            .expect("app state");
+        let router = axp_transport::build_router(app_state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        async fn http_json(
+            addr: SocketAddr,
+            method: &str,
+            path: &str,
+            extra_headers: &str,
+            body: Option<&str>,
+        ) -> serde_json::Value {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let payload = body.unwrap_or("");
+            let req = if body.is_some() {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            } else {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{extra_headers}Connection: close\r\n\r\n"
+                )
+            };
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.expect("read");
+            let raw = String::from_utf8(buf).expect("utf8");
+            let (_, body_str) = raw.split_once("\r\n\r\n").expect("http separator");
+            serde_json::from_str(body_str).expect("json body")
+        }
+
+        // 1. Fetch L0 discovery and extract the literal JSON-RPC payload from quickstart[0].
+        let disc = http_json(addr, "GET", "/", "", None).await;
+        let step0 = disc["quickstart"][0].as_str().expect("quickstart[0]");
+        let open_body = step0
+            .strip_prefix("POST / ")
+            .and_then(|rest| rest.split_once(" (").map(|(json, _)| json))
+            .expect("quickstart[0] JSON payload");
+
+        // 2. Execute the literal quickstart session.open payload.
+        let opened = http_json(addr, "POST", "/", "", Some(open_body)).await;
+        let session_id = opened["result"]["session_id"]
+            .as_str()
+            .expect("session_id")
+            .to_string();
+        let cap_token = opened["result"]["cap_token"]
+            .as_str()
+            .expect("cap_token")
+            .to_string();
+        let profiles = &opened["result"]["profiles"];
+        assert!(
+            profiles.get("axp.execution").is_some(),
+            "quickstart session must negotiate axp.execution: {opened}"
+        );
+        assert!(
+            profiles.get("axp.state").is_some(),
+            "quickstart session must negotiate axp.state: {opened}"
+        );
+        assert_eq!(
+            profiles["x-axp-cu.desktop"]["version"], "0.1",
+            "quickstart session must negotiate x-axp-cu.desktop: {opened}"
+        );
+
+        let auth_hdrs =
+            format!("Authorization: Bearer {cap_token}\r\nx-axp-session-id: {session_id}\r\n");
+
+        // 3. Verify job.start works on the quickstart-opened session (axp.execution).
+        let job_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "job.start",
+            "params": {
+                "kind": "capability",
+                "name": "ui_click",
+                "params": { "x": 10, "y": 20 },
+                "wait_ms": 5000
+            }
+        })
+        .to_string();
+        let job_resp = http_json(addr, "POST", "/", &auth_hdrs, Some(&job_body)).await;
+        assert!(
+            job_resp.get("error").is_none(),
+            "job.start must succeed on quickstart session: {job_resp}"
+        );
+
+        // 4. Verify state.read works on the quickstart-opened session (axp.state).
+        let state_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "state.read",
+            "params": { "uri": "desktop://monitors" }
+        })
+        .to_string();
+        let state_resp = http_json(addr, "POST", "/", &auth_hdrs, Some(&state_body)).await;
+        assert!(
+            state_resp.get("error").is_none(),
+            "state.read must succeed on quickstart session: {state_resp}"
         );
 
         server.abort();
