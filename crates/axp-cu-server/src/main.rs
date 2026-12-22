@@ -212,38 +212,30 @@ fn build_server_policy(
         enabled_profiles.push(axp_proto::PROFILE_CODE.to_owned());
     }
 
-    // Validate operator tool grants against unsupported wildcards (`tool:*`) and
-    // unknown tool typos when `default_caps` is populated, so a misspelled
-    // `--approve` or `--max-capability` fails loudly at startup instead of
-    // silently gating nothing.
-    let validate_operator_tool_grants = |flag: &str,
-                                         raw_caps: &[String]|
-     -> Result<
-        Vec<axp_proto::Capability>,
-        Box<dyn std::error::Error>,
-    > {
-        let mut wire = Vec::with_capacity(raw_caps.len());
-        for raw in raw_caps {
-            let cap = axp_core::RuntimeCapability::parse_str_strict(raw)
-                .map_err(|e| format!("invalid {flag} `{raw}`: {e}"))?;
-            if let axp_core::RuntimeCapability::Tool(name) = cap {
-                if name.contains('*') {
-                    return Err(format!(
-                            "invalid {flag} `{raw}`: wildcard tool patterns are not supported; list explicit `tool:<name>` grants"
-                        )
-                        .into());
-                }
-                if !default_caps.is_empty() && !default_caps.iter().any(|c| c.0 == *raw) {
+    // Validate operator tool grants against unknown tool typos when
+    // `default_caps` is populated (wildcards like `tool:*` are rejected
+    // natively by `axp_core::RuntimeCapability::parse_str_strict`).
+    let validate_operator_tool_grants =
+        |flag: &str,
+         raw_caps: &[String]|
+         -> Result<Vec<axp_proto::Capability>, Box<dyn std::error::Error>> {
+            let mut wire = Vec::with_capacity(raw_caps.len());
+            for raw in raw_caps {
+                let cap = axp_core::RuntimeCapability::parse_str_strict(raw)
+                    .map_err(|e| format!("invalid {flag} `{raw}`: {e}"))?;
+                if matches!(cap, axp_core::RuntimeCapability::Tool(_))
+                    && !default_caps.is_empty()
+                    && !default_caps.iter().any(|c| c.0 == *raw)
+                {
                     return Err(format!(
                         "unknown tool capability `{raw}` in {flag}: not registered by this server"
                     )
                     .into());
                 }
+                wire.push(axp_proto::Capability(raw.clone()));
             }
-            wire.push(axp_proto::Capability(raw.clone()));
-        }
-        Ok(wire)
-    };
+            Ok(wire)
+        };
 
     let max_wire = if args.max_capabilities.is_empty() {
         None
@@ -1840,6 +1832,284 @@ mod tests {
         assert!(
             state_resp.get("error").is_none(),
             "state.read must succeed on quickstart session: {state_resp}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_screen_capture_emits_native_image_content_block() {
+        use axp_cu_core::{
+            A11ySnapshot, BoxFuture, ClickButton, CuError, CuResult, ExecResult, Screenshot,
+            ShellExecutor,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct StubPngBackend;
+
+        impl ScreenCapture for StubPngBackend {
+            fn capture_screen(&self) -> BoxFuture<'_, CuResult<Screenshot>> {
+                Box::pin(async {
+                    let img = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
+                    let mut png = Vec::new();
+                    image::DynamicImage::ImageRgb8(img)
+                        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                        .expect("encode 4x4 png");
+                    Ok(Screenshot {
+                        bytes: png,
+                        mime_type: "image/png".to_owned(),
+                        width: Some(4),
+                        height: Some(4),
+                    })
+                })
+            }
+        }
+
+        impl InputInjector for StubPngBackend {
+            fn click(
+                &self,
+                _x: i32,
+                _y: i32,
+                _button: ClickButton,
+                _double: bool,
+            ) -> BoxFuture<'_, CuResult<ExecResult>> {
+                Box::pin(async { Err(CuError::Unsupported("stub".into())) })
+            }
+            fn type_text(
+                &self,
+                _text: &str,
+                _press_enter: bool,
+            ) -> BoxFuture<'_, CuResult<ExecResult>> {
+                Box::pin(async { Err(CuError::Unsupported("stub".into())) })
+            }
+            fn hotkey(&self, _keys: &[String]) -> BoxFuture<'_, CuResult<ExecResult>> {
+                Box::pin(async { Err(CuError::Unsupported("stub".into())) })
+            }
+            fn scroll(
+                &self,
+                _x: i32,
+                _y: i32,
+                _clicks: i32,
+            ) -> BoxFuture<'_, CuResult<ExecResult>> {
+                Box::pin(async { Err(CuError::Unsupported("stub".into())) })
+            }
+        }
+
+        impl ShellExecutor for StubPngBackend {
+            fn exec_shell(&self, _command: &str) -> BoxFuture<'_, CuResult<ExecResult>> {
+                Box::pin(async { Err(CuError::Unsupported("stub".into())) })
+            }
+        }
+
+        impl A11yReader for StubPngBackend {
+            fn read_a11y(&self) -> BoxFuture<'_, CuResult<A11ySnapshot>> {
+                Box::pin(async {
+                    Ok(A11ySnapshot {
+                        nodes: Vec::new(),
+                        truncated: false,
+                    })
+                })
+            }
+        }
+
+        let backend = Arc::new(StubPngBackend);
+        let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        let plugins = axp_cu_core::PluginRegistry::new();
+        let runtime = AxpRuntime::with_registry(ProviderRegistry::new());
+        let cu_provider = Arc::new(
+            build_cu_provider_with_options(
+                Arc::clone(&backend),
+                &plugins,
+                Some(media_cache),
+                None,
+                false,
+            )
+            .expect("provider"),
+        );
+        let default_caps = default_cu_capabilities(&cu_provider).expect("default caps");
+        runtime.register_provider(cu_provider).expect("register");
+
+        let args =
+            Args::try_parse_from(["axp-cu-server", "--min-protocol-version", "1.0.0", "--mcp"])
+                .expect("parse args");
+        let policy = build_server_policy(&args, "stub", &default_caps, None).expect("policy");
+        let app_state = AppState::with_runtime(runtime)
+            .try_with_policy(policy)
+            .expect("app state");
+        let router = axp_transport::build_router(app_state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        async fn post_mcp(
+            addr: SocketAddr,
+            session_id: Option<&str>,
+            body: &str,
+        ) -> (u16, Option<String>, serde_json::Value) {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let session_hdr = session_id
+                .map(|id| format!("Mcp-Session-Id: {id}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{}\r\n\
+                 Content-Type: application/json\r\n\
+                 Accept: application/json\r\n\
+                 MCP-Protocol-Version: 2025-06-18\r\n\
+                 {session_hdr}\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                addr.port(),
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.expect("read");
+            let raw = String::from_utf8(buf).expect("utf8");
+            let (head, body_str) = raw.split_once("\r\n\r\n").expect("http separator");
+            let status = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .expect("status");
+            let mcp_session = head.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("mcp-session-id") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            });
+            let json = serde_json::from_str(body_str).expect("json body");
+            (status, mcp_session, json)
+        }
+
+        let init_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0.1.0" }
+            }
+        })
+        .to_string();
+        let (st, mcp_sid, _) = post_mcp(addr, None, &init_body).await;
+        assert_eq!(st, 200);
+        let mcp_sid = mcp_sid.expect("Mcp-Session-Id");
+
+        let call_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "screen_capture", "arguments": {} }
+        })
+        .to_string();
+        let (call_st, _, call_json) = post_mcp(addr, Some(&mcp_sid), &call_body).await;
+        assert_eq!(call_st, 200);
+
+        let content = call_json["result"]["content"]
+            .as_array()
+            .expect("content array");
+        let img = content
+            .iter()
+            .find(|block| block["type"] == "image")
+            .expect("expected native MCP image content block");
+        assert_eq!(img["mimeType"], "image/png");
+        assert!(
+            img["data"].as_str().is_some_and(|s| !s.is_empty()),
+            "expected non-empty PNG base64: {img}"
+        );
+        assert!(
+            call_json["result"]["structuredContent"]
+                .get("image_base64")
+                .is_none(),
+            "image_base64 must be stripped from structuredContent: {call_json}"
+        );
+
+        // screen_observe(include_image: true) emits native JPEG image block.
+        let obs_on = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "screen_observe", "arguments": { "include_image": true } }
+        })
+        .to_string();
+        let (st, _, obs_on_json) = post_mcp(addr, Some(&mcp_sid), &obs_on).await;
+        assert_eq!(st, 200);
+        let obs_img = obs_on_json["result"]["content"]
+            .as_array()
+            .expect("content")
+            .iter()
+            .find(|block| block["type"] == "image")
+            .expect("expected native JPEG image block for screen_observe");
+        assert_eq!(obs_img["mimeType"], "image/jpeg");
+        assert!(
+            obs_on_json["result"]["structuredContent"]
+                .get("image_base64")
+                .is_none(),
+            "image_base64 must be stripped from screen_observe structuredContent"
+        );
+
+        // screen_observe(include_image: false) emits no image block and no image_omitted flag.
+        let obs_off = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "screen_observe", "arguments": { "include_image": false } }
+        })
+        .to_string();
+        let (st, _, obs_off_json) = post_mcp(addr, Some(&mcp_sid), &obs_off).await;
+        assert_eq!(st, 200);
+        assert!(
+            !obs_off_json["result"]["content"]
+                .as_array()
+                .expect("content")
+                .iter()
+                .any(|block| block["type"] == "image"),
+            "include_image=false must not emit image block: {obs_off_json}"
+        );
+        assert!(
+            obs_off_json["result"]["structuredContent"]
+                .get("image_omitted")
+                .is_none(),
+            "include_image=false must not set image_omitted: {obs_off_json}"
+        );
+
+        // screen_crop emits native PNG image block.
+        let crop_call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "screen_crop",
+                "arguments": { "x": 0, "y": 0, "w": 4, "h": 4, "coord_space": "image" }
+            }
+        })
+        .to_string();
+        let (st, _, crop_json) = post_mcp(addr, Some(&mcp_sid), &crop_call).await;
+        assert_eq!(st, 200);
+        let crop_img = crop_json["result"]["content"]
+            .as_array()
+            .expect("content")
+            .iter()
+            .find(|block| block["type"] == "image")
+            .expect("expected native PNG image block for screen_crop");
+        assert_eq!(crop_img["mimeType"], "image/png");
+        assert!(
+            crop_json["result"]["structuredContent"]
+                .get("image_base64")
+                .is_none(),
+            "image_base64 must be stripped from screen_crop structuredContent"
         );
 
         server.abort();

@@ -161,9 +161,9 @@ curl -sS -X POST http://127.0.0.1:7878/ \
 | `ui_release_all` | `—` | Release all currently held mouse buttons and keyboard keys |
 | `ui_scroll` | `x`, `y`, `clicks`, `coord_space?`, `image_width?`, `image_height?`, `frame_seq?`, `stale_mode?`, `verify_visual?`, `settle_ms?`, `max_wait_ms?`, `echo_crop?`, `diff_crop?` | Scroll at screen coordinates |
 | `shell_exec` | `command` | Execute a shell command in the target environment |
-| `screen_capture` | `—` | Capture a PNG screenshot (`{ mime_type, base64 }`) |
-| `screen_observe` | `q?`, `max_w?`, `since_seq?` | Capture a resized JPEG frame and optional tile delta with sequence metadata |
-| `screen_crop` | `x`, `y`, `w`, `h`, `q?`, `seq?`, `coord_space?`, `image_width?`, `image_height?` | Crop a region from the current or cached `seq` frame |
+| `screen_capture` | `—` | Capture a full-screen screenshot (PNG, or compressed to JPEG automatically when larger than 4 MiB so MCP clients receive a native image) |
+| `screen_observe` | `q?`, `max_w?`, `include_image?` | Capture a resized JPEG screenshot (delivered as a native image over MCP when `include_image` is true) along with display geometry, cursor position, and active window details |
+| `screen_crop` | `x`, `y`, `w`, `h`, `coord_space?`, `image_width?`, `image_height?`, `frame_seq?`, `allow_recapture?`, `grid?`, `format?`, `q?` | Crop a region from the current or a recent frame with an optional coordinate ruler (delivered as a native image over MCP; images over 4 MiB are omitted by MCP) |
 | `screen_monitors` | `—` | List connected monitors with IDs, names, primary flag, and `DisplayGeometry` |
 | `ui_a11y_invoke` | `node_id` | Invoke the default accessibility action on a node without stealing focus |
 | `ui_a11y_set_value` | `node_id`, `text` | Set text/value on an editable accessibility node without stealing focus |

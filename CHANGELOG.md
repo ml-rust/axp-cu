@@ -6,6 +6,20 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-22
+
+### Added
+- **Native image responses over MCP.** Desktop and browser screenshots (`screen_capture`, `screen_observe`, `screen_crop`, and `browser_screenshot`) are now delivered as native MCP image blocks instead of raw base64 text, keeping tool responses compact and directly viewable by MCP clients.
+- **JPEG quality option for browser screenshots.** `browser_screenshot` now accepts an optional `quality` setting (`1`–`100`) when capturing JPEG images so full-page captures stay fast and lightweight.
+- **Automatic compression for oversized full-screen captures.** Full-screen screenshots larger than 4 MiB (such as 4K or Retina PNGs) are automatically compressed to JPEG so MCP clients still receive a clear image instead of having it dropped.
+
+### Changed
+- **Upgraded to AXP 1.0.0-beta.6.** Updated the underlying AXP runtime and transport for native MCP image handling, stricter wildcard rejection in tool permissions, and richer execution context.
+- **Consistent screenshot response format.** All desktop and browser screenshot tools now use the same `mime_type` and `image_base64` fields, and large image encoding now runs on background worker threads so the server stays responsive during captures.
+
+### Fixed
+- **Accurate screenshot documentation.** Updated the API and plugin guides so `screen_observe`, `screen_crop`, and `browser_screenshot` list their real options and explain native MCP image delivery.
+
 ## [0.19.0] - 2026-12-21
 
 ### Added

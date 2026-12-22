@@ -68,7 +68,7 @@ struct ScreenObservePayload {
     cursor: Option<CursorState>,
     active_window: Option<WindowInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    base64: Option<String>,
+    image_base64: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -82,7 +82,7 @@ struct ScreenCropPayload {
     crop_origin: (f64, f64),
     logical_rect: Rect,
     physical_rect: Rect,
-    base64: String,
+    image_base64: String,
 }
 
 #[derive(Serialize)]
@@ -118,6 +118,71 @@ fn map_cu_err(err: CuError) -> AxpError {
             reason: other.to_string(),
         },
     }
+}
+
+/// Maximum inline image size (4 MiB) accepted for native MCP image blocks.
+const INLINE_IMAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Payload size above which base64 encoding is offloaded to `spawn_blocking`.
+const BLOCKING_BASE64_THRESHOLD_BYTES: usize = 256 * 1024;
+
+fn reencode_oversized_image_to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let encode_jpeg = |src: &image::DynamicImage, quality: u8| -> Option<Vec<u8>> {
+        let rgb = src.to_rgb8();
+        let mut out = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+        encoder.encode_image(&rgb).ok()?;
+        Some(out)
+    };
+    if let Some(jpeg) = encode_jpeg(&img, 85)
+        && jpeg.len() <= INLINE_IMAGE_MAX_BYTES
+    {
+        return Some(jpeg);
+    }
+    let resized = if img.width() > 1920 {
+        let new_h = ((u64::from(img.height()) * 1920) / u64::from(img.width())).max(1) as u32;
+        img.resize(1920, new_h, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    encode_jpeg(&resized, 75)
+}
+
+async fn encode_screenshot_for_tool(
+    bytes: Vec<u8>,
+    mime_type: String,
+) -> Result<(String, String), AxpError> {
+    if bytes.len() <= BLOCKING_BASE64_THRESHOLD_BYTES {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        return Ok((mime_type, encoded));
+    }
+    tokio::task::spawn_blocking(move || {
+        if bytes.len() > INLINE_IMAGE_MAX_BYTES
+            && let Some(jpeg) = reencode_oversized_image_to_jpeg(&bytes)
+        {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+            return ("image/jpeg".to_owned(), encoded);
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        (mime_type, encoded)
+    })
+    .await
+    .map_err(|e| AxpError::ExecutionFailed {
+        reason: format!("screenshot encoding task failed: {e}"),
+    })
+}
+
+async fn encode_bytes_base64(bytes: bytes::Bytes) -> Result<String, AxpError> {
+    if bytes.len() <= BLOCKING_BASE64_THRESHOLD_BYTES {
+        return Ok(base64::engine::general_purpose::STANDARD.encode(bytes.as_ref()));
+    }
+    tokio::task::spawn_blocking(move || {
+        base64::engine::general_purpose::STANDARD.encode(bytes.as_ref())
+    })
+    .await
+    .map_err(|e| AxpError::ExecutionFailed {
+        reason: format!("base64 encoding task failed: {e}"),
+    })
 }
 
 fn require_i32_range(args: &Value, field: &str, min: i64, max: i64) -> Result<i32, AxpError> {
@@ -2154,8 +2219,8 @@ where
         let b = Arc::clone(&backend);
         builder = builder.capability_with_meta(
             "screen_capture",
-            "Capture a PNG screenshot of the Ubuntu desktop",
-            "screen_capture() -> { mime_type: string, base64: string }",
+            "Capture a PNG screenshot of the desktop",
+            "screen_capture() -> { mime_type: string, image_base64: string }",
             json!({
                 "type": "object",
                 "properties": {}
@@ -2166,10 +2231,11 @@ where
                 let b = Arc::clone(&b);
                 Box::pin(async move {
                     let shot = b.capture_screen().await.map_err(map_cu_err)?;
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(&shot.bytes);
+                    let (mime_type, encoded) =
+                        encode_screenshot_for_tool(shot.bytes, shot.mime_type).await?;
                     InProcessOutput::json(&json!({
-                        "mime_type": shot.mime_type,
-                        "base64": encoded
+                        "mime_type": mime_type,
+                        "image_base64": encoded
                     }))
                 })
             },
@@ -2229,12 +2295,12 @@ where
                     let (img_w, img_h) = observed_image_dims(frame.width, frame.height, max_w);
                     cache.record_served_dims(frame.seq, img_w, img_h);
 
-                    let base64 = if include_image {
+                    let image_base64 = if include_image {
                         let jpeg = cache
                             .get_encoded_jpeg(&frame, q, max_w)
                             .await
                             .map_err(|e| AxpError::ExecutionFailed { reason: e })?;
-                        Some(base64::engine::general_purpose::STANDARD.encode(jpeg.as_ref()))
+                        Some(encode_bytes_base64(jpeg).await?)
                     } else {
                         None
                     };
@@ -2258,7 +2324,7 @@ where
                         display: frame.display,
                         cursor,
                         active_window,
-                        base64,
+                        image_base64,
                     })
                 })
             },
@@ -2350,15 +2416,19 @@ where
                         format,
                     };
                     let seq = frame.seq;
-                    let crop = tokio::task::spawn_blocking(move || crop_frame(&frame, req))
-                        .await
-                        .map_err(|e| AxpError::ExecutionFailed {
-                            reason: format!("crop task failed: {e}"),
-                        })?
-                        .map_err(|err| match err {
-                            CropError::InvalidParams(msg) => invalid_params(msg),
-                            CropError::EncodeFailed(msg) => AxpError::ExecutionFailed { reason: msg },
-                        })?;
+                    let (crop, image_base64) = tokio::task::spawn_blocking(move || {
+                        let crop = crop_frame(&frame, req)?;
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(&crop.bytes);
+                        Ok::<_, CropError>((crop, encoded))
+                    })
+                    .await
+                    .map_err(|e| AxpError::ExecutionFailed {
+                        reason: format!("crop task failed: {e}"),
+                    })?
+                    .map_err(|err| match err {
+                        CropError::InvalidParams(msg) => invalid_params(msg),
+                        CropError::EncodeFailed(msg) => AxpError::ExecutionFailed { reason: msg },
+                    })?;
 
                     InProcessOutput::json(&ScreenCropPayload {
                         seq,
@@ -2370,7 +2440,7 @@ where
                         crop_origin: crop.crop_origin,
                         logical_rect: crop.logical_rect,
                         physical_rect: crop.physical_rect,
-                        base64: base64::engine::general_purpose::STANDARD.encode(&crop.bytes),
+                        image_base64,
                     })
                 })
             },
@@ -2700,6 +2770,9 @@ mod tests {
         )
         .expect("dry-run provider builds");
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Arc::new(std::collections::BTreeMap::new()),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -3118,6 +3191,9 @@ mod tests {
         .expect("provider");
 
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Arc::new(std::collections::BTreeMap::new()),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -3177,6 +3253,9 @@ mod tests {
         .expect("dry-run provider");
 
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Arc::new(std::collections::BTreeMap::new()),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -3223,6 +3302,7 @@ mod tests {
         );
         let shot_json = shot_out.result.expect("shot json result");
         assert_eq!(shot_json["mime_type"], json!("image/png"));
+        assert!(shot_json["image_base64"].is_string());
     }
 
     struct FailingCaptureBackend;
@@ -3286,6 +3366,9 @@ mod tests {
         .expect("provider");
 
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Arc::new(std::collections::BTreeMap::new()),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -3454,6 +3537,9 @@ mod tests {
         .expect("provider");
 
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Arc::new(std::collections::BTreeMap::new()),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -3476,6 +3562,7 @@ mod tests {
         assert_eq!(obs["image_height"], json!(50));
         assert_eq!(obs["cursor"]["x"], json!(100));
         assert_eq!(obs["active_window"]["title"], json!("Editor"));
+        assert!(obs["image_base64"].is_string());
 
         // screen_crop with grid=true returns gutter_px=28 and encoded PNG.
         let crop_out = provider
@@ -3490,6 +3577,7 @@ mod tests {
             .expect("json");
         assert_eq!(crop_out["gutter_px"], json!(28));
         assert_eq!(crop_out["seq"], json!(1));
+        assert!(crop_out["image_base64"].is_string());
 
         // norm1000 (500.0, 500.0) -> logical (-100 + 500, 0 + 250) = (400, 250).
         provider
@@ -3654,6 +3742,9 @@ mod tests {
         .expect("provider");
 
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Arc::new(std::collections::BTreeMap::new()),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -3840,6 +3931,9 @@ mod tests {
         )
         .expect("provider");
         let ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Arc::new(std::collections::BTreeMap::new()),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -3984,6 +4078,9 @@ mod tests {
         .expect("provider");
 
         let dry_ctx = axp_core::InvocationContext {
+            session_id: axp_proto::SessionId("s_test".to_owned()),
+            job_id: axp_proto::JobId("j_test".to_owned()),
+            session_extensions: Arc::new(std::collections::BTreeMap::new()),
             workspace: None,
             cwd: None,
             effective_capabilities: axp_core::CapabilitySet::default(),
@@ -4190,5 +4287,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_screenshot_falls_back_to_jpeg_under_4mib() {
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([40, 80, 120]));
+        let mut png = Vec::with_capacity(INLINE_IMAGE_MAX_BYTES + 1024);
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode png");
+        // Pad past the 4 MiB threshold after IEND so the PNG stays valid and fast to decode.
+        png.resize(INLINE_IMAGE_MAX_BYTES + 64, 0);
+
+        let (mime_type, b64) = encode_screenshot_for_tool(png, "image/png".to_owned())
+            .await
+            .expect("encode oversized screenshot");
+        assert_eq!(mime_type, "image/jpeg");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64");
+        assert!(decoded.len() <= INLINE_IMAGE_MAX_BYTES);
+        assert!(
+            decoded.starts_with(&[0xFF, 0xD8, 0xFF]),
+            "expected JPEG header"
+        );
     }
 }

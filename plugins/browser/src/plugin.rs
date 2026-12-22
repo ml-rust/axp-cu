@@ -188,11 +188,12 @@ impl CuPlugin for BrowserPlugin {
             },
             PluginCapabilitySpec {
                 name: "browser_screenshot".into(),
-                description: "Capture a PNG or JPEG screenshot of a browser tab as base64.".into(),
+                description: "Capture a PNG or JPEG screenshot of a browser tab, with optional JPEG quality and full-page mode.".into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "format": { "type": "string", "enum": ["png", "jpeg"] },
+                        "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
                         "full_page": { "type": "boolean" },
                         "target_id": { "type": "string" },
                         "cdp_url": { "type": "string" },
@@ -633,6 +634,20 @@ impl BrowserPlugin {
                 "unsupported screenshot format '{format}'; expected 'png' or 'jpeg'"
             )));
         }
+        let quality = match params.get("quality") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let q = v.as_u64().ok_or_else(|| {
+                    CuError::InvalidInput("quality must be an integer between 1 and 100".into())
+                })?;
+                if !(1..=100).contains(&q) {
+                    return Err(CuError::InvalidInput(
+                        "quality must be an integer between 1 and 100".into(),
+                    ));
+                }
+                Some(q)
+            }
+        };
         let full_page = optional_bool(params, "full_page")?.unwrap_or(false);
 
         let deadline = Instant::now() + timeout;
@@ -640,25 +655,34 @@ impl BrowserPlugin {
             .open_session(cdp_url, target_id, deadline, timeout)
             .await?;
         let rem = remaining_or_timeout(deadline, timeout, "browser_screenshot")?;
+        let mut cdp_params = json!({
+            "format": format,
+            "captureBeyondViewport": full_page,
+        });
+        if format == "jpeg"
+            && let Some(q) = quality
+        {
+            cdp_params["quality"] = json!(q);
+        }
         let resp = session
-            .call(
-                "Page.captureScreenshot",
-                json!({
-                    "format": format,
-                    "captureBeyondViewport": full_page,
-                }),
-                rem,
-            )
+            .call("Page.captureScreenshot", cdp_params, rem)
             .await?;
 
         let data = resp.get("data").and_then(Value::as_str).ok_or_else(|| {
             CuError::Protocol("CDP Page.captureScreenshot response missing 'data'".into())
         })?;
 
+        let mime_type = if format == "jpeg" {
+            "image/jpeg"
+        } else {
+            "image/png"
+        };
+
         Ok(json!({
             "target_id": resolved_id,
             "format": format,
-            "data": data,
+            "mime_type": mime_type,
+            "image_base64": data,
         }))
     }
 
@@ -1234,7 +1258,31 @@ mod tests {
             )
             .await
             .expect("screenshot");
-        assert_eq!(shot["data"], "iVBORw0KGgo=");
+        assert_eq!(shot["mime_type"], "image/png");
+        assert_eq!(shot["image_base64"], "iVBORw0KGgo=");
+
+        let jpeg_shot = plugin
+            .invoke(
+                "browser_screenshot",
+                json!({ "cdp_url": cdp_url, "format": "jpeg", "quality": 80 }),
+                &shell,
+            )
+            .await
+            .expect("jpeg screenshot");
+        assert_eq!(jpeg_shot["mime_type"], "image/jpeg");
+        assert_eq!(jpeg_shot["image_base64"], "iVBORw0KGgo=");
+
+        assert!(
+            plugin
+                .invoke(
+                    "browser_screenshot",
+                    json!({ "cdp_url": cdp_url, "format": "jpeg", "quality": 0 }),
+                    &shell,
+                )
+                .await
+                .is_err(),
+            "quality 0 must be rejected"
+        );
 
         // 8. browser_wait
         let waited = plugin

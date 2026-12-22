@@ -20,7 +20,7 @@ Official plugins live under `plugins/` and are decoupled from `crates/axp-cu-ser
     - `browser_click` — click by CSS selector, Shadow DOM piercing selector, or viewport coordinates
     - `browser_type` — type text into a selector or focused element
     - `browser_eval` — evaluate JavaScript with bounded output size
-    - `browser_screenshot` — capture a PNG or JPEG screenshot of a tab
+    - `browser_screenshot` — capture a PNG or JPEG screenshot of a tab (supports `full_page` and optional JPEG `quality`; delivered as a native image over MCP up to 4 MiB)
     - `browser_wait` — wait for a CSS selector or JavaScript condition
 - `plugins/voice` (`axp-cu-plugin-voice`) provides `VoicePlugin`, an opt-in plugin (enable via `--plugin voice`) for local speech-to-text, multi-engine neural TTS, VAD, and semantic end-of-turn detection (`voxr`):
   - **Server feature flags (`axp-cu-server`)**: `plugin-voice` (base plugin), `plugin-voice-whisper`, `plugin-voice-tts` (VITS/MMS-TTS), `plugin-voice-kokoro`, `plugin-voice-voxcpm`, `plugin-voice-vad`, `plugin-voice-smart-turn`, `plugin-voice-wgpu`, and `plugin-voice-full` (all voice backends except `wgpu`).
