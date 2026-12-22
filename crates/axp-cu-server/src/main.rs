@@ -427,41 +427,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     runtime.state().register_provider("desktop", a11y_provider);
 
-    let (a11y_tx, mut a11y_rx) = tokio::sync::mpsc::channel(64);
+    let (a11y_tx, a11y_rx) = tokio::sync::mpsc::channel(64);
     let _a11y_sub = match backend.subscribe_a11y_events(a11y_tx) {
         Ok(Some(sub)) => {
             let push_cache = Arc::clone(&a11y_cache);
-            tokio::spawn(async move {
-                const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
-                const COOLDOWN: std::time::Duration = std::time::Duration::from_millis(450);
-
-                while a11y_rx.recv().await.is_some() {
-                    // Coalesce bursty events with a 120 ms trailing debounce.
-                    loop {
-                        tokio::select! {
-                            biased;
-                            recv = a11y_rx.recv() => {
-                                if recv.is_none() {
-                                    return;
-                                }
-                            }
-                            () = tokio::time::sleep(DEBOUNCE) => break,
-                        }
-                    }
-
-                    if push_cache.is_refreshing() {
-                        continue;
-                    }
-                    if let Some(last) = push_cache.last_refresh_completed()
-                        && last.elapsed() < COOLDOWN
-                    {
-                        continue;
-                    }
-
-                    push_cache.invalidate();
-                    let _ = push_cache.get_or_refresh().await;
-                }
-            });
+            tokio::spawn(a11y_cache::refresh_on_push_events(a11y_rx, push_cache));
             Some(sub)
         }
         Ok(None) | Err(_) => None,

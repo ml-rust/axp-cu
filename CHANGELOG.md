@@ -6,6 +6,9 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Fixed
+- **Accessibility tree no longer goes stale after windows open or close.** OS accessibility events that arrived while the tree was being refreshed, or within 450 ms afterwards, were dropped, so `desktop://a11y` could keep serving a tree without a newly opened window until the next event or action. These events are now deferred to a follow-up refresh, with a growing delay when refreshes find nothing new.
+
 ## [0.20.0] - 2026-12-22
 
 ### Added

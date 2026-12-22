@@ -3,10 +3,11 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use axp_cu_core::{
-    A11yFilter, A11yReader, A11ySnapshot, CompactA11ySnapshot, CuResult, compact_a11y_snapshot,
-    hash_a11y_snapshot,
+    A11yEvent, A11yFilter, A11yReader, A11ySnapshot, CompactA11ySnapshot, CuResult,
+    compact_a11y_snapshot, hash_a11y_snapshot,
 };
 
 const MAX_HISTORY: usize = 16;
@@ -117,8 +118,8 @@ impl<B> A11yCache<B> {
     }
 
     /// Returns `true` if a refresh is currently in progress.
-    #[must_use]
-    pub fn is_refreshing(&self) -> bool {
+    #[cfg(test)]
+    fn is_refreshing(&self) -> bool {
         self.refresh_lock.try_lock().is_err()
     }
 
@@ -204,16 +205,68 @@ impl<B: A11yReader + Send + Sync + 'static> A11yCache<B> {
     }
 }
 
+/// Quiet period that coalesces a burst of accessibility events into one refresh.
+const PUSH_DEBOUNCE: Duration = Duration::from_millis(120);
+/// Minimum gap between a completed refresh and the next push-driven refresh.
+const PUSH_COOLDOWN: Duration = Duration::from_millis(450);
+/// Upper bound for the cooldown while refreshes keep finding an unchanged tree.
+const PUSH_COOLDOWN_MAX: Duration = Duration::from_millis(900);
+
+/// Refreshes `cache` whenever the OS reports accessibility changes on `events`.
+///
+/// Events that arrive during a refresh or its cooldown are deferred, never dropped:
+/// the last event of a burst may be the only signal that a window opened or closed.
+/// Reading the tree can itself emit events on some platforms, so the cooldown doubles
+/// while push-driven refreshes find nothing new and resets once the tree changes.
+pub(crate) async fn refresh_on_push_events<B: A11yReader + Send + Sync + 'static>(
+    mut events: tokio::sync::mpsc::Receiver<A11yEvent>,
+    cache: Arc<A11yCache<B>>,
+) {
+    let mut cooldown = PUSH_COOLDOWN;
+    while events.recv().await.is_some() {
+        loop {
+            tokio::select! {
+                biased;
+                recv = events.recv() => {
+                    if recv.is_none() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(PUSH_DEBOUNCE) => break,
+            }
+        }
+
+        if let Some(last) = cache.last_refresh_completed() {
+            tokio::time::sleep(cooldown.saturating_sub(last.elapsed())).await;
+        }
+        // The refresh below covers everything reported so far.
+        while events.try_recv().is_ok() {}
+
+        let seq_before = cache.latest_seq();
+        // Invalidating also covers a refresh already in flight: it captured an older
+        // generation, so `get_or_refresh` waits for it and then reads the tree again.
+        cache.invalidate();
+        let _ = cache.get_or_refresh().await;
+        cooldown = if cache.latest_seq() == seq_before {
+            (cooldown * 2).min(PUSH_COOLDOWN_MAX)
+        } else {
+            PUSH_COOLDOWN
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use axp_cu_core::{A11yNode, A11yReader, A11ySnapshot, BoxFuture, CuResult};
+    use axp_cu_core::{
+        A11yEvent, A11yEventKind, A11yNode, A11yReader, A11ySnapshot, BoxFuture, CuResult,
+    };
     use tokio::sync::Notify;
 
-    use super::{A11yCache, MAX_HISTORY};
+    use super::{A11yCache, MAX_HISTORY, refresh_on_push_events};
 
     struct MockA11y {
         snapshot: Mutex<A11ySnapshot>,
@@ -456,5 +509,85 @@ mod tests {
         let _ = cache.get_or_refresh().await.expect("initial refresh");
         assert!(cache.last_refresh_completed().is_some());
         assert!(!cache.is_refreshing());
+    }
+
+    fn window_event() -> A11yEvent {
+        A11yEvent {
+            kind: A11yEventKind::WindowActivated,
+            timestamp_ms: 0,
+            app_name: None,
+            detail: None,
+        }
+    }
+
+    async fn wait_for_seq(cache: &A11yCache<MockA11y>, seq: u64) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cache.latest_seq() != seq {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("push event must refresh the cache");
+    }
+
+    #[tokio::test]
+    async fn push_event_during_cooldown_is_deferred_not_dropped() {
+        let backend = Arc::new(MockA11y::new(snap_with_button("Before")));
+        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let task = tokio::spawn(refresh_on_push_events(rx, Arc::clone(&cache)));
+
+        cache.get_or_refresh().await.expect("initial read");
+        // A window opens right after that refresh and nothing else happens afterwards.
+        backend.set_snapshot(snap_with_button("After"));
+        tx.send(window_event()).await.expect("send event");
+
+        wait_for_seq(&cache, 2).await;
+        let entry = cache.get_or_refresh().await.expect("cached read");
+        assert_eq!(entry.raw.nodes[0].name, "After");
+
+        drop(tx);
+        task.await.expect("refresh task ends with its event source");
+    }
+
+    #[tokio::test]
+    async fn push_event_during_refresh_is_deferred_not_dropped() {
+        let backend = Arc::new(MockA11y::with_delay(
+            snap_with_button("Before"),
+            Duration::from_millis(300),
+        ));
+        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let _task = tokio::spawn(refresh_on_push_events(rx, Arc::clone(&cache)));
+
+        let reader = Arc::clone(&cache);
+        let in_flight = tokio::spawn(async move { reader.get_or_refresh().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send(window_event()).await.expect("send event");
+
+        in_flight.await.expect("join").expect("in-flight read");
+        backend.set_snapshot(snap_with_button("After"));
+        wait_for_seq(&cache, 2).await;
+    }
+
+    #[tokio::test]
+    async fn self_triggered_push_events_back_off() {
+        let backend = Arc::new(MockA11y::new(snap_with_button("Same")));
+        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let _task = tokio::spawn(refresh_on_push_events(rx, Arc::clone(&cache)));
+
+        // Emulate a backend whose every read emits another event.
+        let mut seen = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        tx.send(window_event()).await.expect("send event");
+        while std::time::Instant::now() < deadline {
+            if backend.read_count() > seen {
+                seen = backend.read_count();
+                tx.send(window_event()).await.expect("send event");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(backend.read_count() <= 4, "{} reads", backend.read_count());
     }
 }
