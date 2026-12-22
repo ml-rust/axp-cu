@@ -318,6 +318,33 @@ pub(crate) fn verify_session_live(app_state: &AppState, session_id: &str, cap_to
     )
 }
 
+/// Requires a live session (`Authorization: Bearer <cap_token>` + `X-Axp-Session-Id`)
+/// on every route it wraps, matching the `/ws/session` handshake.
+pub(crate) async fn session_guard_middleware(
+    State(app_state): State<AppState>,
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    if req.uri().query().is_some_and(query_has_forbidden_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "cap_token query parameter is forbidden",
+        )
+            .into_response();
+    }
+    let Some((session_id, cap_token)) = extract_bearer_and_session(req.headers()) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "missing Authorization Bearer or X-Axp-Session-Id header",
+        )
+            .into_response();
+    };
+    if !verify_session_live(&app_state, &session_id, &cap_token) {
+        return (StatusCode::UNAUTHORIZED, "invalid or expired session").into_response();
+    }
+    next.run(req).await
+}
+
 /// HTTP upgrade handler for `GET /ws/session`.
 pub async fn ws_session_handler<B>(
     State(state): State<WsSessionState<B>>,

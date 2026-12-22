@@ -162,6 +162,24 @@ fn resolve_bootstrap_token(args: &Args) -> Result<Option<String>, Box<dyn std::e
     }
 }
 
+/// Requires a live session on `/media/*` when the operator configured a bootstrap token.
+///
+/// Without a token any client that can reach the listener may already open a session,
+/// so tokenless loopback servers keep serving frames directly.
+fn guard_media_routes(
+    media_routes: axum::Router,
+    app_state: &AppState,
+    require_session: bool,
+) -> axum::Router {
+    if !require_session {
+        return media_routes;
+    }
+    media_routes.layer(axum::middleware::from_fn_with_state(
+        app_state.clone(),
+        ws::session_guard_middleware,
+    ))
+}
+
 fn build_server_policy(
     args: &Args,
     backend_label: &str,
@@ -497,9 +515,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend: Arc::clone(&backend),
     };
     let allowed_hosts = Arc::new(app_state.policy.allowed_hosts.clone());
-    let custom_routes = media::media_router_with_allowed_origins(
-        Arc::clone(&media_cache),
-        Arc::new(app_state.policy.channel_allowed_origins.clone()),
+    let custom_routes = guard_media_routes(
+        media::media_router_with_allowed_origins(
+            Arc::clone(&media_cache),
+            Arc::new(app_state.policy.channel_allowed_origins.clone()),
+        ),
+        &app_state,
+        bootstrap_token.is_some(),
     )
     .merge(ws::ws_router(ws_state))
     .merge(channel::channel_router(channel_state))
@@ -1406,6 +1428,95 @@ mod tests {
         let empty_host = Args::try_parse_from(["axp-cu-server", "--host-id", "   "])
             .expect("parse blank host-id");
         assert!(build_server_policy(&empty_host, "test", &[], None).is_err());
+    }
+
+    #[tokio::test]
+    async fn media_routes_require_session_when_bootstrap_token_is_set() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let app_state = AppState::with_runtime(AxpRuntime::new())
+            .try_with_policy(ServerPolicy::default().with_allow_dev_none(true))
+            .expect("policy");
+        let cap_token = axp_core::CapToken::generate().expect("token");
+        app_state
+            .sessions
+            .open(
+                axp_proto::SessionId("sess-1".to_string()),
+                None,
+                axp_proto::EnforcementTier::DevNone,
+                axp_core::CapabilitySet::default(),
+                cap_token.clone(),
+            )
+            .expect("open session");
+
+        const PATHS: [&str; 5] = [
+            "/media/screen.jpg",
+            "/media/crop?x=0&y=0&w=8&h=8",
+            "/media/delta",
+            "/media/history",
+            "/media/stream",
+        ];
+
+        async fn serve(app_state: &AppState, require_session: bool) -> SocketAddr {
+            // Stub handlers keep the test independent of a real display.
+            let media_routes = PATHS.iter().fold(axum::Router::new(), |router, path| {
+                let route = path.split('?').next().expect("route");
+                router.route(route, axum::routing::get(|| async { "frame" }))
+            });
+            let router = guard_media_routes(media_routes, app_state, require_session);
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            addr
+        }
+
+        async fn status(addr: SocketAddr, path: &str, auth: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.expect("read");
+            String::from_utf8_lossy(&buf)
+                .split(' ')
+                .nth(1)
+                .unwrap_or_default()
+                .to_string()
+        }
+
+        let good = format!(
+            "Authorization: Bearer {}\r\nX-Axp-Session-Id: sess-1\r\n",
+            cap_token.expose()
+        );
+        let wrong = "Authorization: Bearer wrong\r\nX-Axp-Session-Id: sess-1\r\n";
+
+        let guarded = serve(&app_state, true).await;
+        for path in PATHS {
+            assert_eq!(
+                status(guarded, path, "").await,
+                "401",
+                "{path} without auth"
+            );
+            assert_eq!(
+                status(guarded, path, wrong).await,
+                "401",
+                "{path} wrong token"
+            );
+            assert_eq!(
+                status(guarded, path, &good).await,
+                "200",
+                "{path} live session"
+            );
+        }
+        assert_eq!(
+            status(guarded, "/media/screen.jpg?cap_token=leak", &good).await,
+            "401"
+        );
+
+        let open = serve(&app_state, false).await;
+        assert_eq!(status(open, "/media/screen.jpg", "").await, "200");
     }
 
     #[tokio::test]

@@ -200,6 +200,8 @@ Native `axp.channel` 0.1 WebSocket endpoint using `axp_proto`'s RFC 0003 binary 
 
 ## Binary media plane
 
+When a bootstrap token is configured (`--bootstrap-token` or `AXP_BOOTSTRAP_TOKEN`), every `/media/*` request must send the `Authorization: Bearer <cap_token>` and `X-Axp-Session-Id` headers of a live session (query-string tokens are rejected); otherwise the server returns `401`. Loopback servers without a bootstrap token serve these endpoints without authentication.
+
 | Endpoint | Query parameters | Purpose |
 | :--- | :--- | :--- |
 | `GET /media/screen.jpg` | `q` (`1..=100`, default `75`), `max_w` (`64..=3840`, default `1280`), `monitor` (optional monitor ID) | Cached resized JPEG frame with `ETag: "<seq>"`, `Cache-Control: no-cache`, `X-Frame-Seq`, `X-Image-Width`, `X-Image-Height`, and `X-Display-*` geometry headers (`If-None-Match` returns `304 Not Modified`); when `monitor=<id>` is set, bypasses primary cache and returns the target monitor's JPEG, weak monitor `ETag`, and monitor `X-Display-*` headers |

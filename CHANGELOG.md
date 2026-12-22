@@ -6,6 +6,9 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Fixed
+- **Media endpoints now honor the bootstrap token.** When `--bootstrap-token` (or `AXP_BOOTSTRAP_TOKEN`) is set, `/media/screen.jpg`, `/media/crop`, `/media/delta`, `/media/history`, and `/media/stream` require the same `Authorization: Bearer <cap_token>` and `X-Axp-Session-Id` headers as `/ws/session`. Previously they returned screen content to any client that could reach the listener. Servers started without a bootstrap token are unchanged.
+
 ## [0.20.0] - 2026-12-22
 
 ### Added
