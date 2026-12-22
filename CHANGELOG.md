@@ -9,6 +9,7 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 ### Fixed
 - **Windows number boxes and fields such as "Shipping" show their value again.** The accessibility tree hides values of PIN fields, but matched the letters "pin" anywhere in the control type or label. Every `Spinner` control and labels such as "Shipping" or "Opinion" therefore appeared empty. "pin" now has to start or end a word ("PIN", "userpin", "PinCode"), and ordinary words such as "Shipping" and "Pinned" do not count. An edit field with "pin" elsewhere in its label is also hidden while it holds 4 to 8 digits. Password fields stay hidden.
 - **Accessibility events on Linux survive a slow or restarted accessibility service.** The event listener registered once, at server start, with 250 ms per call. If the service was busy or not running yet, or its bus connection closed later, the server received no accessibility events until it was restarted, so `desktop://a11y` could miss newly opened windows. The listener now keeps trying in the background and refreshes the tree after it connects.
+- **Accessibility tree no longer goes stale after windows open or close.** OS accessibility events that arrived while the tree was being refreshed, or within 450 ms afterwards, were dropped, so `desktop://a11y` could keep serving a tree without a newly opened window until the next event or action. These events are now deferred to a follow-up refresh, with a growing delay when refreshes find nothing new.
 
 ## [0.20.0] - 2026-12-22
 
