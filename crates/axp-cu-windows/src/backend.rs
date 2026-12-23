@@ -102,7 +102,7 @@ impl WindowsBackend {
             match tokio::task::spawn_blocking(move || crate::native::mouse_move(&enigo, x, y)).await
             {
                 Ok(Ok(res)) => return Ok(res),
-                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                Ok(Err(err)) if !matches!(err, CuError::Unsupported(_)) => return Err(err),
                 _ => {}
             }
         }
@@ -122,7 +122,7 @@ impl WindowsBackend {
                     self.record_button_down(button);
                     return Ok(res);
                 }
-                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                Ok(Err(err)) if !matches!(err, CuError::Unsupported(_)) => return Err(err),
                 _ => {}
             }
         }
@@ -142,7 +142,7 @@ impl WindowsBackend {
                     self.record_button_up(button);
                     return Ok(res);
                 }
-                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                Ok(Err(err)) if !matches!(err, CuError::Unsupported(_)) => return Err(err),
                 _ => {}
             }
         }
@@ -164,7 +164,7 @@ impl WindowsBackend {
                     self.record_button_up(button);
                     return Ok(res);
                 }
-                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                Ok(Err(err)) if !matches!(err, CuError::Unsupported(_)) => return Err(err),
                 _ => {}
             }
         }
@@ -185,7 +185,7 @@ impl WindowsBackend {
                     self.record_key_down(key);
                     return Ok(res);
                 }
-                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                Ok(Err(err)) if !matches!(err, CuError::Unsupported(_)) => return Err(err),
                 _ => {}
             }
         }
@@ -206,7 +206,7 @@ impl WindowsBackend {
                     self.record_key_up(key);
                     return Ok(res);
                 }
-                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                Ok(Err(err)) if !matches!(err, CuError::Unsupported(_)) => return Err(err),
                 _ => {}
             }
         }
@@ -226,7 +226,7 @@ impl WindowsBackend {
             .await
             {
                 Ok(Ok(res)) => return Ok(res),
-                Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                Ok(Err(err)) if !matches!(err, CuError::Unsupported(_)) => return Err(err),
                 _ => {}
             }
         }
@@ -641,7 +641,7 @@ impl InputInjector for WindowsBackend {
                 .await
                 {
                     Ok(Ok(res)) => return Ok(res),
-                    Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                    Ok(Err(err)) if !matches!(err, CuError::Unsupported(_)) => return Err(err),
                     _ => {}
                 }
             }
@@ -705,7 +705,7 @@ impl InputInjector for WindowsBackend {
                 .await
                 {
                     Ok(Ok(res)) => return Ok(res),
-                    Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                    Ok(Err(err)) if !matches!(err, CuError::Unsupported(_)) => return Err(err),
                     _ => {}
                 }
             }
@@ -733,7 +733,7 @@ impl InputInjector for WindowsBackend {
                 .await
                 {
                     Ok(Ok(res)) => return Ok(res),
-                    Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                    Ok(Err(err)) if !matches!(err, CuError::Unsupported(_)) => return Err(err),
                     _ => {}
                 }
             }
@@ -762,7 +762,7 @@ impl InputInjector for WindowsBackend {
                 .await
                 {
                     Ok(Ok(res)) => return Ok(res),
-                    Ok(Err(err @ CuError::InvalidInput(_))) => return Err(err),
+                    Ok(Err(err)) if !matches!(err, CuError::Unsupported(_)) => return Err(err),
                     _ => {}
                 }
             }
