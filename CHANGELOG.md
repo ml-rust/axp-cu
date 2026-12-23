@@ -6,6 +6,9 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Fixed
+- **Windows number boxes and fields such as "Shipping" show their value again.** The accessibility tree hides values of PIN fields, but matched the letters "pin" anywhere in the control type or label. Every `Spinner` control and labels such as "Shipping" or "Opinion" therefore appeared empty. "pin" now has to start or end a word ("PIN", "userpin", "PinCode"), and ordinary words such as "Shipping" and "Pinned" do not count. An edit field with "pin" elsewhere in its label is also hidden while it holds 4 to 8 digits. Password fields stay hidden.
+
 ## [0.20.0] - 2026-12-22
 
 ### Added

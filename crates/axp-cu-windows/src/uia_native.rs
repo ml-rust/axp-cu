@@ -132,7 +132,24 @@ pub fn map_control_type_name(name: &str) -> &'static str {
     }
 }
 
+/// Ordinary words that contain "pin" and do not make a control a PIN field.
+const ORDINARY_PIN_WORDS: [&str; 9] = [
+    "shipping",
+    "shopping",
+    "mapping",
+    "opinion",
+    "typing",
+    "spinner",
+    "pinterest",
+    "pineapple",
+    "pinned",
+];
+
 /// Returns `true` if the control is a password or secure input field whose value must be redacted.
+///
+/// `control_name` is the control type or the label. "pin" counts at the start or end of a word
+/// ("PIN", "userpin", "PinCode"), except in [`ORDINARY_PIN_WORDS`], so that `Spinner` controls
+/// and labels such as "Shipping" keep their values.
 #[must_use]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn is_password_control(is_password: bool, control_name: &str) -> bool {
@@ -140,7 +157,63 @@ pub fn is_password_control(is_password: bool, control_name: &str) -> bool {
         return true;
     }
     let lower = control_name.to_ascii_lowercase();
-    lower.contains("password") || lower.contains("passcode") || lower.contains("pin")
+    lower.contains("password") || lower.contains("passcode") || contains_pin_word(control_name)
+}
+
+/// Returns `true` for an edit field that holds 4 to 8 digits and has "pin" anywhere in its
+/// label, apart from [`ORDINARY_PIN_WORDS`].
+///
+/// UI Automation does not expose which input a field accepts, so the value itself is checked.
+#[must_use]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn is_pin_like_value(role: &str, name: &str, value: &str) -> bool {
+    role == "edit"
+        && (4..=8).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && words(name).any(|word| without_ordinary_words(word).contains("pin"))
+}
+
+fn words(name: &str) -> impl Iterator<Item = &str> {
+    name.split(|c: char| !c.is_alphabetic())
+}
+
+/// Lower-cases `word` and replaces the ordinary words in it with spaces.
+fn without_ordinary_words(word: &str) -> String {
+    let word = word.to_lowercase();
+    // Only as a whole word: "userspin" is more likely a PIN than a spin.
+    if word == "spin" {
+        return String::new();
+    }
+    ORDINARY_PIN_WORDS
+        .iter()
+        .fold(word, |rest, ordinary| rest.replace(ordinary, " "))
+}
+
+/// Looks for a PIN word in `name`, split at non-letters and at camel-case boundaries.
+fn contains_pin_word(name: &str) -> bool {
+    let is_pin = |word: &str| {
+        without_ordinary_words(word)
+            .split(' ')
+            .any(|part| part.starts_with("pin") || part.ends_with("pin"))
+    };
+    words(name).any(|word| {
+        let chars: Vec<char> = word.chars().collect();
+        let starts_word = |i: usize| {
+            chars[i].is_uppercase()
+                && (chars[i - 1].is_lowercase()
+                    || chars.get(i + 1).is_some_and(|next| next.is_lowercase()))
+        };
+        let mut start = 0;
+        for i in 1..chars.len() {
+            if starts_word(i) {
+                if is_pin(&chars[start..i].iter().collect::<String>()) {
+                    return true;
+                }
+                start = i;
+            }
+        }
+        is_pin(word) || is_pin(&chars[start..].iter().collect::<String>())
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -157,7 +230,8 @@ mod imp {
     use uiautomation::{UIAutomation, UIElement};
 
     use super::{
-        build_node_ref_map, is_editable_uia_node, is_password_control, map_control_type_name,
+        build_node_ref_map, is_editable_uia_node, is_password_control, is_pin_like_value,
+        map_control_type_name,
     };
     use crate::a11y::{DEFAULT_MAX_A11Y_BYTES, DEFAULT_MAX_A11Y_NODES};
 
@@ -517,7 +591,7 @@ mod imp {
         let is_pwd = elem.is_password().unwrap_or(false);
         let redact = is_password_control(is_pwd, &control_name)
             || (!name.is_empty() && is_password_control(false, &name));
-        let text = if redact {
+        let mut text = if redact {
             String::new()
         } else {
             elem.get_property_value(UIProperty::ValueValue)
@@ -526,6 +600,9 @@ mod imp {
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default()
         };
+        if is_pin_like_value(&role, &name, &text) {
+            text.clear();
+        }
         let (x, y, w, h) = elem
             .get_bounding_rectangle()
             .ok()
@@ -674,7 +751,7 @@ mod imp {
             let redact = is_password_control(is_pwd, &control_name)
                 || (!name.is_empty() && is_password_control(false, &name));
 
-            let text = if redact {
+            let mut text = if redact {
                 String::new()
             } else {
                 elem.get_cached_property_value(UIProperty::ValueValue)
@@ -683,6 +760,9 @@ mod imp {
                     .map(|s| s.trim().to_string())
                     .unwrap_or_default()
             };
+            if is_pin_like_value(&role, &name, &text) {
+                text.clear();
+            }
 
             let (x, y, w, h) = elem
                 .get_cached_bounding_rectangle()
@@ -837,7 +917,8 @@ mod tests {
     use axp_cu_core::A11yNode;
 
     use super::{
-        build_node_ref_map, is_editable_uia_node, is_password_control, map_control_type_name,
+        build_node_ref_map, is_editable_uia_node, is_password_control, is_pin_like_value,
+        map_control_type_name,
     };
 
     #[test]
@@ -856,6 +937,80 @@ mod tests {
         assert!(is_password_control(false, "PasswordBox"));
         assert!(is_password_control(false, "Enter PIN"));
         assert!(!is_password_control(false, "Username"));
+    }
+
+    #[test]
+    fn pin_is_only_redacted_as_a_word() {
+        for name in [
+            "PIN",
+            "Pin:",
+            "6-digit pin",
+            "PIN code",
+            "PinCode",
+            "PinBox",
+            "PinEntry",
+            "UserPin",
+            "card_pin2",
+            "userpin",
+            "userspin",
+            "cardpin",
+            "atmpin",
+            "newpin",
+            "oldpin",
+            "mypin",
+            "loginpin",
+            "confirmpin",
+            "debitpin",
+            "nombor pin",
+            "no pin",
+            "kod pin",
+            "Shipping PIN",
+            "shippingpin",
+        ] {
+            for name in [name.to_string(), name.to_uppercase(), name.to_lowercase()] {
+                assert!(is_password_control(false, &name), "{name}");
+            }
+        }
+        assert!(is_password_control(false, "UserPinEntry"));
+    }
+
+    #[test]
+    fn ordinary_words_with_pin_are_not_redacted() {
+        for name in [
+            "Spinner",
+            "Spin",
+            "Shipping",
+            "Shipping address",
+            "Shopping",
+            "Mapping",
+            "Opinion",
+            "Typing",
+            "Typing speed",
+            "Pinterest",
+            "Pineapple",
+            "Pinned",
+        ] {
+            for name in [name.to_string(), name.to_uppercase(), name.to_lowercase()] {
+                assert!(!is_password_control(false, &name), "{name}");
+                assert!(!is_pin_like_value("edit", &name, "50480"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn short_digit_values_are_redacted_in_pin_edit_fields() {
+        for value in ["1234", "123456", "12345678"] {
+            assert!(is_pin_like_value("edit", "userpinentry", value), "{value}");
+            assert!(
+                is_pin_like_value("edit", "shippingpincode", value),
+                "{value}"
+            );
+        }
+        for value in ["", "123", "123456789", "12a4"] {
+            assert!(!is_pin_like_value("edit", "userpinentry", value), "{value}");
+        }
+        assert!(!is_pin_like_value("static-text", "userpinentry", "1234"));
+        assert!(!is_pin_like_value("edit", "Postcode", "50480"));
     }
 
     #[test]
