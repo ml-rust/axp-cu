@@ -454,9 +454,12 @@ impl<B: A11yReader + ScreenCapture + Send + Sync + 'static> StateProvider
 
         // A tree that is only old may still be the same. Read it again before comparing, so an
         // unchanged desktop keeps its scene number and does not repeat the text recognition.
+        let mut a11y_error = None;
         if self.a11y_cache.is_only_old() {
             let a11y_cache = Arc::clone(&self.a11y_cache);
-            let _ = run_sync_in_runtime(async move { a11y_cache.get_or_refresh().await });
+            a11y_error =
+                run_sync_in_runtime(async move { a11y_cache.get_or_refresh().await.err() })
+                    .flatten();
         }
 
         {
@@ -502,7 +505,13 @@ impl<B: A11yReader + ScreenCapture + Send + Sync + 'static> StateProvider
             run_sync_in_runtime(async move {
                 let (frame_res, a11y_res, active_window, cursor) = tokio::join!(
                     media_cache.get_or_refresh(),
-                    a11y_cache.get_or_refresh(),
+                    async {
+                        // Do not wait a second time for an application that does not answer.
+                        match a11y_error {
+                            Some(err) => Err(err),
+                            None => a11y_cache.get_or_refresh().await,
+                        }
+                    },
                     backend.active_window(),
                     backend.cursor_state(),
                 );
@@ -601,7 +610,7 @@ impl<B: A11yReader + ScreenCapture + Send + Sync + 'static> StateProvider
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use axp_core::StateProvider;
@@ -1061,6 +1070,7 @@ mod tests {
         a11y: Mutex<A11ySnapshot>,
         raw_calls: AtomicUsize,
         a11y_calls: AtomicUsize,
+        a11y_fails: AtomicBool,
         active_window_calls: AtomicUsize,
         cursor_calls: AtomicUsize,
     }
@@ -1072,6 +1082,7 @@ mod tests {
                 a11y: Mutex::new(a11y),
                 raw_calls: AtomicUsize::new(0),
                 a11y_calls: AtomicUsize::new(0),
+                a11y_fails: AtomicBool::new(false),
                 active_window_calls: AtomicUsize::new(0),
                 cursor_calls: AtomicUsize::new(0),
             }
@@ -1130,7 +1141,13 @@ mod tests {
         fn read_a11y(&self) -> axp_cu_core::BoxFuture<'_, axp_cu_core::CuResult<A11ySnapshot>> {
             self.a11y_calls.fetch_add(1, Ordering::SeqCst);
             let a11y = self.a11y.lock().expect("a11y lock").clone();
-            Box::pin(async move { Ok(a11y) })
+            let fails = self.a11y_fails.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if fails {
+                    return Err(axp_cu_core::CuError::Backend("no answer".to_string()));
+                }
+                Ok(a11y)
+            })
         }
     }
 
@@ -1151,6 +1168,30 @@ mod tests {
             let boxes = self.boxes.clone();
             Box::pin(async move { Ok(boxes) })
         }
+    }
+
+    #[test]
+    fn scene_reads_a_failing_tree_only_once() {
+        let backend = Arc::new(CountingSceneBackend::new(
+            make_modal_frame(320, 180),
+            A11ySnapshot {
+                nodes: vec![],
+                truncated: false,
+            },
+        ));
+        let max_age = std::time::Duration::from_millis(300);
+        let provider = DesktopSceneProvider::new(
+            Arc::clone(&backend),
+            Arc::new(MediaCache::new(Arc::clone(&backend))),
+            Arc::new(A11yCache::new(Arc::clone(&backend)).with_max_age(max_age)),
+            None,
+        );
+        provider.read("desktop://scene").expect("initial scene");
+        std::thread::sleep(max_age);
+
+        backend.a11y_fails.store(true, Ordering::SeqCst);
+        provider.read("desktop://scene").expect("scene");
+        assert_eq!(backend.a11y_calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
