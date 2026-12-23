@@ -115,7 +115,7 @@ curl -sS -X POST http://127.0.0.1:7878/ \
 
 ### 4. Read desktop accessibility state (`state.read`)
 
-`axp-cu-server` caches accessibility snapshots (with proactive invalidation and OS push events) and serves five URIs:
+`axp-cu-server` caches accessibility snapshots for up to one second (with proactive invalidation and OS push events). After a window moves, reads can return the old positions until then. The server serves five URIs:
 
 | URI | Payload | Purpose |
 | :--- | :--- | :--- |
