@@ -4062,7 +4062,8 @@ mod tests {
             set_values: std::sync::Mutex::new(Vec::new()),
         });
         let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
-        let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let a11y_cache =
+            Arc::new(A11yCache::new(Arc::clone(&backend)).with_max_age(std::time::Duration::MAX));
 
         let f1 = media_cache.get_or_refresh().await.expect("warm media");
         let _ = a11y_cache.get_or_refresh().await.expect("warm a11y");

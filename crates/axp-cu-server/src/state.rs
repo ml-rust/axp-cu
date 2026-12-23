@@ -452,6 +452,13 @@ impl<B: A11yReader + ScreenCapture + Send + Sync + 'static> StateProvider
     fn read(&self, uri: &str) -> Option<StateEntry> {
         let (format, ocr_mode, since) = parse_scene_uri(uri)?;
 
+        // A tree that is only old may still be the same. Read it again before comparing, so an
+        // unchanged desktop keeps its scene number and does not repeat the text recognition.
+        if self.a11y_cache.is_only_old() {
+            let a11y_cache = Arc::clone(&self.a11y_cache);
+            let _ = run_sync_in_runtime(async move { a11y_cache.get_or_refresh().await });
+        }
+
         {
             let guard = self.scene_state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = guard.last.as_ref()
@@ -731,7 +738,8 @@ mod tests {
             truncated: false,
         };
         let backend = Arc::new(MockA11yBackend::new(snap1));
-        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let cache =
+            Arc::new(A11yCache::new(Arc::clone(&backend)).with_max_age(std::time::Duration::MAX));
         let provider = DesktopA11yProvider::new(Arc::clone(&cache));
 
         // 1. Raw URI preserves all nodes (backwards-compatible) and warms cache.
@@ -1146,6 +1154,50 @@ mod tests {
     }
 
     #[test]
+    fn scene_stays_unchanged_when_only_the_tree_got_old() {
+        let backend = Arc::new(CountingSceneBackend::new(
+            make_modal_frame(320, 180),
+            A11ySnapshot {
+                nodes: vec![],
+                truncated: false,
+            },
+        ));
+        let ocr = Arc::new(CountingOcrEngine {
+            boxes: vec![],
+            calls: AtomicUsize::new(0),
+        });
+        let max_age = std::time::Duration::from_millis(300);
+        let provider = DesktopSceneProvider::new(
+            Arc::clone(&backend),
+            Arc::new(MediaCache::new(Arc::clone(&backend))),
+            Arc::new(A11yCache::new(Arc::clone(&backend)).with_max_age(max_age)),
+            Some(ocr.clone()),
+        );
+        let first = provider.read("desktop://scene").expect("initial scene");
+        assert_eq!(first.revision, 1);
+        std::thread::sleep(max_age);
+
+        let again = provider.read("desktop://scene?since=1").expect("scene");
+        assert_eq!(
+            again.value,
+            serde_json::json!({ "seq": 1, "unchanged": true })
+        );
+        assert_eq!(backend.a11y_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.active_window_calls.load(Ordering::SeqCst), 1);
+
+        // A real change after the same wait still gives a new scene.
+        *backend.a11y.lock().expect("a11y lock") = A11ySnapshot {
+            nodes: vec![node("push-button", "OK", "", 100, 100)],
+            truncated: false,
+        };
+        std::thread::sleep(max_age);
+        let changed = provider.read("desktop://scene?since=1").expect("scene");
+        assert_eq!(changed.revision, 2);
+        assert!(changed.value.get("unchanged").is_none());
+    }
+
+    #[test]
     fn desktop_scene_since_short_circuits_and_invalidation_busts_cache() {
         let backend = Arc::new(CountingSceneBackend::new(
             make_modal_frame(320, 180),
@@ -1155,7 +1207,8 @@ mod tests {
             },
         ));
         let media_cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
-        let a11y_cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let a11y_cache =
+            Arc::new(A11yCache::new(Arc::clone(&backend)).with_max_age(std::time::Duration::MAX));
         let ocr = Arc::new(CountingOcrEngine {
             boxes: vec![axp_cu_reactive::OcrBox {
                 text: "Continue".to_string(),

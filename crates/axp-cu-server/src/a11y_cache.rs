@@ -12,6 +12,12 @@ use axp_cu_core::{
 
 const MAX_HISTORY: usize = 16;
 
+/// Age after which a snapshot is read again even if nothing invalidated it.
+///
+/// Platforms do not report every change: a moved window, or text an
+/// application updates by itself, may not produce an event.
+const MAX_SNAPSHOT_AGE: Duration = Duration::from_secs(1);
+
 /// Cached accessibility snapshot pair (raw and compact) with sequence number and content hash.
 #[derive(Debug, Clone)]
 pub struct CachedA11y {
@@ -32,6 +38,18 @@ struct A11yCacheState {
     last_refresh_completed: Option<std::time::Instant>,
 }
 
+impl A11yCacheState {
+    /// Returns `true` if the latest snapshot covers `target_gen` and is recent enough to serve.
+    fn is_fresh(&self, target_gen: u64, max_age: Duration) -> bool {
+        self.captured_gen >= target_gen && !self.is_old(max_age)
+    }
+
+    fn is_old(&self, max_age: Duration) -> bool {
+        self.last_refresh_completed
+            .is_none_or(|at| at.elapsed() >= max_age)
+    }
+}
+
 /// Single-flight accessibility snapshot cache with bounded history and proactive invalidation.
 pub struct A11yCache<B> {
     backend: Arc<B>,
@@ -40,6 +58,7 @@ pub struct A11yCache<B> {
     invalidation_gen: AtomicU64,
     filter: A11yFilter,
     seq_tx: tokio::sync::watch::Sender<u64>,
+    max_age: Duration,
 }
 
 impl<B> A11yCache<B> {
@@ -65,7 +84,15 @@ impl<B> A11yCache<B> {
             invalidation_gen: AtomicU64::new(1),
             filter,
             seq_tx,
+            max_age: MAX_SNAPSHOT_AGE,
         }
+    }
+
+    /// Sets another age limit, for tests that must not depend on how fast the machine is.
+    #[cfg(test)]
+    pub(crate) fn with_max_age(mut self, max_age: Duration) -> Self {
+        self.max_age = max_age;
+        self
     }
 
     /// Subscribes to sequence number updates whenever a new accessibility snapshot is published.
@@ -76,7 +103,8 @@ impl<B> A11yCache<B> {
 
     fn fresh_snapshot(&self, target_gen: u64) -> Option<CachedA11y> {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        (state.captured_gen >= target_gen)
+        state
+            .is_fresh(target_gen, self.max_age)
             .then(|| state.history.back().cloned())
             .flatten()
     }
@@ -112,9 +140,18 @@ impl<B> A11yCache<B> {
     pub fn latest_fresh_seq(&self) -> Option<u64> {
         let target_gen = self.invalidation_gen.load(Ordering::Acquire);
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        (state.captured_gen >= target_gen)
+        state
+            .is_fresh(target_gen, self.max_age)
             .then(|| state.history.back().map(|entry| entry.seq))
             .flatten()
+    }
+
+    /// Returns `true` if nothing invalidated the latest snapshot but it is too old to serve.
+    #[must_use]
+    pub fn is_only_old(&self) -> bool {
+        let target_gen = self.invalidation_gen.load(Ordering::Acquire);
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state.captured_gen >= target_gen && state.is_old(self.max_age)
     }
 
     /// Returns `true` if a refresh is currently in progress.
@@ -132,7 +169,7 @@ impl<B> A11yCache<B> {
 }
 
 impl<B: A11yReader + Send + Sync + 'static> A11yCache<B> {
-    /// Returns the current cached snapshot or refreshes once if empty or dirty.
+    /// Returns the current cached snapshot or refreshes once if empty, dirty, or too old.
     ///
     /// Concurrent callers share a single-flight lock so at most one backend
     /// `read_a11y()` executes for a dirty generation.
@@ -330,9 +367,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn change_without_an_event_is_visible_once_the_snapshot_is_old() {
+        let backend = Arc::new(MockA11y::new(snap_with_button("Working")));
+        let cache = A11yCache::new(Arc::clone(&backend));
+        let first = cache.get_or_refresh().await.expect("initial read");
+
+        backend.set_snapshot(snap_with_button("Finished"));
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        assert!(cache.is_only_old());
+        assert!(cache.try_get_fresh().is_none(), "old snapshot served");
+        let second = cache.get_or_refresh().await.expect("read after a pause");
+        assert_eq!(second.raw.nodes[0].name, "Finished");
+        assert!(second.seq > first.seq);
+    }
+
+    #[tokio::test]
     async fn warm_sync_fast_path_returns_fresh_without_backend_call() {
         let backend = Arc::new(MockA11y::new(snap_with_button("Save")));
-        let cache = A11yCache::new(Arc::clone(&backend));
+        let cache = A11yCache::new(Arc::clone(&backend)).with_max_age(Duration::MAX);
 
         assert!(cache.try_get_fresh().is_none());
         assert_eq!(cache.latest_seq(), 0);
@@ -353,7 +406,7 @@ mod tests {
             snap_with_button("Run"),
             Duration::from_millis(30),
         ));
-        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)).with_max_age(Duration::MAX));
 
         let mut tasks = Vec::new();
         for _ in 0..8 {
@@ -373,7 +426,7 @@ mod tests {
     #[tokio::test]
     async fn seq_stays_stable_when_unchanged_and_bumps_when_changed() {
         let backend = Arc::new(MockA11y::new(snap_with_button("Open")));
-        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)).with_max_age(Duration::MAX));
 
         let first = cache.get_or_refresh().await.expect("first read");
         assert_eq!(first.seq, 1);
@@ -437,7 +490,7 @@ mod tests {
             first_entered: Arc::clone(&first_entered),
             release_first: Arc::clone(&release_first),
         });
-        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)).with_max_age(Duration::MAX));
 
         let c1 = Arc::clone(&cache);
         let first_task = tokio::spawn(async move { c1.get_or_refresh().await });
@@ -474,7 +527,7 @@ mod tests {
     #[tokio::test]
     async fn bounded_history_evicts_oldest_entries_beyond_max_history() {
         let backend = Arc::new(MockA11y::new(snap_with_button("Btn-0")));
-        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)));
+        let cache = Arc::new(A11yCache::new(Arc::clone(&backend)).with_max_age(Duration::MAX));
 
         let total = MAX_HISTORY + 4;
         for i in 1..=total {
