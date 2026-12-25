@@ -654,6 +654,27 @@ async fn render_echo_on_frame(
     Ok((Some(b64), Some(rect)))
 }
 
+/// Fails the job when the input tool of the backend failed, so that the caller is not told that the
+/// action was done.
+fn check_input(exec: &ExecResult) -> axp_core::Result<()> {
+    if exec.returncode == 0 && !exec.status.eq_ignore_ascii_case("error") {
+        return Ok(());
+    }
+    let detail = [&exec.error, &exec.output, &exec.status]
+        .into_iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    Err(AxpError::ExecutionFailed {
+        reason: format!("input failed (exit code {}): {detail}", exec.returncode),
+    })
+}
+
+fn input_output(exec: &ExecResult) -> axp_core::Result<InProcessOutput> {
+    check_input(exec)?;
+    InProcessOutput::json(exec)
+}
+
 async fn finalize_action<B>(
     exec: ExecResult,
     media_cache: Option<&Arc<MediaCache<B>>>,
@@ -664,6 +685,10 @@ async fn finalize_action<B>(
 where
     B: ScreenCapture + A11yReader + Send + Sync + 'static,
 {
+    if let Err(err) = check_input(&exec) {
+        invalidate_caches(media_cache, a11y_cache);
+        return Err(err);
+    }
     if opts.verify_visual {
         // Suppress MediaCache invalidate_and_prefetch(): capture_post_frame_for_verify
         // already updates MediaCache with the settled post_frame.
@@ -1300,7 +1325,7 @@ where
                         .mouse_move(target.input_x, target.input_y)
                         .await
                         .map_err(map_cu_err)?;
-                    InProcessOutput::json(&res)
+                    input_output(&res)
                 })
             },
         );
@@ -1332,7 +1357,7 @@ where
                         return dry_run_output("ui_mouse_move_rel", args);
                     }
                     let res = b.mouse_move_rel(dx, dy).await.map_err(map_cu_err)?;
-                    InProcessOutput::json(&res)
+                    input_output(&res)
                 })
             },
         );
@@ -1400,7 +1425,7 @@ where
                         .await
                         .map_err(map_cu_err)?;
                     invalidate_caches(mc.as_ref(), ac.as_ref());
-                    InProcessOutput::json(&res)
+                    input_output(&res)
                 })
             },
         );
@@ -1468,7 +1493,7 @@ where
                         .await
                         .map_err(map_cu_err)?;
                     invalidate_caches(mc.as_ref(), ac.as_ref());
-                    InProcessOutput::json(&res)
+                    input_output(&res)
                 })
             },
         );
@@ -1935,7 +1960,7 @@ where
                     }
                     let res = b.key_down(key).await.map_err(map_cu_err)?;
                     invalidate_caches(mc.as_ref(), ac.as_ref());
-                    InProcessOutput::json(&res)
+                    input_output(&res)
                 })
             },
         );
@@ -1970,7 +1995,7 @@ where
                     }
                     let res = b.key_up(key).await.map_err(map_cu_err)?;
                     invalidate_caches(mc.as_ref(), ac.as_ref());
-                    InProcessOutput::json(&res)
+                    input_output(&res)
                 })
             },
         );
@@ -2001,7 +2026,7 @@ where
                     }
                     let res = b.release_all_inputs().await.map_err(map_cu_err)?;
                     invalidate_caches(mc.as_ref(), ac.as_ref());
-                    InProcessOutput::json(&res)
+                    input_output(&res)
                 })
             },
         );
@@ -3157,6 +3182,21 @@ mod tests {
         fn read_a11y(&self) -> BoxFuture<'_, CuResult<axp_cu_core::A11ySnapshot>> {
             Box::pin(async { unreachable!() })
         }
+    }
+
+    #[test]
+    fn a_failed_input_command_fails_the_job() {
+        let exec = |status: &str, error: &str, returncode| ExecResult {
+            status: status.to_string(),
+            output: String::new(),
+            error: error.to_string(),
+            returncode,
+        };
+        assert!(input_output(&exec("ok", "", 0)).is_ok());
+        assert!(input_output(&exec("error", "", 0)).is_err());
+        let err = input_output(&exec("error", "Can't open display\n", 1))
+            .expect_err("exit code 1 must fail");
+        assert!(err.to_string().contains("Can't open display"), "{err}");
     }
 
     #[tokio::test]
