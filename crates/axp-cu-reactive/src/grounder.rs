@@ -168,7 +168,7 @@ mod tests {
 
     fn block_on_ready<F: Future>(fut: F) -> F::Output {
         let mut cx = Context::from_waker(Waker::noop());
-        let mut pinned = Box::pin(fut);
+        let mut pinned = std::pin::pin!(fut);
         match pinned.as_mut().poll(&mut cx) {
             Poll::Ready(out) => out,
             Poll::Pending => panic!("GridGrounder future unexpectedly returned Pending"),
