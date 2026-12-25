@@ -58,6 +58,11 @@ fn ok_exec_result() -> ExecResult {
     }
 }
 
+/// Runs `op` with the shared input injector.
+///
+/// [`CuError::Unsupported`] means that nothing was sent, so the caller may use the PowerShell
+/// fallback. Every other error must be returned: the fallback would repeat input that was already
+/// sent, and it cannot tell whether Windows accepted it, for example on a locked screen.
 pub(crate) fn with_enigo<T>(
     slot: &Mutex<Option<Enigo>>,
     op: impl FnOnce(&mut Enigo) -> CuResult<T>,
@@ -70,7 +75,7 @@ pub(crate) fn with_enigo<T>(
             release_keys_when_dropped: false,
             ..Settings::default()
         })
-        .map_err(|err| CuError::Backend(format!("enigo initialization failed: {err}")))?;
+        .map_err(|err| CuError::Unsupported(format!("enigo initialization failed: {err}")))?;
         *guard = Some(instance);
     }
     match guard.as_mut() {
@@ -466,7 +471,7 @@ fn map_enigo_key(key: &str) -> CuResult<Key> {
         });
     }
 
-    Err(CuError::Backend(format!(
+    Err(CuError::Unsupported(format!(
         "unsupported Windows native hotkey key: {key:?}"
     )))
 }
@@ -619,24 +624,26 @@ pub(crate) fn hotkey(slot: &Mutex<Option<Enigo>>, keys: &[String]) -> CuResult<E
         mapped.push(map_enigo_key(key)?);
     }
 
-    with_enigo(slot, |enigo| {
-        let mut pressed = Vec::with_capacity(mapped.len());
-        for &key in &mapped {
-            if let Err(err) = enigo.key(key, Direction::Press) {
-                for &held in pressed.iter().rev() {
-                    let _ = enigo.key(held, Direction::Release);
-                }
-                return Err(CuError::Backend(format!("enigo key press failed: {err}")));
-            }
-            pressed.push(key);
+    with_enigo(slot, |enigo| press_and_release(enigo, &mapped))
+}
+
+fn press_and_release(keyboard: &mut impl Keyboard, keys: &[Key]) -> CuResult<ExecResult> {
+    let mut pressed = Vec::with_capacity(keys.len());
+    let mut first_err = None;
+    for &key in keys {
+        if let Err(err) = keyboard.key(key, Direction::Press) {
+            first_err = Some(CuError::Backend(format!("enigo key press failed: {err}")));
+            break;
         }
-        for &key in pressed.iter().rev() {
-            enigo
-                .key(key, Direction::Release)
-                .map_err(|err| CuError::Backend(format!("enigo key release failed: {err}")))?;
+        pressed.push(key);
+    }
+    // Release every key even if one release fails, so that no modifier stays held down.
+    for &key in pressed.iter().rev() {
+        if let Err(err) = keyboard.key(key, Direction::Release) {
+            first_err.get_or_insert(CuError::Backend(format!("enigo key release failed: {err}")));
         }
-        Ok(ok_exec_result())
-    })
+    }
+    first_err.map_or_else(|| Ok(ok_exec_result()), Err)
 }
 
 /// Moves the cursor to `(x, y)` and scrolls the vertical mouse wheel via Win32 `SendInput`.
@@ -664,6 +671,59 @@ pub(crate) fn scroll(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records key events and fails the release of one key.
+    struct FakeKeyboard {
+        fail_release_of: Key,
+        events: Vec<(Key, Direction)>,
+    }
+
+    impl Keyboard for FakeKeyboard {
+        fn fast_text(&mut self, _text: &str) -> enigo::InputResult<Option<()>> {
+            Ok(None)
+        }
+
+        fn text(&mut self, _text: &str) -> enigo::InputResult<()> {
+            Ok(())
+        }
+
+        fn key(&mut self, key: Key, direction: Direction) -> enigo::InputResult<()> {
+            self.events.push((key, direction));
+            if direction == Direction::Release && key == self.fail_release_of {
+                return Err(enigo::InputError::Simulate("blocked"));
+            }
+            Ok(())
+        }
+
+        fn raw(&mut self, _keycode: u16, _direction: Direction) -> enigo::InputResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hotkey_releases_every_key_when_one_release_fails() {
+        let mut keyboard = FakeKeyboard {
+            fail_release_of: Key::Delete,
+            events: Vec::new(),
+        };
+        let keys = [Key::Control, Key::Shift, Key::Delete];
+        assert!(press_and_release(&mut keyboard, &keys).is_err());
+        for key in keys {
+            assert!(
+                keyboard.events.contains(&(key, Direction::Release)),
+                "{key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_unknown_key_may_use_the_fallback() {
+        assert!(matches!(map_enigo_key("f13"), Err(CuError::Unsupported(_))));
+        assert!(matches!(
+            map_enigo_key(" \t"),
+            Err(CuError::InvalidInput(_))
+        ));
+    }
 
     #[test]
     fn map_enigo_key_aliases_and_space() {
