@@ -620,34 +620,60 @@ pub fn build_key_ps(key: &str, down: bool) -> CuResult<String> {
     ))
 }
 
-/// Builds a PowerShell script that sets the clipboard via `Set-Clipboard` and pastes `ctrl+v`.
+/// Builds a PowerShell script that sets the clipboard, checks that it holds `text`, and pastes it.
+///
+/// Any failure before the paste ends the script with an error: pasting anyway would insert, and
+/// with `press_enter` send, whatever the clipboard held before.
+///
+/// Clipboard managers open the clipboard right after every change. While one has it open, reading
+/// it back finds nothing and a paste is lost, so the check is repeated and the paste waits a moment.
+///
+/// Empty text leaves the clipboard alone: there is nothing to paste, and an empty clipboard cannot
+/// be told from a busy one.
 #[must_use]
 pub fn build_clipboard_type_ps(text: &str, press_enter: bool, restore_clipboard: bool) -> String {
+    if text.is_empty() {
+        return build_type_ps(text, press_enter);
+    }
     let b64 = STANDARD.encode(text.as_bytes());
     let mut script = format!(
         "{PS_DPI_PREAMBLE}\
-         Add-Type -AssemblyName System.Windows.Forms\n"
+         $ErrorActionPreference = 'Stop'\n\
+         Add-Type -AssemblyName System.Windows.Forms\n\
+         $prev = $null\n"
     );
     if restore_clipboard {
-        script.push_str(
-            "$prev = $null\n\
-             try { $prev = Get-Clipboard -Raw -ErrorAction SilentlyContinue } catch {}\n",
-        );
+        script.push_str("try { $prev = Get-Clipboard -Raw } catch {}\n");
     }
     let _ = writeln!(
         script,
         "$payload = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'))\n\
-         Set-Clipboard -Value $payload\n\
+         try {{\n\
+         $written = $false\n\
+         $ok = $false\n\
+         $until = (Get-Date).AddSeconds(2)\n\
+         while (-not $ok -and (Get-Date) -lt $until) {{\n\
+         try {{\n\
+         if (-not $written) {{ Set-Clipboard -Value $payload; $written = $true }}\n\
+         $ok = [string](Get-Clipboard -Raw) -ceq $payload\n\
+         }} catch {{}}\n\
+         if (-not $ok) {{ Start-Sleep -Milliseconds 50 }}\n\
+         }}\n\
+         if (-not $ok) {{ throw 'the clipboard does not hold the text' }}\n\
+         Start-Sleep -Milliseconds 300\n\
          [System.Windows.Forms.SendKeys]::SendWait('^v')"
     );
     if press_enter {
         script.push_str("[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')\n");
     }
-    if restore_clipboard {
-        script.push_str(
-            "if ($null -ne $prev) { Start-Sleep -Milliseconds 50; Set-Clipboard -Value $prev }\n",
-        );
-    }
+    // The program needs time to read the clipboard before the old content returns.
+    // A failed restore is not reported: the text is already typed, and a retry would repeat it.
+    script.push_str(
+        "if ($null -ne $prev) { Start-Sleep -Milliseconds 1000 }\n\
+         } finally {\n\
+         if ($null -ne $prev) { try { Set-Clipboard -Value $prev } catch {} }\n\
+         }\n",
+    );
     script
 }
 
@@ -751,12 +777,20 @@ pub async fn type_text_clipboard(
     }
     #[cfg(target_os = "windows")]
     {
-        run_input_script(build_clipboard_type_ps(
+        let res = run_input_script(build_clipboard_type_ps(
             text,
             press_enter,
             restore_clipboard,
         ))
-        .await
+        .await?;
+        if res.returncode != 0 {
+            return Err(CuError::Backend(format!(
+                "typing through the clipboard failed (rc={}): {}",
+                res.returncode,
+                res.error.trim()
+            )));
+        }
+        Ok(res)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1106,6 +1140,32 @@ mod tests {
         assert!(arrow_down.contains("keybd_event(38, 0, 0x0001"));
         let arrow_up = build_key_ps("ArrowUp", false).unwrap();
         assert!(arrow_up.contains("keybd_event(38, 0, 0x0003"));
+    }
+
+    #[test]
+    fn clipboard_typing_stops_before_pasting_when_the_clipboard_is_busy() {
+        let script = build_clipboard_type_ps("h\u{e9}llo", true, false);
+        let stop = script
+            .find("$ErrorActionPreference = 'Stop'")
+            .expect("errors must stop the script");
+        let set = script.find("Set-Clipboard").expect("sets the clipboard");
+        let check = script.find("-ceq $payload").expect("reads it back");
+        let paste = script.find("'^v'").expect("pastes");
+        let enter = script.find("{ENTER}").expect("presses Enter");
+        let give_up = script.find("if (-not $ok) { throw").expect("gives up");
+        assert!(stop < set && set < check && check < give_up);
+        assert!(give_up < paste && paste < enter);
+    }
+
+    #[test]
+    fn clipboard_typing_of_empty_text_leaves_the_clipboard_alone() {
+        for restore in [false, true] {
+            let script = build_clipboard_type_ps("", true, restore);
+            assert!(!script.contains("Clipboard"), "{script}");
+            assert!(!script.contains("^v"), "{script}");
+            assert!(script.contains("SendWait('{ENTER}')"), "{script}");
+            assert!(!build_clipboard_type_ps("", false, restore).contains("{ENTER}"));
+        }
     }
 
     #[test]
