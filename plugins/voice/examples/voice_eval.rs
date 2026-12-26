@@ -740,11 +740,11 @@ fn evaluate(args: &CliArgs) -> CuResult<EvalReport> {
                 speech_items: vad_speech_items,
                 speech_detected: vad_speech_detected,
                 speech_recall: (vad_speech_items > 0)
-                    .then(|| vad_speech_detected as f64 / vad_speech_items as f64),
+                    .then_some(vad_speech_detected as f64 / vad_speech_items as f64),
                 non_speech_items: vad_non_speech_items,
                 non_speech_triggered: vad_non_speech_triggered,
                 non_speech_false_trigger_rate: (vad_non_speech_items > 0)
-                    .then(|| vad_non_speech_triggered as f64 / vad_non_speech_items as f64),
+                    .then_some(vad_non_speech_triggered as f64 / vad_non_speech_items as f64),
             });
             #[cfg(not(feature = "vad"))]
             let vad_metrics: Option<VadMetrics> = None;
@@ -784,8 +784,8 @@ fn evaluate(args: &CliArgs) -> CuResult<EvalReport> {
                     tn: turn_tn,
                     accuracy,
                     f1,
-                    false_cutoff_rate: (neg_total > 0).then(|| turn_fp as f64 / neg_total as f64),
-                    false_wait_rate: (pos_total > 0).then(|| turn_fn as f64 / pos_total as f64),
+                    false_cutoff_rate: (neg_total > 0).then_some(turn_fp as f64 / neg_total as f64),
+                    false_wait_rate: (pos_total > 0).then_some(turn_fn as f64 / pos_total as f64),
                     p50_ms: percentile_sorted(&turn_latencies_ms, 0.50),
                     p95_ms: percentile_sorted(&turn_latencies_ms, 0.95),
                     multi_turn_isolation: isolation,
@@ -813,7 +813,7 @@ fn evaluate(args: &CliArgs) -> CuResult<EvalReport> {
                     non_speech_items: asr_non_speech_items,
                     non_speech_hallucinations: asr_hallucinations,
                     hallucination_rate: (asr_non_speech_items > 0)
-                        .then(|| asr_hallucinations as f64 / asr_non_speech_items as f64),
+                        .then_some(asr_hallucinations as f64 / asr_non_speech_items as f64),
                 }
             });
             #[cfg(not(feature = "whisper"))]
